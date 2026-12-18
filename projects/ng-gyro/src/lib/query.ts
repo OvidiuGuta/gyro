@@ -6,11 +6,26 @@ export interface QueryContext {
   readonly signal: AbortSignal;
 }
 
-/** A read operation, identified by the object `defineQuery` returns. It holds no state. */
-export interface QueryDefinition<TArgs, TData> {
+/** What a Setup Factory returns, and what `defineQuery` takes directly when nothing needs injecting. */
+interface QueryConfig<TArgs, TData> {
+  readonly handler: (args: TArgs, ctx: QueryContext) => Promise<TData>;
+  readonly tags?: readonly Tag[] | ((args: NoInfer<TArgs>) => readonly Tag[]);
+}
+
+/** A definition's config with its tags resolved to a function of the args. */
+export interface ResolvedQuery<TArgs, TData> {
   readonly handler: (args: TArgs, ctx: QueryContext) => Promise<TData>;
   /** The tags the entry for `args` belongs to. */
   readonly tags: (args: TArgs) => readonly Tag[];
+}
+
+/** A read operation, identified by the object `defineQuery` returns. It holds no state. */
+export interface QueryDefinition<TArgs, TData> {
+  /**
+   * The Setup Factory. The engine runs it in its root injection context, once per root injector
+   * on first use, and keeps the result beside that injector's cache.
+   */
+  readonly setup: () => ResolvedQuery<TArgs, TData>;
 }
 
 /** `pending` until the first fetch settles; `idle` is reserved for skipped args. */
@@ -33,21 +48,26 @@ type InferredArgs<TArgs> = unknown extends TArgs ? void : TArgs;
 /**
  * Declares a query around any async `handler(args, ctx)`, with the tags it belongs to: a list, or
  * a resolver from the args, `tags: (id) => [taskTags.byId(id)]`.
+ * Takes the config, or a Setup Factory returning it, `defineQuery(() => { const api = inject(Api);
+ * return { handler: ... } })`, which may `inject()` services. The factory runs lazily, once per
+ * root injector, the first time a component reads the query.
  * Args and data are inferred from the handler; an untyped first parameter means a zero-arg query.
  * Args must be JSON-like: primitives, arrays and plain objects. Write `handler` before a `tags`
  * resolver: TypeScript infers left to right, so a resolver written first sees `unknown` args
  * whenever the handler leaves a parameter untyped, such as a destructured `{ signal }`.
  * Export it from a module and pass it to `injectQuery`.
  */
-export function defineQuery<TArgs, TData>(config: {
-  readonly handler: (args: TArgs, ctx: QueryContext) => Promise<TData>;
-  readonly tags?: readonly Tag[] | ((args: NoInfer<TArgs>) => readonly Tag[]);
-}): QueryDefinition<InferredArgs<TArgs>, TData> {
-  const { tags = [] } = config;
-  // Safe, both casts: functions typed for `unknown` args accept the `undefined` a zero-arg query passes.
-  type Definition = QueryDefinition<InferredArgs<TArgs>, TData>;
+export function defineQuery<TArgs, TData>(
+  config: QueryConfig<TArgs, TData> | (() => QueryConfig<TArgs, TData>),
+): QueryDefinition<InferredArgs<TArgs>, TData> {
   return {
-    handler: config.handler as Definition['handler'],
-    tags: (typeof tags === 'function' ? tags : () => tags) as Definition['tags'],
+    setup: () => {
+      const { handler, tags = [] } = typeof config === 'function' ? config() : config;
+      // Safe: functions typed for `unknown` args accept the `undefined` a zero-arg query passes.
+      return {
+        handler,
+        tags: typeof tags === 'function' ? tags : () => tags,
+      } as ResolvedQuery<InferredArgs<TArgs>, TData>;
+    },
   };
 }

@@ -1,4 +1,4 @@
-import { Component, input, signal, type Signal } from '@angular/core';
+import { Component, inject, Injectable, input, signal, type Signal } from '@angular/core';
 import { TestBed } from '@angular/core/testing';
 import { injectQuery, SKIP } from './inject-query';
 import { defineQuery, type QueryDefinition, type QueryRef, type QueryStatus } from './query';
@@ -99,6 +99,79 @@ describe('defineQuery', () => {
       // @ts-expect-error the resolver's args must match the handler's
       tags: (id: number) => [byIdTag(String(id))],
     });
+  });
+});
+
+/** A root service a Setup Factory injects, holding the tasks it serves. */
+@Injectable({ providedIn: 'root' })
+class TaskSource {
+  readonly tasks = seed;
+}
+
+describe('defineQuery with a Setup Factory', () => {
+  /** Builds a query by id whose factory injects `TaskSource`, counting its runs. */
+  function injectingQuery() {
+    const setup = vi.fn();
+    // Written inline, as apps write it: a factory wrapped in `vi.fn` would lose its contextual type.
+    const byId = defineQuery(() => {
+      setup();
+      const source = inject(TaskSource);
+      return {
+        handler: async (id: string, { signal }) =>
+          signal.aborted ? undefined : source.tasks.find((task) => task.id === id),
+        tags: (id) => [defineTag((tagId: string) => `task:${tagId}`)(id)],
+      };
+    });
+    return { byId, setup };
+  }
+
+  it('lets the factory inject a service, inferring args and data from the returned config', async () => {
+    const { byId } = injectingQuery();
+    const zeroArg = defineQuery(() => ({ handler: async () => inject(TaskSource).tasks }));
+
+    expectTypeOf(byId).toEqualTypeOf<QueryDefinition<string, Task | undefined>>();
+    expectTypeOf(zeroArg).toEqualTypeOf<QueryDefinition<void, Task[]>>();
+    const { ref } = mountWithArgs(byId, '2');
+    await vi.waitFor(() => expect(ref.data()).toEqual(seed[1]));
+  });
+
+  it('runs the factory once, on first use, however many components use the query', async () => {
+    const { byId, setup } = injectingQuery();
+    const first = mountWithArgs(byId, '1');
+    mountWithArgs(byId, '1');
+    first.setArgs('2');
+    await vi.waitFor(() => expect(first.ref.data()).toEqual(seed[1]));
+
+    expect(setup).toHaveBeenCalledTimes(1);
+  });
+
+  it('runs the factory once per root injector, each holding its own cache', async () => {
+    const { byId, setup } = injectingQuery();
+    const first = mountWithArgs(byId, '1');
+    await vi.waitFor(() => expect(first.ref.data()).toEqual(seed[0]));
+
+    // A fresh TestBed: a new root injector.
+    TestBed.resetTestingModule();
+    const { ref } = mountWithArgs(byId, '1');
+
+    expect(snapshot(ref)).toEqual({
+      status: 'pending',
+      data: undefined,
+      isLoading: true,
+      isFetching: true,
+    });
+    await vi.waitFor(() => expect(ref.data()).toEqual(seed[0]));
+    expect(setup).toHaveBeenCalledTimes(2);
+  });
+
+  it('never runs the factory of a definition no component uses, nor of one held back by SKIP', () => {
+    const { setup } = injectingQuery();
+    const skipped = injectingQuery();
+
+    mountWithArgs(skipped.byId, SKIP);
+
+    expect(setup).not.toHaveBeenCalled();
+    expect(skipped.setup).not.toHaveBeenCalled();
   });
 });
 

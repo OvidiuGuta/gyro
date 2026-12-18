@@ -1,5 +1,12 @@
-import { Injectable, signal, untracked } from '@angular/core';
-import type { QueryContext, QueryDefinition, QueryStatus } from './query';
+import {
+  EnvironmentInjector,
+  inject,
+  Injectable,
+  runInInjectionContext,
+  signal,
+  untracked,
+} from '@angular/core';
+import type { QueryContext, QueryDefinition, QueryStatus, ResolvedQuery } from './query';
 import type { Tag } from './tag';
 
 /** The shared record behind every ref to one definition and args, holding the server's data. */
@@ -23,32 +30,41 @@ export class CacheEntry<TData> {
   ) {}
 }
 
+/** What the engine keeps per definition: its Setup Factory's result and its entries by args key. */
+interface DefinitionCache {
+  readonly query: ResolvedQuery<never, unknown>;
+  readonly entries: Map<string, CacheEntry<unknown>>;
+}
+
 /**
- * Gyro's cache for one root injector: owns the Cache Entries and the Tag Index, and runs fetches.
+ * Gyro's cache for one root injector: owns the Setup Factory results, the Cache Entries and the
+ * Tag Index, and runs fetches.
  * Internal; components reach it only through `injectQuery`.
  */
 @Injectable({ providedIn: 'root' })
 export class QueryEngine {
-  // Keyed by the definition object itself, a definition's identity being its module export, then
-  // by its serialized args. `never` args admit every definition.
-  private readonly entries = new Map<
-    QueryDefinition<never, unknown>,
-    Map<string, CacheEntry<unknown>>
-  >();
+  private readonly injector = inject(EnvironmentInjector);
+  // Keyed by the definition object itself, a definition's identity being its module export.
+  // `never` args admit every definition.
+  private readonly definitions = new Map<QueryDefinition<never, unknown>, DefinitionCache>();
   /** Tag to the entries that carry it, filled as entries are created, for invalidation to resolve. */
   private readonly tagIndex = new Map<Tag, Set<CacheEntry<unknown>>>();
 
-  /** The entry for `def` and `args`, created on first use. Args equal in value share one entry. */
+  /**
+   * The entry for `def` and `args`, created on first use. Args equal in value share one entry.
+   * The first call for `def` runs its Setup Factory.
+   */
   entryFor<TArgs, TData>(def: QueryDefinition<TArgs, TData>, args: TArgs): CacheEntry<TData> {
-    const byArgs = this.entries.get(def) ?? new Map<string, CacheEntry<unknown>>();
-    this.entries.set(def, byArgs);
+    const cache = this.definitions.get(def) ?? this.setUp(def);
+    // Safe, both casts: `cache` was created by `setUp` from `def`, so its query and every entry
+    // under it carry `def`'s args and data types.
+    const query = cache.query as ResolvedQuery<TArgs, TData>;
     const key = argsKey(args);
-    // Safe: every entry under `def` was created below from `def`, so it holds `def`'s data type.
-    const existing = byArgs.get(key) as CacheEntry<TData> | undefined;
+    const existing = cache.entries.get(key) as CacheEntry<TData> | undefined;
     if (existing) return existing;
 
-    const entry = new CacheEntry((ctx) => def.handler(args, ctx), def.tags(args));
-    byArgs.set(key, entry);
+    const entry = new CacheEntry((ctx) => query.handler(args, ctx), query.tags(args));
+    cache.entries.set(key, entry);
     for (const tag of entry.tags) {
       const tagged = this.tagIndex.get(tag) ?? new Set();
       this.tagIndex.set(tag, tagged.add(entry));
@@ -71,6 +87,17 @@ export class QueryEngine {
   /** Releases one subscription taken by `subscribe`. */
   unsubscribe(entry: CacheEntry<unknown>): void {
     entry.subscribers--;
+  }
+
+  /**
+   * Runs `def`'s Setup Factory in this root injector, outside any caller's reactive context, so
+   * it may `inject()` and its signal reads track nothing.
+   */
+  private setUp(def: QueryDefinition<never, unknown>): DefinitionCache {
+    const query = untracked(() => runInInjectionContext(this.injector, def.setup));
+    const cache = { query, entries: new Map() };
+    this.definitions.set(def, cache);
+    return cache;
   }
 
   /**
