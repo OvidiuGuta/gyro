@@ -7,7 +7,7 @@ Gyro (`ng-gyro`) is an Angular library that gives any backend API a reactive, re
 - **Sync model:** Tag invalidation is the single synchronization primitive across mutations, polling, SSE invalidations, and paginated feeds, complemented by optional direct cache writes (`setQueryData`) for WebSocket push payloads. See [`docs/adr/0001-tag-invalidation-sync-model.md`](docs/adr/0001-tag-invalidation-sync-model.md).
 - **Public Angular surface:** `injectQuery`, `injectMutation`, and `injectAction` with `SKIP`, returning signal refs (`data`, `error`, `status`, `isLoading`; `isPending`, `lastResult`).
 - **Type safety:** Pure TypeScript inference with no codegen in v1; optional runtime validation via Standard Schema.
-- **Testing & mocking:** MSW is the sole mock backend (`http`, `sse`, `ws`).
+- **Testing & mocking:** MSW is the sole mock backend (`http`, `sse`, `ws`), through one private, shared set of handlers on the task domain used by the demo app, Vitest and Playwright. Library tests run in Vitest on Node with jsdom for speed; real browser transports are covered only by Playwright e2e against the demo app.
 
 ---
 
