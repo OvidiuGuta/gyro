@@ -7,6 +7,11 @@ module.exports = defineConfig([
   {
     files: ['**/*.ts'],
     rules: {
+      // Signals only: the library never imports RxJS.
+      'no-restricted-imports': [
+        'error',
+        { patterns: [{ regex: '^rxjs(/|$)', message: 'Gyro is signals only.' }] },
+      ],
       '@angular-eslint/directive-selector': [
         'error',
         {
