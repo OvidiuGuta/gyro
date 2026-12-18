@@ -7,5 +7,5 @@
     "rootDir": "../..",
     "types": ["vitest/globals"]
   },
-  "include": ["**/*.d.ts", "**/*.spec.ts", "test-setup.ts"]
+  "include": ["**/*.d.ts", "**/*.spec.ts", "../mocks/src/node-setup.ts"]
 }

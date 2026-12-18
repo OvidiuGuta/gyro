@@ -31,7 +31,7 @@
           "builder": "@angular/build:unit-test",
           "options": {
             "tsConfig": "projects/ng-gyro/tsconfig.spec.json",
-            "setupFiles": ["projects/ng-gyro/test-setup.ts"]
+            "setupFiles": ["projects/mocks/src/node-setup.ts"]
           }
         },
         "lint": {
@@ -103,7 +103,7 @@
           "builder": "@angular/build:unit-test",
           "options": {
             "tsConfig": "projects/demo/tsconfig.spec.json",
-            "setupFiles": ["projects/demo/test-setup.ts"]
+            "setupFiles": ["projects/mocks/src/node-setup.ts"]
           }
         },
         "e2e": {

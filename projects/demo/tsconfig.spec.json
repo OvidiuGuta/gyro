@@ -5,5 +5,5 @@
   "compilerOptions": {
     "types": ["vitest/globals"]
   },
-  "include": ["src/**/*.d.ts", "src/**/*.spec.ts", "test-setup.ts"]
+  "include": ["src/**/*.d.ts", "src/**/*.spec.ts", "../mocks/src/node-setup.ts"]
 }
