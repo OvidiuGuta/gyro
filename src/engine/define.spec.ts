@@ -1,0 +1,78 @@
+import { describe, expect, expectTypeOf, it } from 'vitest';
+import { defineMutation, defineQuery, defineTag, type Tag } from './define';
+import { api, taskTags } from '../domain/api';
+import type { Task, TaskListResponse, TaskSummary } from '../domain/task';
+
+describe('authoring surface (defineTag, defineQuery, defineMutation)', () => {
+  it('creates static and parameterized tags with inferred types', () => {
+    const staticTag = defineTag('items');
+    const byIdTag = defineTag((id: string) => `item:${id}` as const);
+
+    expect(staticTag()).toBe('items');
+    expect(byIdTag('42')).toBe('item:42');
+
+    expectTypeOf(staticTag()).toEqualTypeOf<Tag<'items'>>();
+    expectTypeOf(byIdTag('42')).toEqualTypeOf<Tag<`item:${string}`>>();
+  });
+
+  it('infers query and mutation argument and return types without manual annotations', () => {
+    const sampleQuery = defineQuery({
+      key: 'sample.byId',
+      tags: (args) => [taskTags.byId(args.id)],
+      fetch: async (args: { id: string }) => ({ id: args.id, label: 'ok' }),
+    });
+
+    const sampleNoArgQuery = defineQuery({
+      key: 'sample.count',
+      tags: [taskTags.summary()],
+      fetch: async () => 42,
+    });
+
+    const sampleMutation = defineMutation({
+      key: 'sample.rename',
+      invalidates: (args, result) => [taskTags.byId(args.id), taskTags.byStatus(result.status)],
+      mutate: async (args: { id: string; title: string }) => ({
+        id: args.id,
+        title: args.title,
+        status: 'open' as const,
+      }),
+    });
+
+    expect(sampleQuery.kind).toBe('query');
+    expect(sampleQuery.resolveTags({ id: 'task-1' })).toEqual(['task:task-1']);
+    expect(sampleNoArgQuery.resolveTags(undefined)).toEqual(['tasks:summary']);
+    expect(
+      sampleMutation.resolveInvalidates(
+        { id: 'task-1', title: 'Renamed' },
+        { id: 'task-1', title: 'Renamed', status: 'open' },
+      ),
+    ).toEqual(['task:task-1', 'tasks:status:open']);
+
+    expectTypeOf(sampleQuery.fetch).returns.resolves.toEqualTypeOf<{ id: string; label: string }>();
+    expectTypeOf(sampleNoArgQuery.fetch).returns.resolves.toEqualTypeOf<number>();
+    expectTypeOf(sampleMutation.mutate).returns.resolves.toEqualTypeOf<{
+      id: string;
+      title: string;
+      status: 'open';
+    }>();
+  });
+
+  it('exposes the typed task-tracker domain api object', () => {
+    expect(taskTags.all()).toBe('tasks');
+    expect(taskTags.byId('task-1')).toBe('task:task-1');
+    expect(taskTags.byStatus('open')).toBe('tasks:status:open');
+
+    expect(api.tasks.list.resolveTags({ status: 'open' })).toEqual([
+      'tasks',
+      'tasks:status:open',
+    ]);
+    expect(api.tasks.byId.resolveTags({ id: 'task-2' })).toEqual(['task:task-2']);
+    expect(api.tasks.summary.resolveTags(undefined)).toEqual(['tasks:summary']);
+
+    expectTypeOf(api.tasks.list.fetch).returns.resolves.toEqualTypeOf<TaskListResponse>();
+    expectTypeOf(api.tasks.byId.fetch).returns.resolves.toEqualTypeOf<Task>();
+    expectTypeOf(api.tasks.summary.fetch).returns.resolves.toEqualTypeOf<TaskSummary>();
+    expectTypeOf(api.tasks.create.mutate).returns.resolves.toEqualTypeOf<Task>();
+    expectTypeOf(api.tasks.update.mutate).returns.resolves.toEqualTypeOf<Task>();
+  });
+});
