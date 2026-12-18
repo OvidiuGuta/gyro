@@ -3,7 +3,7 @@
   "version": 1,
   "cli": {
     "packageManager": "pnpm",
-    "schematicCollections": ["@schematics/angular", "playwright-ng-schematics"]
+    "schematicCollections": ["angular-eslint", "@schematics/angular", "playwright-ng-schematics"]
   },
   "newProjectRoot": "projects",
   "projects": {
@@ -32,6 +32,13 @@
           "options": {
             "tsConfig": "projects/ng-gyro/tsconfig.spec.json",
             "setupFiles": ["projects/ng-gyro/test-setup.ts"]
+          }
+        },
+        "lint": {
+          "builder": "@angular-eslint/builder:lint",
+          "options": {
+            "lintFilePatterns": ["projects/ng-gyro/**/*.ts", "projects/ng-gyro/**/*.html"],
+            "eslintConfig": "projects/ng-gyro/eslint.config.js"
           }
         }
       }
@@ -108,6 +115,18 @@
             "production": {
               "devServerTarget": "demo:serve:production"
             }
+          }
+        },
+        "lint": {
+          "builder": "@angular-eslint/builder:lint",
+          "options": {
+            "lintFilePatterns": [
+              "projects/demo/**/*.ts",
+              "projects/demo/**/*.html",
+              "projects/mocks/**/*.ts",
+              "e2e/**/*.ts"
+            ],
+            "eslintConfig": "projects/demo/eslint.config.js"
           }
         }
       }

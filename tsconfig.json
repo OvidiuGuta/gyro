@@ -37,6 +37,9 @@
     },
     {
       "path": "./projects/demo/tsconfig.spec.json"
+    },
+    {
+      "path": "./e2e/tsconfig.json"
     }
   ]
 }

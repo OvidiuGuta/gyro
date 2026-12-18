@@ -1,0 +1,18 @@
+[
+  {
+    "name": "ng-gyro",
+    "path": "dist/ng-gyro/fesm2022/ng-gyro.mjs",
+    "import": "*",
+    "ignore": ["@angular/core", "@angular/common"],
+    "gzip": true,
+    "limit": "10 kB"
+  },
+  {
+    "name": "ng-gyro/testing",
+    "path": "dist/ng-gyro/fesm2022/ng-gyro-testing.mjs",
+    "import": "*",
+    "ignore": ["@angular/core", "@angular/common"],
+    "gzip": true,
+    "limit": "10 kB"
+  }
+]
