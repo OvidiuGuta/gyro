@@ -1,6 +1,6 @@
-import { computed, effect, inject } from '@angular/core';
+import { computed, DestroyRef, effect, inject } from '@angular/core';
 import type { QueryDefinition, QueryRef } from './query';
-import { QueryEngine } from './query-engine';
+import { type CacheEntry, QueryEngine } from './query-engine';
 
 /** Passed as args to hold a query back until its args exist; its ref reports `status` `idle`. */
 export const SKIP: unique symbol = Symbol('SKIP');
@@ -24,6 +24,13 @@ export function injectQuery<TArgs, TData>(
   args: () => TArgs | typeof SKIP = () => undefined as TArgs,
 ): QueryRef<TData> {
   const engine = inject(QueryEngine);
+  // Every entry looked up since the effect last ran. The args can move on before it runs, and an
+  // entry left unsubscribed is handed back so it still counts toward the idle bound.
+  const lookedUp = new Set<CacheEntry<TData>>();
+  const releaseLookups = (except?: CacheEntry<TData>) => {
+    for (const left of lookedUp) if (left !== except) engine.release(left);
+    lookedUp.clear();
+  };
   // Args equal in value resolve to the same entry object, so this changes only when they differ,
   // or when the entry is evicted before the effect below subscribes to it.
   const entry = computed(() => {
@@ -31,16 +38,22 @@ export function injectQuery<TArgs, TData>(
     if (current === SKIP) return undefined;
     const found = engine.entryFor(def, current);
     found.evicted();
+    lookedUp.add(found);
     return found;
   });
 
   // An effect, not an eager call: a signal input cannot be read until the inputs are set.
+  // It subscribes before releasing, so a release's eviction never reaches the current entry.
   effect((onCleanup) => {
     const current = entry();
-    if (!current) return;
-    engine.subscribe(current);
-    onCleanup(() => engine.unsubscribe(current));
+    if (current) {
+      engine.subscribe(current);
+      onCleanup(() => engine.unsubscribe(current));
+    }
+    releaseLookups(current);
   });
+  // A ref destroyed before its first render looked entries up that the effect never saw.
+  inject(DestroyRef).onDestroy(() => releaseLookups());
 
   return {
     data: computed(() => entry()?.serverData()),

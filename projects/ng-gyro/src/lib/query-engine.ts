@@ -24,6 +24,8 @@ export class CacheEntry<TData> {
   /** Set once the entry leaves the cache, so a ref still holding it looks its args up afresh. */
   readonly evicted = signal(false);
   subscribers = 0;
+  /** The controller whose `signal` the in-flight fetch's handler holds; unset once it settles. */
+  controller: AbortController | undefined;
 
   /**
    * @param run the definition's handler bound to this entry's args
@@ -63,16 +65,17 @@ export class QueryEngine {
   /**
    * Entries with no subscriber, least recently used first: a Set keeps insertion order, and an
    * entry is re-inserted each time it goes idle. A new entry, or one just looked up, joins it only
-   * once its last subscriber leaves.
+   * once its last subscriber leaves, or once the caller that looked it up releases it unsubscribed.
    */
   private readonly idle = new Set<CacheEntry<unknown>>();
 
   /**
    * The entry for `def` and `args`, created on first use. Args equal in value share one entry.
    * The first call for `def` runs its Setup Factory.
-   * The entry leaves the idle set here rather than on `subscribe`, but another subscriber leaving
-   * can put it back and evict it before the caller subscribes: a caller tracks `evicted` and looks
-   * up again when it flips, never subscribing to an entry out of the cache.
+   * The entry leaves the idle set here as well as on `subscribe`, so it stays cached until the
+   * caller subscribes; a caller that moves on first hands it back with `release`. Another caller
+   * leaving can still put it back and evict it before this one subscribes: a caller tracks
+   * `evicted` and looks up again when it flips, never subscribing to an entry out of the cache.
    */
   entryFor<TArgs, TData>(def: QueryDefinition<TArgs, TData>, args: TArgs): CacheEntry<TData> {
     const cache = this.definitions.get(def) ?? this.setUp(def);
@@ -107,24 +110,37 @@ export class QueryEngine {
     // Untracked: subscribing reads and writes entry signals, and must not leak into a caller's reactive context.
     untracked(() => {
       entry.subscribers++;
+      this.idle.delete(entry);
       if (this.isServer || entry.status() === 'success' || entry.isFetching()) return;
       void this.fetch(entry);
     });
   }
 
   /**
-   * Releases one subscription taken by `subscribe`. The last one leaving makes the entry the most
-   * recently used idle entry, evicting the least recently used once the set passes its bound.
-   * A running fetch carries on either way: an evicted entry is out of every lookup, so its late
-   * result lands where nothing reads it.
+   * Releases one subscription taken by `subscribe`. The last one leaving idles the entry, as
+   * `release` does. A running fetch carries on either way: an evicted entry is out of every
+   * lookup, so its late result lands where nothing reads it.
    */
   unsubscribe(entry: CacheEntry<unknown>): void {
-    if (--entry.subscribers > 0) return;
-    this.idle.add(entry);
-    for (const oldest of this.idle) {
-      if (this.idle.size <= this.maxIdleEntries) break;
-      this.evict(oldest);
-    }
+    entry.subscribers--;
+    this.release(entry);
+  }
+
+  /**
+   * Hands back an entry the caller looked up but left without subscribing. With no subscriber it
+   * becomes the most recently used idle entry, evicting the least recently used once the set
+   * passes its bound. An entry already evicted stays out.
+   */
+  release(entry: CacheEntry<unknown>): void {
+    // Untracked: a caller's effect must not track `evicted`, nor the writes an eviction makes.
+    untracked(() => {
+      if (entry.subscribers > 0 || entry.evicted()) return;
+      this.idle.add(entry);
+      for (const oldest of this.idle) {
+        if (this.idle.size <= this.maxIdleEntries) break;
+        this.evict(oldest);
+      }
+    });
   }
 
   /**
@@ -159,8 +175,9 @@ export class QueryEngine {
    */
   private async fetch<TData>(entry: CacheEntry<TData>) {
     entry.isFetching.set(true);
+    entry.controller = new AbortController();
     try {
-      const data = await entry.run({ signal: new AbortController().signal });
+      const data = await entry.run({ signal: entry.controller.signal });
       entry.serverData.set(data);
       entry.serverVersion++;
       entry.error.set(undefined);
@@ -169,6 +186,7 @@ export class QueryEngine {
       entry.error.set(error);
       entry.status.set('error');
     } finally {
+      entry.controller = undefined;
       entry.isFetching.set(false);
     }
   }

@@ -29,6 +29,7 @@ const seed: Task[] = [
 
 /** A promise the test settles by hand, to observe the ref while a fetch runs. */
 function deferred<T>() {
+  // Safe: the Promise executor runs synchronously, so `resolve` is assigned before it is returned.
   let resolve!: (value: T) => void;
   const promise = new Promise<T>((res) => (resolve = res));
   return { promise, resolve };
@@ -79,7 +80,7 @@ function mountWithArgs<TArgs, TData>(
     args.set(next);
     fixture.detectChanges();
   };
-  return { fixture, ref: fixture.componentInstance.query, setArgs };
+  return { fixture, ref: fixture.componentInstance.query, setArgs, args };
 }
 
 function snapshot<TData>(ref: QueryRef<TData>) {
@@ -670,6 +671,72 @@ describe('idle entries', () => {
 
     expect(ref.data()).toEqual(seed);
     expect(handler).toHaveBeenCalledTimes(1);
+  });
+
+  it('counts an entry the args moved off before it was subscribed toward the bound, evicting it in turn', async () => {
+    TestBed.configureTestingModule({ providers: [provideGyro({ maxIdleEntries: 1 })] });
+    const { byId, handler } = instantQueryById();
+    const { ref, setArgs, args } = mountWithArgs(byId, '1');
+    const show = async (id: string) => {
+      setArgs(id);
+      await vi.waitFor(() => expect(ref.data()?.id).toBe(id));
+    };
+    await show('1');
+    await show('2');
+
+    // 1 is idle. Reading the ref looks it up; the args move on before a render subscribes it.
+    args.set('1');
+    expect(ref.data()?.id).toBe('1');
+    await show('3');
+    // Idle, least recent first: 2, 1, so 2 is evicted. Leaving 3 evicts 1 in turn.
+    await show('4');
+
+    await show('1');
+    expect(callsFor(handler, '1')).toBe(2);
+  });
+
+  it('keeps the subscribed entry when the args move off and back to it before a render', async () => {
+    TestBed.configureTestingModule({ providers: [provideGyro({ maxIdleEntries: 1 })] });
+    const { byId, handler } = instantQueryById();
+    const { fixture, ref, setArgs, args } = mountWithArgs(byId, '1');
+    await vi.waitFor(() => expect(ref.status()).toBe('success'));
+    setArgs('2');
+    await vi.waitFor(() => expect(ref.data()?.id).toBe('2'));
+
+    // The ref is read on each args, as a template would, before the render subscribes.
+    args.set('3');
+    ref.data();
+    args.set('2');
+    ref.data();
+    fixture.detectChanges();
+
+    expect(ref.data()).toEqual({ id: '2', title: 'Task 2' });
+    expect(ref.isFetching()).toBe(false);
+    expect(callsFor(handler, '2')).toBe(1);
+  });
+
+  it('counts an entry a ref looked up but was destroyed before subscribing toward the bound', async () => {
+    TestBed.configureTestingModule({ providers: [provideGyro({ maxIdleEntries: 1 })] });
+    const { byId, handler } = instantQueryById();
+    const { ref, setArgs } = mountWithArgs(byId, '1');
+    await vi.waitFor(() => expect(ref.status()).toBe('success'));
+    setArgs('2');
+    await vi.waitFor(() => expect(ref.data()?.id).toBe('2'));
+
+    @Component({ selector: 'lib-unrendered-host', template: '' })
+    class UnrenderedHost {
+      readonly task = injectQuery(byId, () => '1');
+    }
+    const unrendered = TestBed.createComponent(UnrenderedHost);
+    // Reading the ref looks 1 up, out of the idle set; the component is gone before it renders.
+    unrendered.componentInstance.task.data();
+    unrendered.destroy();
+    // Idle, least recent first: 1, 2, so 1 is evicted.
+    setArgs(SKIP);
+
+    setArgs('1');
+    expect(ref.isFetching()).toBe(true);
+    expect(callsFor(handler, '1')).toBe(2);
   });
 
   it('never leaves a ref on an entry evicted before it subscribed, so its args keep one shared entry', async () => {
