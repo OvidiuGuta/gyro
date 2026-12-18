@@ -1,5 +1,7 @@
 # Workspace
 
+**Status:** ready-for-review
+
 The Angular CLI + pnpm workspace, wired and proven green before any engine code: the `ng-gyro` library with its first entry points, the demo app, one shared set of MSW handlers on the task domain, Vitest, Playwright, and CI on GitHub Actions.
 
 ## Decisions
