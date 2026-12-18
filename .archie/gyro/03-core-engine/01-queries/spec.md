@@ -18,7 +18,7 @@ A developer declares tags with `defineTag` and reads with `defineQuery`. A query
 4. As an app developer, I want to define a query with `defineQuery` around any async function of `(args, ctx)`, so that I can read from any backend, SDK or local source.
 5. As an app developer, I want a query's args and data types inferred from its function, so that I never write generics at the definition or the call site.
 6. As an app developer, I want a query to identify itself by its module export, so that I don't have to invent and keep unique a string key.
-7. As an app developer, I want to group queries with ES modules (`import * as tasks`), so that grouping costs nothing and unused definitions tree-shake away.
+7. As an app developer, I want to group queries with ES modules (`import * as tasks`), so that grouping costs nothing.
 8. As an app developer, I want a query to declare the tags it belongs to, resolved from its typed args, so that later writes and change events can invalidate it.
 9. As an app developer, I want a query to take a setup factory in place of its config, so that it can `inject()` services such as an HTTP client or an auth token source.
 10. As an app developer, I want the setup factory to run once, lazily, per root injector, so that it pays its cost only when first used and never leaks between apps.
@@ -102,6 +102,7 @@ A developer declares tags with `defineTag` and reads with `defineQuery`. A query
 - Full SSR with server fetching and transfer state.
 - Refetch on window focus or reconnect, and timer-based staleness.
 - An event timeline or devtools hook.
+- Tree-shaking unused definitions out of an app bundle. Top-level `defineQuery` and `defineTag` calls survive the demo's production build today; worth its own look later.
 
 ## Further Notes
 

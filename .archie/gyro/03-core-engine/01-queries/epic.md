@@ -1,5 +1,7 @@
 # Queries
 
+**Status:** ready-for-review
+
 The read path: `defineTag`, `defineQuery` with its setup factory and optional result schema, the shared cache with request dedup and the LRU idle set, `injectQuery` with `SKIP`, `provideGyro`, and SSR-safety. The demo lists tasks and shows one.
 
 ## Decisions

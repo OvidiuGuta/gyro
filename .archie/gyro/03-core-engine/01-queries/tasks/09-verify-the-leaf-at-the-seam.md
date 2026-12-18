@@ -24,5 +24,5 @@ Bugs fixed here, each pinned by a regression test in `projects/ng-gyro/src/lib/i
 No test reaches:
 - Story 24 (a failed refetch keeps the last good `data` beside `error`): nothing refetches a successful entry until 3.2 adds invalidation.
 
-Gap, reported, not built:
+Gap, reported, then dropped from the Spec by the user (moved to Out of Scope):
 - Story 7, "unused definitions tree-shake away": an unused `defineQuery` or `defineTag` export stays in the demo's production `main.js`, even with `/* @__NO_SIDE_EFFECTS__ */` on both. No Task targeted it.
