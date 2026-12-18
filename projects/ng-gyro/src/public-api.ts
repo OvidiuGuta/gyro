@@ -2,6 +2,8 @@
  * Public API Surface of ng-gyro
  */
 
+export { provideGyro } from './lib/config';
+export type { GyroConfig } from './lib/config';
 export { injectQuery, SKIP } from './lib/inject-query';
 export { defineQuery } from './lib/query';
 export type { QueryContext, QueryDefinition, QueryRef, QueryStatus } from './lib/query';

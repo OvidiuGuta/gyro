@@ -6,6 +6,7 @@ import {
   signal,
   untracked,
 } from '@angular/core';
+import { GYRO_CONFIG } from './config';
 import type { QueryContext, QueryDefinition, QueryStatus, ResolvedQuery } from './query';
 import type { Tag } from './tag';
 
@@ -23,10 +24,12 @@ export class CacheEntry<TData> {
   /**
    * @param run the definition's handler bound to this entry's args
    * @param tags the tags resolved from this entry's args
+   * @param removeFromDefinition drops this entry from its definition's entries, on eviction
    */
   constructor(
     readonly run: (ctx: QueryContext) => Promise<TData>,
     readonly tags: readonly Tag[],
+    readonly removeFromDefinition: () => void,
   ) {}
 }
 
@@ -37,22 +40,31 @@ interface DefinitionCache {
 }
 
 /**
- * Gyro's cache for one root injector: owns the Setup Factory results, the Cache Entries and the
- * Tag Index, and runs fetches.
+ * Gyro's cache for one root injector: owns the Setup Factory results, the Cache Entries, the
+ * Tag Index and the idle set, and runs fetches.
  * Internal; components reach it only through `injectQuery`.
  */
 @Injectable({ providedIn: 'root' })
 export class QueryEngine {
   private readonly injector = inject(EnvironmentInjector);
+  private readonly maxIdleEntries = inject(GYRO_CONFIG).maxIdleEntries;
   // Keyed by the definition object itself, a definition's identity being its module export.
   // `never` args admit every definition.
   private readonly definitions = new Map<QueryDefinition<never, unknown>, DefinitionCache>();
   /** Tag to the entries that carry it, filled as entries are created, for invalidation to resolve. */
   private readonly tagIndex = new Map<Tag, Set<CacheEntry<unknown>>>();
+  /**
+   * Entries with no subscriber, least recently used first: a Set keeps insertion order, and an
+   * entry is re-inserted each time it goes idle. A new entry, or one just looked up, joins it only
+   * once its last subscriber leaves.
+   */
+  private readonly idle = new Set<CacheEntry<unknown>>();
 
   /**
    * The entry for `def` and `args`, created on first use. Args equal in value share one entry.
    * The first call for `def` runs its Setup Factory.
+   * The entry leaves the idle set here rather than on `subscribe`, so nothing evicts it between
+   * this lookup and the caller's subscription.
    */
   entryFor<TArgs, TData>(def: QueryDefinition<TArgs, TData>, args: TArgs): CacheEntry<TData> {
     const cache = this.definitions.get(def) ?? this.setUp(def);
@@ -61,9 +73,16 @@ export class QueryEngine {
     const query = cache.query as ResolvedQuery<TArgs, TData>;
     const key = argsKey(args);
     const existing = cache.entries.get(key) as CacheEntry<TData> | undefined;
-    if (existing) return existing;
+    if (existing) {
+      this.idle.delete(existing);
+      return existing;
+    }
 
-    const entry = new CacheEntry((ctx) => query.handler(args, ctx), query.tags(args));
+    const entry = new CacheEntry(
+      (ctx) => query.handler(args, ctx),
+      query.tags(args),
+      () => cache.entries.delete(key),
+    );
     cache.entries.set(key, entry);
     for (const tag of entry.tags) {
       const tagged = this.tagIndex.get(tag) ?? new Set();
@@ -84,9 +103,30 @@ export class QueryEngine {
     });
   }
 
-  /** Releases one subscription taken by `subscribe`. */
+  /**
+   * Releases one subscription taken by `subscribe`. The last one leaving makes the entry the most
+   * recently used idle entry, evicting the least recently used once the set passes its bound.
+   * A running fetch carries on either way: an evicted entry is out of every lookup, so its late
+   * result lands where nothing reads it.
+   */
   unsubscribe(entry: CacheEntry<unknown>): void {
-    entry.subscribers--;
+    if (--entry.subscribers > 0) return;
+    this.idle.add(entry);
+    for (const oldest of this.idle) {
+      if (this.idle.size <= this.maxIdleEntries) break;
+      this.evict(oldest);
+    }
+  }
+
+  /** Forgets an idle entry: out of the idle set, its definition's entries and the Tag Index. */
+  private evict(entry: CacheEntry<unknown>) {
+    this.idle.delete(entry);
+    entry.removeFromDefinition();
+    for (const tag of entry.tags) {
+      const tagged = this.tagIndex.get(tag);
+      tagged?.delete(entry);
+      if (tagged?.size === 0) this.tagIndex.delete(tag);
+    }
   }
 
   /**

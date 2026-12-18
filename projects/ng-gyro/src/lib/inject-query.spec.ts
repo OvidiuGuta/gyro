@@ -1,6 +1,15 @@
-import { Component, inject, Injectable, input, signal, type Signal } from '@angular/core';
+import {
+  Component,
+  type EnvironmentProviders,
+  inject,
+  Injectable,
+  input,
+  signal,
+  type Signal,
+} from '@angular/core';
 import { TestBed } from '@angular/core/testing';
 import { type } from 'arktype';
+import { provideGyro } from './config';
 import { injectQuery, SKIP } from './inject-query';
 import { defineQuery, type QueryDefinition, type QueryRef, type QueryStatus } from './query';
 import { SchemaValidationError } from './schema-validation';
@@ -500,5 +509,151 @@ describe('injectQuery with args', () => {
       // @ts-expect-error byId needs its args
       injectQuery(byId);
     });
+  });
+});
+
+describe('idle entries', () => {
+  /** Builds a query by id that resolves at once, counting its calls per id. */
+  function instantQueryById() {
+    const handler = vi.fn(async (id: string): Promise<Task> => ({ id, title: `Task ${id}` }));
+    return { byId: defineQuery({ handler }), handler };
+  }
+
+  /** How many times `handler` was called with `id`. */
+  const callsFor = (handler: { mock: { calls: unknown[][] } }, id: string) =>
+    handler.mock.calls.filter(([args]) => args === id).length;
+
+  it('keeps an entry fetching when its last subscriber leaves, caching its result for the next one', async () => {
+    const { list, handler, response } = controlledQuery();
+    const first = mount(list);
+    first.fixture.destroy();
+
+    response.resolve(seed);
+    await new Promise((settled) => setTimeout(settled));
+    const { ref } = mount(list);
+
+    expect(snapshot(ref)).toEqual({
+      status: 'success',
+      data: seed,
+      isLoading: false,
+      isFetching: false,
+    });
+    expect(handler).toHaveBeenCalledTimes(1);
+    // The signal aborts only on `reset()`, never because subscribers left.
+    expect(handler.mock.calls[0]).toEqual([
+      undefined,
+      { signal: expect.objectContaining({ aborted: false }) },
+    ]);
+  });
+
+  it('evicts the idle entry used least recently once the bound is passed, and fetches it again', async () => {
+    expectTypeOf(provideGyro).returns.toEqualTypeOf<EnvironmentProviders>();
+    TestBed.configureTestingModule({ providers: [provideGyro({ maxIdleEntries: 2 })] });
+    const { byId, handler } = instantQueryById();
+    const { ref, setArgs } = mountWithArgs(byId, '1');
+    const show = async (id: string | typeof SKIP) => {
+      setArgs(id);
+      if (id !== SKIP) await vi.waitFor(() => expect(ref.data()?.id).toBe(id));
+    };
+    await show('1');
+    await show('2');
+    await show('3');
+    // Idle, least recent first: 2, 3. Using 1 again makes 2 the least recent once 1 goes idle.
+    await show('1');
+
+    await show(SKIP);
+
+    expect(handler).toHaveBeenCalledTimes(3);
+    await show('3');
+    await show('1');
+    expect(handler).toHaveBeenCalledTimes(3);
+    await show('2');
+    expect(callsFor(handler, '2')).toBe(2);
+  });
+
+  it('keeps an idle entry a component moves back to while the set is full, shared with the next subscriber', async () => {
+    TestBed.configureTestingModule({ providers: [provideGyro({ maxIdleEntries: 1 })] });
+    const { byId, handler } = instantQueryById();
+    const first = mountWithArgs(byId, '1');
+    await vi.waitFor(() => expect(first.ref.status()).toBe('success'));
+    first.setArgs('2');
+    await vi.waitFor(() => expect(first.ref.data()?.id).toBe('2'));
+
+    // Leaving 2 overflows the set while 1, already looked up, is not yet subscribed.
+    first.setArgs('1');
+    const second = mountWithArgs(byId, '1');
+
+    expect(first.ref.data()).toEqual({ id: '1', title: 'Task 1' });
+    expect(second.ref.data()).toEqual({ id: '1', title: 'Task 1' });
+    expect(handler).toHaveBeenCalledTimes(2);
+  });
+
+  it('keeps 100 idle entries when no bound is configured', async () => {
+    const { byId, handler } = instantQueryById();
+    const { ref, setArgs } = mountWithArgs(byId, '0');
+    for (let id = 1; id <= 100; id++) setArgs(String(id));
+    setArgs(SKIP);
+    await new Promise((settled) => setTimeout(settled));
+
+    setArgs('1');
+    expect(ref.data()?.id).toBe('1');
+    setArgs('0');
+    expect(ref.isFetching()).toBe(true);
+    expect(callsFor(handler, '0')).toBe(2);
+  });
+
+  it('never evicts an entry that has a subscriber, whatever the bound', async () => {
+    TestBed.configureTestingModule({ providers: [provideGyro({ maxIdleEntries: 0 })] });
+    const { byId, handler } = instantQueryById();
+    const held = mountWithArgs(byId, '1');
+    await vi.waitFor(() => expect(held.ref.status()).toBe('success'));
+    const other = mountWithArgs(byId, '2');
+    other.setArgs('3');
+    other.setArgs(SKIP);
+
+    const { ref } = mountWithArgs(byId, '1');
+
+    expect(ref.data()).toEqual({ id: '1', title: 'Task 1' });
+    expect(held.ref.data()).toEqual({ id: '1', title: 'Task 1' });
+    expect(callsFor(handler, '1')).toBe(1);
+  });
+
+  it('drops every entry as soon as its last subscriber leaves when the bound is 0', async () => {
+    TestBed.configureTestingModule({ providers: [provideGyro({ maxIdleEntries: 0 })] });
+    const handler = vi.fn(async () => seed);
+    const list = defineQuery({ handler });
+    const first = mount(list);
+    await vi.waitFor(() => expect(first.ref.status()).toBe('success'));
+    first.fixture.destroy();
+
+    const { ref } = mount(list);
+
+    expect(snapshot(ref)).toEqual({
+      status: 'pending',
+      data: undefined,
+      isLoading: true,
+      isFetching: true,
+    });
+    expect(handler).toHaveBeenCalledTimes(2);
+  });
+
+  it('lands the late result of an entry evicted mid-fetch nowhere, leaving the newer entry for its args alone', async () => {
+    TestBed.configureTestingModule({ providers: [provideGyro({ maxIdleEntries: 0 })] });
+    const { query, calls } = controlledQueryByArgs<string>();
+    const first = mountWithArgs(query, '1');
+    first.fixture.destroy();
+    const { ref } = mountWithArgs(query, '1');
+
+    calls[0].resolve({ id: '1', title: 'Stale' });
+    await new Promise((settled) => setTimeout(settled));
+
+    expect(snapshot(ref)).toEqual({
+      status: 'pending',
+      data: undefined,
+      isLoading: true,
+      isFetching: true,
+    });
+    calls[1].resolve(seed[0]);
+    await vi.waitFor(() => expect(ref.data()).toEqual(seed[0]));
   });
 });
