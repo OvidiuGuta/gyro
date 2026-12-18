@@ -1,6 +1,7 @@
 import { TestBed } from '@angular/core/testing';
 import { tasks } from '@gyro/mocks';
 import { NG_GYRO } from 'ng-gyro';
+import { NG_GYRO_TESTING } from 'ng-gyro/testing';
 import { App } from './app';
 
 describe('App', () => {
@@ -19,5 +20,9 @@ describe('App', () => {
     const fixture = TestBed.createComponent(App);
     await fixture.whenStable();
     expect(fixture.nativeElement.textContent).toContain(NG_GYRO);
+  });
+
+  it('resolves the ng-gyro/testing secondary entry point by package name', () => {
+    expect(NG_GYRO_TESTING).toBe('ng-gyro/testing');
   });
 });

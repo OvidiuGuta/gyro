@@ -4,7 +4,7 @@ import { type Task, tasks } from '@gyro/mocks';
 describe('library test setup', () => {
   it('serves GET /api/tasks from @gyro/mocks', async () => {
     const response = await fetch('/api/tasks');
-    const body: Task[] = await response.json();
+    const body = (await response.json()) as Task[];
 
     expect(response.status).toBe(200);
     expect(body).toEqual(tasks);
