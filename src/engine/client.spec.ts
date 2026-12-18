@@ -474,4 +474,61 @@ describe('SpikeClient — deduped queries, cleanup, and timeline', () => {
       vi.useRealTimers();
     }
   });
+
+  it('exposes a read-only inspect() snapshot of active subscriptions, cached entries, and tag-to-query mappings', async () => {
+    const client = createSpikeClient();
+
+    const listHandle = client.query(api.tasks.listFiltered, { status: 'open' });
+    const summaryHandle = client.query(api.tasks.summary);
+    const feedHandle = client.paginatedQuery(api.tasks.feed, { limit: 2 });
+
+    await waitFor(
+      () =>
+        listHandle.status() === 'success' &&
+        summaryHandle.status() === 'success' &&
+        feedHandle.status() === 'success',
+    );
+
+    const snapshot = client.inspect();
+    expect(snapshot.entries).toHaveLength(3);
+
+    const openEntry = snapshot.entries.find((e) => e.queryKey === 'tasks.listFiltered');
+    expect(openEntry).toMatchObject({
+      kind: 'query',
+      queryKey: 'tasks.listFiltered',
+      subscriberCount: 1,
+      status: 'success',
+      stale: false,
+      inFlight: false,
+      polling: false,
+      optimisticLayerCount: 0,
+    });
+    expect(openEntry?.tags).toContain(taskTags.byStatus('open'));
+
+    const feedEntry = snapshot.entries.find((e) => e.queryKey === 'tasks.feed');
+    expect(feedEntry).toMatchObject({
+      kind: 'paginated',
+      queryKey: 'tasks.feed',
+      subscriberCount: 1,
+      status: 'success',
+      pageCount: 1,
+      itemCount: 2,
+    });
+
+    expect(snapshot.tagIndex[taskTags.byStatus('open')]).toContain(openEntry?.cacheKey);
+    expect(snapshot.tagIndex[taskTags.summary()]).toContain('tasks.summary');
+    expect(snapshot.tagIndex[taskTags.all()]).toContain(feedEntry?.cacheKey);
+
+    // Unsubscribing drops subscriberCount to 0 and invalidation marks it stale
+    summaryHandle.unsubscribe();
+    await client.invalidate(taskTags.summary());
+
+    const afterUnsub = client.inspect();
+    const summaryAfter = afterUnsub.entries.find((e) => e.queryKey === 'tasks.summary');
+    expect(summaryAfter?.subscriberCount).toBe(0);
+    expect(summaryAfter?.stale).toBe(true);
+
+    listHandle.unsubscribe();
+    feedHandle.unsubscribe();
+  });
 });

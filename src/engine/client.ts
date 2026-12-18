@@ -63,6 +63,26 @@ export interface SpikeClientOptions {
   readonly invalidateCoalesceMs?: number;
 }
 
+export interface CacheEntrySnapshot {
+  readonly kind: 'query' | 'paginated';
+  readonly queryKey: string;
+  readonly cacheKey: string;
+  readonly tags: readonly string[];
+  readonly subscriberCount: number;
+  readonly status: QueryStatus;
+  readonly stale: boolean;
+  readonly inFlight: boolean;
+  readonly polling: boolean;
+  readonly optimisticLayerCount: number;
+  readonly pageCount?: number;
+  readonly itemCount?: number;
+}
+
+export interface ClientSnapshot {
+  readonly entries: readonly CacheEntrySnapshot[];
+  readonly tagIndex: Readonly<Record<string, readonly string[]>>;
+}
+
 export interface SpikeClient {
   query<TData>(def: QueryDefinition<void, TData>): QueryHandle<TData>;
   query<TArgs, TData>(def: QueryDefinition<TArgs, TData>, args: TArgs): QueryHandle<TData>;
@@ -96,6 +116,7 @@ export interface SpikeClient {
   getTimeline(): readonly TimelineEvent[];
   clearTimeline(): void;
   onTimeline(listener: TimelineListener): () => void;
+  inspect(): ClientSnapshot;
 }
 
 type FetchReason = 'invalidate' | 'poll' | 'stale';
@@ -1253,6 +1274,56 @@ export function createSpikeClient(options: SpikeClientOptions = {}): SpikeClient
     return createWebSocketChannel(wsOptions, { timeline });
   }
 
+  function inspect(): ClientSnapshot {
+    const entries: CacheEntrySnapshot[] = [];
+
+    for (const entry of cache.values()) {
+      entries.push({
+        kind: 'query',
+        queryKey: entry.queryKey,
+        cacheKey: entry.cacheKey,
+        tags: [...entry.tags],
+        subscriberCount: entry.subscribers.size,
+        status: entry.status(),
+        stale: entry.stale,
+        inFlight: entry.inFlight !== null,
+        polling: entry.pollTimer !== null,
+        optimisticLayerCount: entry.optimisticLayers.length,
+      });
+    }
+
+    for (const entry of paginatedCache.values()) {
+      entries.push({
+        kind: 'paginated',
+        queryKey: entry.queryKey,
+        cacheKey: entry.cacheKey,
+        tags: [...entry.tags],
+        subscriberCount: entry.subscribers.size,
+        status: entry.status(),
+        stale: entry.stale,
+        inFlight: entry.inFlight !== null || entry.nextPageInFlight !== null,
+        polling: false,
+        optimisticLayerCount: 0,
+        pageCount: entry.pageCount(),
+        itemCount: entry.items().length,
+      });
+    }
+
+    entries.sort((a, b) => a.cacheKey.localeCompare(b.cacheKey));
+
+    const tagMap: Record<string, readonly string[]> = {};
+    for (const [tag, keys] of Array.from(tagIndex.entries()).sort(([a], [b]) =>
+      a.localeCompare(b),
+    )) {
+      tagMap[tag] = Array.from(keys).sort((a, b) => a.localeCompare(b));
+    }
+
+    return {
+      entries,
+      tagIndex: tagMap,
+    };
+  }
+
   return {
     query: query as SpikeClient['query'],
     paginatedQuery: paginatedQuery as SpikeClient['paginatedQuery'],
@@ -1265,5 +1336,6 @@ export function createSpikeClient(options: SpikeClientOptions = {}): SpikeClient
     getTimeline: () => timeline.getEvents(),
     clearTimeline: () => timeline.clear(),
     onTimeline: (listener) => timeline.subscribe(listener),
+    inspect,
   };
 }
