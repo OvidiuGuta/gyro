@@ -1,7 +1,7 @@
 # 06 — CI workflow
 
 **Epic:** 2
-**Status:** todo
+**Status:** in-progress
 **Label:** ready-for-agent
 **Blocked by:** #4, #5
 **Integration:** deferred to #7

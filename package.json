@@ -6,7 +6,7 @@
     "start": "ng serve",
     "build": "ng build ng-gyro",
     "watch": "ng build ng-gyro --watch --configuration development",
-    "test": "ng test",
+    "test": "pnpm build && ng test",
     "e2e": "pnpm build && ng e2e",
     "lint": "ng lint",
     "typecheck": "pnpm build && tsc -b --noEmit",
