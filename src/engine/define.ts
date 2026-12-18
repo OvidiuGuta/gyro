@@ -74,17 +74,23 @@ export function defineQuery<TArgs, TData>(
 
 export function defineMutation<TArgs = void, TResult = unknown>(
   config: MutationConfig<TArgs, TResult>,
-): MutationDefinition<TArgs, TResult> {
+): MutationDefinition<unknown extends TArgs ? void : TArgs, TResult> {
   return {
     kind: 'mutation',
     key: config.key,
-    mutate: config.mutate,
-    resolveInvalidates(args: TArgs, result: TResult): readonly Tag[] {
+    mutate: config.mutate as MutationDefinition<
+      unknown extends TArgs ? void : TArgs,
+      TResult
+    >['mutate'],
+    resolveInvalidates(
+      args: unknown extends TArgs ? void : TArgs,
+      result: TResult,
+    ): readonly Tag[] {
       if (!config.invalidates) {
         return [];
       }
       return typeof config.invalidates === 'function'
-        ? config.invalidates(args, result)
+        ? config.invalidates(args as TArgs, result)
         : config.invalidates;
     },
   };

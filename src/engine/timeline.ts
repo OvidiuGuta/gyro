@@ -3,10 +3,17 @@ export type TimelineEventType =
   | 'unsubscribe'
   | 'entry:inactive'
   | 'cache:hit'
+  | 'cache:stale'
   | 'dedup:join'
   | 'fetch:start'
   | 'fetch:success'
-  | 'fetch:error';
+  | 'fetch:error'
+  | 'mutation:start'
+  | 'mutation:success'
+  | 'mutation:error'
+  | 'invalidate'
+  | 'poll:tick'
+  | 'poll:coalesce';
 
 export interface TimelineEvent {
   readonly seq: number;

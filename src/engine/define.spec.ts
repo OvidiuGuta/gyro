@@ -66,8 +66,36 @@ describe('authoring surface (defineTag, defineQuery, defineMutation)', () => {
       'tasks',
       'tasks:status:open',
     ]);
+    expect(api.tasks.listFiltered.resolveTags({ status: 'open' })).toEqual(['tasks:status:open']);
+    expect(api.tasks.listFiltered.resolveTags({})).toEqual(['tasks']);
     expect(api.tasks.byId.resolveTags({ id: 'task-2' })).toEqual(['task:task-2']);
     expect(api.tasks.summary.resolveTags(undefined)).toEqual(['tasks:summary']);
+
+    expect(
+      api.tasks.update.resolveInvalidates(
+        { id: 'task-1', title: 'Renamed' },
+        {
+          id: 'task-1',
+          title: 'Renamed',
+          status: 'open',
+          updatedAt: '2026-01-01T10:00:00.000Z',
+          version: 2,
+        },
+      ),
+    ).toEqual(['task:task-1', 'tasks', 'tasks:status:open', 'tasks:summary']);
+
+    expect(
+      api.tasks.update.resolveInvalidates(
+        { id: 'task-1', status: 'done' },
+        {
+          id: 'task-1',
+          title: 'Renamed',
+          status: 'done',
+          updatedAt: '2026-01-01T10:00:00.000Z',
+          version: 2,
+        },
+      ),
+    ).toEqual(['task:task-1', 'tasks', 'tasks:status:open', 'tasks:status:done', 'tasks:summary']);
 
     expectTypeOf(api.tasks.list.fetch).returns.resolves.toEqualTypeOf<TaskListResponse>();
     expectTypeOf(api.tasks.byId.fetch).returns.resolves.toEqualTypeOf<Task>();

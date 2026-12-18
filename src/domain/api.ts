@@ -24,27 +24,35 @@ async function fetchJson<T>(url: string, init?: RequestInit): Promise<T> {
   return (await response.json()) as T;
 }
 
+async function fetchTaskList(args: TaskListQuery, ctx: QueryFetchContext): Promise<TaskListResponse> {
+  const params = new URLSearchParams();
+  if (args.status) {
+    params.set('status', args.status);
+  }
+  if (args.cursor) {
+    params.set('cursor', args.cursor);
+  }
+  if (args.limit !== undefined) {
+    params.set('limit', String(args.limit));
+  }
+  const qs = params.toString();
+  const url = qs ? `/api/tasks?${qs}` : '/api/tasks';
+  return fetchJson<TaskListResponse>(url, { signal: ctx.signal });
+}
+
 export const api = {
   tasks: {
     list: defineQuery({
       key: 'tasks.list',
       tags: (args) =>
         args.status ? [taskTags.all(), taskTags.byStatus(args.status)] : [taskTags.all()],
-      fetch: async (args: TaskListQuery, ctx: QueryFetchContext) => {
-        const params = new URLSearchParams();
-        if (args.status) {
-          params.set('status', args.status);
-        }
-        if (args.cursor) {
-          params.set('cursor', args.cursor);
-        }
-        if (args.limit !== undefined) {
-          params.set('limit', String(args.limit));
-        }
-        const qs = params.toString();
-        const url = qs ? `/api/tasks?${qs}` : '/api/tasks';
-        return fetchJson<TaskListResponse>(url, { signal: ctx.signal });
-      },
+      fetch: fetchTaskList,
+    }),
+
+    listFiltered: defineQuery({
+      key: 'tasks.listFiltered',
+      tags: (args) => (args.status ? [taskTags.byStatus(args.status)] : [taskTags.all()]),
+      fetch: fetchTaskList,
     }),
 
     byId: defineQuery({
@@ -83,12 +91,21 @@ export const api = {
 
     update: defineMutation({
       key: 'tasks.update',
-      invalidates: (args, updated) => [
-        taskTags.byId(args.id),
-        taskTags.all(),
-        taskTags.byStatus(updated.status),
-        taskTags.summary(),
-      ],
+      invalidates: (args, updated) =>
+        args.status !== undefined
+          ? [
+              taskTags.byId(args.id),
+              taskTags.all(),
+              taskTags.byStatus('open'),
+              taskTags.byStatus('done'),
+              taskTags.summary(),
+            ]
+          : [
+              taskTags.byId(args.id),
+              taskTags.all(),
+              taskTags.byStatus(updated.status),
+              taskTags.summary(),
+            ],
       mutate: async (args: UpdateTaskInput) => {
         const { id, ...patch } = args;
         return fetchJson<Task>(`/api/tasks/${encodeURIComponent(id)}`, {
