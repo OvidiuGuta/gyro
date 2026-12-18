@@ -6,7 +6,8 @@
     "start": "ng serve",
     "build": "ng build ng-gyro",
     "watch": "ng build ng-gyro --watch --configuration development",
-    "test": "ng test"
+    "test": "ng test",
+    "e2e": "pnpm build && ng e2e"
   },
   "private": true,
   "packageManager": "pnpm@11.22.0",
@@ -24,8 +25,10 @@
     "@angular/build": "^22.3.2",
     "@angular/cli": "^22.3.2",
     "@angular/compiler-cli": "^22.3.0",
+    "@playwright/test": "1.66.1",
     "jsdom": "^31.0.0",
     "msw": "^3.0.11",
+    "playwright-ng-schematics": "22.1.4",
     "prettier": "^3.8.1",
     "typescript": "~6.0.2",
     "vitest": "^5.0.0"
