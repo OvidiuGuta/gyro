@@ -4,6 +4,7 @@ import {
   inject,
   Injectable,
   input,
+  PLATFORM_ID,
   signal,
   type Signal,
 } from '@angular/core';
@@ -655,5 +656,52 @@ describe('idle entries', () => {
     });
     calls[1].resolve(seed[0]);
     await vi.waitFor(() => expect(ref.data()).toEqual(seed[0]));
+  });
+});
+
+describe('on the server platform', () => {
+  beforeEach(() =>
+    TestBed.configureTestingModule({ providers: [{ provide: PLATFORM_ID, useValue: 'server' }] }),
+  );
+
+  it('stays pending with no data, never calling the handler', async () => {
+    const { list, handler } = controlledQuery();
+    const { fixture, ref } = mount(list);
+    await fixture.whenStable();
+
+    expect(snapshot(ref)).toEqual({
+      status: 'pending',
+      data: undefined,
+      isLoading: false,
+      isFetching: false,
+    });
+    expect(handler).not.toHaveBeenCalled();
+  });
+
+  it('reports idle while the args are SKIP, and pending without a call once they exist', () => {
+    const { query, handler } = controlledQueryByArgs<string>();
+    const { ref, setArgs } = mountWithArgs(query, SKIP);
+
+    expect(ref.status()).toBe('idle');
+    setArgs('1');
+
+    expect(ref.status()).toBe('pending');
+    expect(handler).not.toHaveBeenCalled();
+  });
+
+  it('throws nothing and leaves no timer behind, mounted or destroyed', async () => {
+    vi.useFakeTimers();
+    try {
+      const { list } = controlledQuery();
+      const { fixture } = mount(list);
+      const other = mountWithArgs(controlledQueryByArgs<string>().query, '1');
+      other.setArgs('2');
+      fixture.destroy();
+      other.fixture.destroy();
+
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

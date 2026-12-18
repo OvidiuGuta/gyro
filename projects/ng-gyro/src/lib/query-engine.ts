@@ -1,7 +1,9 @@
+import { isPlatformServer } from '@angular/common';
 import {
   EnvironmentInjector,
   inject,
   Injectable,
+  PLATFORM_ID,
   runInInjectionContext,
   signal,
   untracked,
@@ -42,12 +44,15 @@ interface DefinitionCache {
 /**
  * Gyro's cache for one root injector: owns the Setup Factory results, the Cache Entries, the
  * Tag Index and the idle set, and runs fetches.
+ * On the server platform it never calls a handler, so every entry stays `pending`; Setup
+ * Factories still run, so definitions and their tags resolve the same on both platforms.
  * Internal; components reach it only through `injectQuery`.
  */
 @Injectable({ providedIn: 'root' })
 export class QueryEngine {
   private readonly injector = inject(EnvironmentInjector);
   private readonly maxIdleEntries = inject(GYRO_CONFIG).maxIdleEntries;
+  private readonly isServer = isPlatformServer(inject(PLATFORM_ID));
   // Keyed by the definition object itself, a definition's identity being its module export.
   // `never` args admit every definition.
   private readonly definitions = new Map<QueryDefinition<never, unknown>, DefinitionCache>();
@@ -93,13 +98,14 @@ export class QueryEngine {
 
   /**
    * Subscribes to the entry. Fetches unless it already holds data or a fetch is running, so
-   * concurrent subscribers share one request.
+   * concurrent subscribers share one request. Never fetches on the server platform.
    */
   subscribe(entry: CacheEntry<unknown>): void {
     // Untracked: subscribing reads and writes entry signals, and must not leak into a caller's reactive context.
     untracked(() => {
       entry.subscribers++;
-      if (entry.status() !== 'success' && !entry.isFetching()) void this.fetch(entry);
+      if (this.isServer || entry.status() === 'success' || entry.isFetching()) return;
+      void this.fetch(entry);
     });
   }
 
