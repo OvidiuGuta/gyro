@@ -1,0 +1,207 @@
+import { isPlatformServer } from '@angular/common';
+import {
+  EnvironmentInjector,
+  inject,
+  Injectable,
+  PLATFORM_ID,
+  runInInjectionContext,
+  signal,
+  untracked,
+} from '@angular/core';
+import { GYRO_CONFIG } from './config';
+import type { QueryContext, QueryDefinition, QueryStatus, ResolvedQuery } from './query';
+import type { Tag } from './tag';
+
+/** The shared record behind every ref to one definition and args, holding the server's data. */
+export class CacheEntry<TData> {
+  /** The authoritative data from the last successful fetch. */
+  readonly serverData = signal<TData | undefined>(undefined);
+  /** Bumped on every write to `serverData`, so later writers can tell when it moved on. */
+  serverVersion = 0;
+  readonly error = signal<unknown>(undefined);
+  readonly status = signal<QueryStatus>('pending');
+  readonly isFetching = signal(false);
+  /** Set once the entry leaves the cache, so a ref still holding it looks its args up afresh. */
+  readonly evicted = signal(false);
+  subscribers = 0;
+  /** The controller whose `signal` the in-flight fetch's handler holds; unset once it settles. */
+  controller: AbortController | undefined;
+
+  /**
+   * @param run the definition's handler bound to this entry's args
+   * @param tags the tags resolved from this entry's args
+   * @param removeFromDefinition drops this entry from its definition's entries, on eviction
+   */
+  constructor(
+    readonly run: (ctx: QueryContext) => Promise<TData>,
+    readonly tags: readonly Tag[],
+    readonly removeFromDefinition: () => void,
+  ) {}
+}
+
+/** What the engine keeps per definition: its Setup Factory's result and its entries by args key. */
+interface DefinitionCache {
+  readonly query: ResolvedQuery<never, unknown>;
+  readonly entries: Map<string, CacheEntry<unknown>>;
+}
+
+/**
+ * Gyro's cache for one root injector: owns the Setup Factory results, the Cache Entries, the
+ * Tag Index and the idle set, and runs fetches.
+ * On the server platform it never calls a handler, so every entry stays `pending`; Setup
+ * Factories still run, so definitions and their tags resolve the same on both platforms.
+ * Internal; components reach it only through `injectQuery`.
+ */
+@Injectable({ providedIn: 'root' })
+export class QueryEngine {
+  private readonly injector = inject(EnvironmentInjector);
+  private readonly maxIdleEntries = inject(GYRO_CONFIG).maxIdleEntries;
+  private readonly isServer = isPlatformServer(inject(PLATFORM_ID));
+  // Keyed by the definition object itself, a definition's identity being its module export.
+  // `never` args admit every definition.
+  private readonly definitions = new Map<QueryDefinition<never, unknown>, DefinitionCache>();
+  /** Tag to the entries that carry it, filled as entries are created, for invalidation to resolve. */
+  private readonly tagIndex = new Map<Tag, Set<CacheEntry<unknown>>>();
+  /**
+   * Entries with no subscriber, least recently used first: a Set keeps insertion order, and an
+   * entry is re-inserted each time it goes idle. A new entry, or one just looked up, joins it only
+   * once its last subscriber leaves, or once the caller that looked it up releases it unsubscribed.
+   */
+  private readonly idle = new Set<CacheEntry<unknown>>();
+
+  /**
+   * The entry for `def` and `args`, created on first use. Args equal in value share one entry.
+   * The first call for `def` runs its Setup Factory.
+   * The entry leaves the idle set here as well as on `subscribe`, so it stays cached until the
+   * caller subscribes; a caller that moves on first hands it back with `release`. Another caller
+   * leaving can still put it back and evict it before this one subscribes: a caller tracks
+   * `evicted` and looks up again when it flips, never subscribing to an entry out of the cache.
+   */
+  entryFor<TArgs, TData>(def: QueryDefinition<TArgs, TData>, args: TArgs): CacheEntry<TData> {
+    const cache = this.definitions.get(def) ?? this.setUp(def);
+    // Safe, both casts: `cache` was created by `setUp` from `def`, so its query and every entry
+    // under it carry `def`'s args and data types.
+    const query = cache.query as ResolvedQuery<TArgs, TData>;
+    const key = argsKey(args);
+    const existing = cache.entries.get(key) as CacheEntry<TData> | undefined;
+    if (existing) {
+      this.idle.delete(existing);
+      return existing;
+    }
+
+    const entry = new CacheEntry(
+      (ctx) => query.handler(args, ctx),
+      query.tags(args),
+      () => cache.entries.delete(key),
+    );
+    cache.entries.set(key, entry);
+    for (const tag of entry.tags) {
+      const tagged = this.tagIndex.get(tag) ?? new Set();
+      this.tagIndex.set(tag, tagged.add(entry));
+    }
+    return entry;
+  }
+
+  /**
+   * Subscribes to the entry. Fetches unless it already holds data or a fetch is running, so
+   * concurrent subscribers share one request. Never fetches on the server platform.
+   */
+  subscribe(entry: CacheEntry<unknown>): void {
+    // Untracked: subscribing reads and writes entry signals, and must not leak into a caller's reactive context.
+    untracked(() => {
+      entry.subscribers++;
+      this.idle.delete(entry);
+      if (this.isServer || entry.status() === 'success' || entry.isFetching()) return;
+      void this.fetch(entry);
+    });
+  }
+
+  /**
+   * Releases one subscription taken by `subscribe`. The last one leaving idles the entry, as
+   * `release` does. A running fetch carries on either way: an evicted entry is out of every
+   * lookup, so its late result lands where nothing reads it.
+   */
+  unsubscribe(entry: CacheEntry<unknown>): void {
+    entry.subscribers--;
+    this.release(entry);
+  }
+
+  /**
+   * Hands back an entry the caller looked up but left without subscribing. With no subscriber it
+   * becomes the most recently used idle entry, evicting the least recently used once the set
+   * passes its bound. An entry already evicted stays out.
+   */
+  release(entry: CacheEntry<unknown>): void {
+    // Untracked: a caller's effect must not track `evicted`, nor the writes an eviction makes.
+    untracked(() => {
+      if (entry.subscribers > 0 || entry.evicted()) return;
+      this.idle.add(entry);
+      for (const oldest of this.idle) {
+        if (this.idle.size <= this.maxIdleEntries) break;
+        this.evict(oldest);
+      }
+    });
+  }
+
+  /**
+   * Forgets an idle entry: out of the idle set, its definition's entries and the Tag Index, and
+   * flagged evicted for any ref that looked it up but has not subscribed yet.
+   */
+  private evict(entry: CacheEntry<unknown>) {
+    this.idle.delete(entry);
+    entry.removeFromDefinition();
+    entry.evicted.set(true);
+    for (const tag of entry.tags) {
+      const tagged = this.tagIndex.get(tag);
+      tagged?.delete(entry);
+      if (tagged?.size === 0) this.tagIndex.delete(tag);
+    }
+  }
+
+  /**
+   * Runs `def`'s Setup Factory in this root injector, outside any caller's reactive context, so
+   * it may `inject()` and its signal reads track nothing.
+   */
+  private setUp(def: QueryDefinition<never, unknown>): DefinitionCache {
+    const query = untracked(() => runInInjectionContext(this.injector, def.setup));
+    const cache = { query, entries: new Map() };
+    this.definitions.set(def, cache);
+    return cache;
+  }
+
+  /**
+   * Runs the entry's handler once; its result or its failure lands in that entry, whatever the
+   * subscribers moved on to meanwhile. Never rejects.
+   */
+  private async fetch<TData>(entry: CacheEntry<TData>) {
+    entry.isFetching.set(true);
+    entry.controller = new AbortController();
+    try {
+      const data = await entry.run({ signal: entry.controller.signal });
+      entry.serverData.set(data);
+      entry.serverVersion++;
+      entry.error.set(undefined);
+      entry.status.set('success');
+    } catch (error) {
+      entry.error.set(error);
+      entry.status.set('error');
+    } finally {
+      entry.controller = undefined;
+      entry.isFetching.set(false);
+    }
+  }
+}
+
+/**
+ * Serializes JSON-like args to a stable key: object keys sorted, `undefined` fields dropped.
+ * A zero-arg query's `undefined` args give the empty key.
+ */
+function argsKey(args: unknown): string {
+  return (
+    JSON.stringify(args, (_key, value: unknown) =>
+      typeof value === 'object' && value !== null && !Array.isArray(value)
+        ? Object.fromEntries(Object.entries(value).sort(([a], [b]) => (a < b ? -1 : 1)))
+        : value,
+    ) ?? ''
+  );
+}

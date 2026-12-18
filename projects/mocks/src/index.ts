@@ -13,7 +13,7 @@ export interface Task {
   version: number;
 }
 
-/** The hardcoded tasks `GET /api/tasks` serves. */
+/** The seed tasks the in-memory store starts from, and returns to on `resetTaskStore()`. */
 export const tasks: readonly Task[] = [
   {
     id: '1',
@@ -38,5 +38,21 @@ export const tasks: readonly Task[] = [
   },
 ];
 
+const seededTasks = (): Task[] => tasks.map((task) => ({ ...task }));
+
+/** The fake API's in-memory task store; it lives as long as the page or the test file. */
+let taskStore = seededTasks();
+
+/** Puts the store back to the seed tasks. The Vitest setup calls it after every test. */
+export function resetTaskStore(): void {
+  taskStore = seededTasks();
+}
+
 /** Every request handler of the fake API. */
-export const handlers = [http.get('/api/tasks', () => HttpResponse.json(tasks))];
+export const handlers = [
+  http.get('/api/tasks', () => HttpResponse.json(taskStore)),
+  http.get<{ id: string }>('/api/tasks/:id', ({ params }) => {
+    const task = taskStore.find(({ id }) => id === params.id);
+    return task ? HttpResponse.json(task) : new HttpResponse(null, { status: 404 });
+  }),
+];

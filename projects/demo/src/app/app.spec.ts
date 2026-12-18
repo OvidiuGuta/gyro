@@ -1,25 +1,28 @@
 import { TestBed } from '@angular/core/testing';
-import { tasks } from '@gyro/mocks';
-import { NG_GYRO } from 'ng-gyro';
+import { provideRouter, withComponentInputBinding } from '@angular/router';
+import { RouterTestingHarness } from '@angular/router/testing';
 import { NG_GYRO_TESTING } from 'ng-gyro/testing';
-import { App } from './app';
+import { routes } from './app.routes';
+import { TaskDetail } from './tasks/task-detail/task-detail';
+import { TaskList } from './tasks/task-list/task-list';
 
-describe('App', () => {
-  it('lists the titles of the tasks served by GET /api/tasks', async () => {
-    const fixture = TestBed.createComponent(App);
-    await vi.waitFor(async () => {
-      await fixture.whenStable();
-      const items = fixture.nativeElement.querySelectorAll('li');
-      expect([...items].map((li: HTMLElement) => li.textContent?.trim())).toEqual(
-        tasks.map((task) => task.title),
-      );
-    });
+describe('App routes', () => {
+  it('shows the task list at /', async () => {
+    TestBed.configureTestingModule({ providers: [provideRouter(routes)] });
+    const harness = await RouterTestingHarness.create();
+
+    await harness.navigateByUrl('/', TaskList);
   });
 
-  it('shows the ng-gyro placeholder export', async () => {
-    const fixture = TestBed.createComponent(App);
-    await fixture.whenStable();
-    expect(fixture.nativeElement.textContent).toContain(NG_GYRO);
+  it('shows the task at /tasks/:id, with the id bound from the route', async () => {
+    TestBed.configureTestingModule({
+      providers: [provideRouter(routes, withComponentInputBinding())],
+    });
+    const harness = await RouterTestingHarness.create();
+
+    const detail = await harness.navigateByUrl('/tasks/2', TaskDetail);
+
+    expect(detail.id()).toBe('2');
   });
 
   it('resolves the ng-gyro/testing secondary entry point by package name', () => {
