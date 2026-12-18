@@ -1,5 +1,7 @@
 # Sync model spike
 
+**Status:** ready-for-review
+
 A throwaway framework-free prototype of tag invalidation, exercising both runtime sync mechanics and authoring ergonomics across 8 real-world REST, SSE and WS scenarios on MSW. It ends by recording the confirmed or amended sync model as an ADR and keeping the prototype only on a `proto/` branch so workspace setup starts clean.
 
 ## Decisions
