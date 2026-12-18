@@ -21,6 +21,8 @@ export class CacheEntry<TData> {
   readonly error = signal<unknown>(undefined);
   readonly status = signal<QueryStatus>('pending');
   readonly isFetching = signal(false);
+  /** Set once the entry leaves the cache, so a ref still holding it looks its args up afresh. */
+  readonly evicted = signal(false);
   subscribers = 0;
 
   /**
@@ -68,8 +70,9 @@ export class QueryEngine {
   /**
    * The entry for `def` and `args`, created on first use. Args equal in value share one entry.
    * The first call for `def` runs its Setup Factory.
-   * The entry leaves the idle set here rather than on `subscribe`, so nothing evicts it between
-   * this lookup and the caller's subscription.
+   * The entry leaves the idle set here rather than on `subscribe`, but another subscriber leaving
+   * can put it back and evict it before the caller subscribes: a caller tracks `evicted` and looks
+   * up again when it flips, never subscribing to an entry out of the cache.
    */
   entryFor<TArgs, TData>(def: QueryDefinition<TArgs, TData>, args: TArgs): CacheEntry<TData> {
     const cache = this.definitions.get(def) ?? this.setUp(def);
@@ -124,10 +127,14 @@ export class QueryEngine {
     }
   }
 
-  /** Forgets an idle entry: out of the idle set, its definition's entries and the Tag Index. */
+  /**
+   * Forgets an idle entry: out of the idle set, its definition's entries and the Tag Index, and
+   * flagged evicted for any ref that looked it up but has not subscribed yet.
+   */
   private evict(entry: CacheEntry<unknown>) {
     this.idle.delete(entry);
     entry.removeFromDefinition();
+    entry.evicted.set(true);
     for (const tag of entry.tags) {
       const tagged = this.tagIndex.get(tag);
       tagged?.delete(entry);

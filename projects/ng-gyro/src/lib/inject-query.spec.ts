@@ -657,6 +657,45 @@ describe('idle entries', () => {
     calls[1].resolve(seed[0]);
     await vi.waitFor(() => expect(ref.data()).toEqual(seed[0]));
   });
+
+  it('keeps the default bound when maxIdleEntries is given as undefined', async () => {
+    TestBed.configureTestingModule({ providers: [provideGyro({ maxIdleEntries: undefined })] });
+    const handler = vi.fn(async () => seed);
+    const list = defineQuery({ handler });
+    const first = mount(list);
+    await vi.waitFor(() => expect(first.ref.status()).toBe('success'));
+    first.fixture.destroy();
+
+    const { ref } = mount(list);
+
+    expect(ref.data()).toEqual(seed);
+    expect(handler).toHaveBeenCalledTimes(1);
+  });
+
+  it('never leaves a ref on an entry evicted before it subscribed, so its args keep one shared entry', async () => {
+    TestBed.configureTestingModule({ providers: [provideGyro({ maxIdleEntries: 0 })] });
+    const { byId, handler } = instantQueryById();
+    const leaving = mountWithArgs(byId, '1');
+    await vi.waitFor(() => expect(leaving.ref.status()).toBe('success'));
+
+    @Component({ selector: 'lib-late-host', template: '' })
+    class LateHost {
+      readonly task = injectQuery(byId, () => '1');
+    }
+    const late = TestBed.createComponent(LateHost);
+    // Reading the ref looks its entry up; the component subscribes only on its first render.
+    late.componentInstance.task.data();
+    leaving.fixture.destroy();
+    late.detectChanges();
+    const joining = mountWithArgs(byId, '1');
+    await vi.waitFor(() => expect(joining.ref.status()).toBe('success'));
+    late.destroy();
+
+    const { ref } = mountWithArgs(byId, '1');
+
+    expect(ref.data()).toEqual({ id: '1', title: 'Task 1' });
+    expect(handler).toHaveBeenCalledTimes(2);
+  });
 });
 
 describe('on the server platform', () => {

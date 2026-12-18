@@ -19,5 +19,9 @@ export const GYRO_CONFIG = new InjectionToken<Required<GyroConfig>>('GYRO_CONFIG
  * Optional: `injectQuery` works with no provider at all.
  */
 export function provideGyro(config: GyroConfig = {}): EnvironmentProviders {
-  return makeEnvironmentProviders([{ provide: GYRO_CONFIG, useValue: { ...defaults, ...config } }]);
+  // Field by field, so an option given as `undefined` keeps its default rather than erasing it.
+  const resolved: Required<GyroConfig> = {
+    maxIdleEntries: config.maxIdleEntries ?? defaults.maxIdleEntries,
+  };
+  return makeEnvironmentProviders([{ provide: GYRO_CONFIG, useValue: resolved }]);
 }

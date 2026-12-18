@@ -24,10 +24,14 @@ export function injectQuery<TArgs, TData>(
   args: () => TArgs | typeof SKIP = () => undefined as TArgs,
 ): QueryRef<TData> {
   const engine = inject(QueryEngine);
-  // Args equal in value resolve to the same entry object, so this changes only when they differ.
+  // Args equal in value resolve to the same entry object, so this changes only when they differ,
+  // or when the entry is evicted before the effect below subscribes to it.
   const entry = computed(() => {
     const current = args();
-    return current === SKIP ? undefined : engine.entryFor(def, current);
+    if (current === SKIP) return undefined;
+    const found = engine.entryFor(def, current);
+    found.evicted();
+    return found;
   });
 
   // An effect, not an eager call: a signal input cannot be read until the inputs are set.
