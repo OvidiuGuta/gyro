@@ -1,0 +1,43 @@
+# Runs the six root check scripts on every PR to main and every push to main.
+# Each matrix entry is its own job, so each check shows separately on the PR,
+# and each runs exactly what a developer runs locally: `pnpm <check>`.
+name: CI
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  check:
+    name: ${{ matrix.check }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        check: [lint, typecheck, test, build, e2e, size]
+    steps:
+      - uses: actions/checkout@v7
+
+      # No `version` input: the pnpm version comes from `packageManager` in package.json.
+      - uses: pnpm/action-setup@v6
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: pnpm
+
+      - run: pnpm install --frozen-lockfile
+
+      - if: matrix.check == 'e2e'
+        run: pnpm exec playwright install --with-deps chromium
+
+      - run: pnpm ${{ matrix.check }}
