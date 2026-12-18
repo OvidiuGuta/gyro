@@ -1,14 +1,18 @@
-import { Component, type Signal } from '@angular/core';
+import { Component, input, signal, type Signal } from '@angular/core';
 import { TestBed } from '@angular/core/testing';
-import { injectQuery } from './inject-query';
+import { injectQuery, SKIP } from './inject-query';
 import { defineQuery, type QueryDefinition, type QueryRef, type QueryStatus } from './query';
+import { defineTag, type Tag } from './tag';
 
 interface Task {
   id: string;
   title: string;
 }
 
-const seed: Task[] = [{ id: '1', title: 'Write the sync ADR' }];
+const seed: Task[] = [
+  { id: '1', title: 'Write the sync ADR' },
+  { id: '2', title: 'Set up the workspace' },
+];
 
 /** A promise the test settles by hand, to observe the ref while a fetch runs. */
 function deferred<T>() {
@@ -31,10 +35,41 @@ function mount(list: QueryDefinition<void, Task[]>) {
     readonly tasks = injectQuery(list);
   }
   const fixture = TestBed.createComponent(Host);
+  fixture.detectChanges();
   return { fixture, ref: fixture.componentInstance.tasks };
 }
 
-function snapshot(ref: QueryRef<Task[]>) {
+/** Builds a query by args whose handler the test settles per call, counting its calls. */
+function controlledQueryByArgs<TArgs>() {
+  const calls: { args: TArgs; resolve: (task: Task) => void }[] = [];
+  const handler = vi.fn((args: TArgs) => {
+    const response = deferred<Task>();
+    calls.push({ args, resolve: response.resolve });
+    return response.promise;
+  });
+  return { query: defineQuery({ handler }), handler, calls };
+}
+
+/** Mounts a host component reading `def` with args from a signal the test sets. */
+function mountWithArgs<TArgs, TData>(
+  def: QueryDefinition<TArgs, TData>,
+  initial: NoInfer<TArgs> | typeof SKIP,
+) {
+  const args = signal<TArgs | typeof SKIP>(initial);
+  @Component({ selector: 'lib-args-host', template: '' })
+  class Host {
+    readonly query = injectQuery(def, args);
+  }
+  const fixture = TestBed.createComponent(Host);
+  fixture.detectChanges();
+  const setArgs = (next: NoInfer<TArgs> | typeof SKIP) => {
+    args.set(next);
+    fixture.detectChanges();
+  };
+  return { fixture, ref: fixture.componentInstance.query, setArgs };
+}
+
+function snapshot<TData>(ref: QueryRef<TData>) {
   return {
     status: ref.status(),
     data: ref.data(),
@@ -48,6 +83,22 @@ describe('defineQuery', () => {
     const list = defineQuery({ handler: async () => seed });
 
     expectTypeOf(list).toEqualTypeOf<QueryDefinition<void, Task[]>>();
+  });
+
+  it('infers args from the handler and types a tags resolver against them', () => {
+    const byIdTag = defineTag((id: string) => `task:${id}`);
+    const byId = defineQuery({
+      // A destructured, untyped context, as real handlers write it.
+      handler: async (id: string, { signal }) => (signal.aborted ? undefined : seed[0]),
+      tags: (id) => [byIdTag(id)],
+    });
+
+    expectTypeOf(byId).toEqualTypeOf<QueryDefinition<string, Task | undefined>>();
+    defineQuery({
+      handler: async (id: string) => id,
+      // @ts-expect-error the resolver's args must match the handler's
+      tags: (id: number) => [byIdTag(String(id))],
+    });
   });
 });
 
@@ -141,5 +192,126 @@ describe('injectQuery', () => {
     expectTypeOf(ref.isLoading).toEqualTypeOf<Signal<boolean>>();
     expectTypeOf(ref.isFetching).toEqualTypeOf<Signal<boolean>>();
     expect(ref.status).not.toHaveProperty('set');
+  });
+});
+
+describe('injectQuery with args', () => {
+  it('calls the handler and resolves the tags with the current args', () => {
+    const handler = vi.fn(async (id: string) => seed.find((task) => task.id === id));
+    const tags = vi.fn((id: string): Tag[] => [defineTag((tagId: string) => `task:${tagId}`)(id)]);
+    mountWithArgs(defineQuery({ tags, handler }), '1');
+
+    expect(handler).toHaveBeenCalledWith('1', { signal: expect.any(AbortSignal) });
+    expect(tags).toHaveBeenCalledWith('1');
+  });
+
+  it('resets to an empty loading entry when the args change, until the new data arrives', async () => {
+    const { query, calls } = controlledQueryByArgs<string>();
+    const { ref, setArgs } = mountWithArgs(query, '1');
+    calls[0].resolve(seed[0]);
+    await vi.waitFor(() => expect(ref.data()).toEqual(seed[0]));
+
+    setArgs('2');
+
+    expect(snapshot(ref)).toEqual({
+      status: 'pending',
+      data: undefined,
+      isLoading: true,
+      isFetching: true,
+    });
+    calls[1].resolve(seed[1]);
+    await vi.waitFor(() => expect(ref.data()).toEqual(seed[1]));
+    expect(ref.status()).toBe('success');
+  });
+
+  it('shows an already cached entry at once when the args change back to it, fetching nothing', async () => {
+    const { query, handler, calls } = controlledQueryByArgs<string>();
+    const { ref, setArgs } = mountWithArgs(query, '1');
+    calls[0].resolve(seed[0]);
+    await vi.waitFor(() => expect(ref.data()).toEqual(seed[0]));
+    setArgs('2');
+    calls[1].resolve(seed[1]);
+    await vi.waitFor(() => expect(ref.data()).toEqual(seed[1]));
+
+    setArgs('1');
+
+    expect(snapshot(ref)).toEqual({
+      status: 'success',
+      data: seed[0],
+      isLoading: false,
+      isFetching: false,
+    });
+    expect(handler).toHaveBeenCalledTimes(2);
+  });
+
+  it('lands a late result in its own entry, never under the new args', async () => {
+    const { query, handler, calls } = controlledQueryByArgs<string>();
+    const { ref, setArgs } = mountWithArgs(query, '1');
+    setArgs('2');
+
+    calls[0].resolve(seed[0]);
+    // A macrotask: every microtask the late fetch settles in has run.
+    await new Promise((settled) => setTimeout(settled));
+
+    expect(ref.data()).toBeUndefined();
+    expect(ref.isLoading()).toBe(true);
+    setArgs('1');
+    expect(ref.data()).toEqual(seed[0]);
+    expect(handler).toHaveBeenCalledTimes(2);
+  });
+
+  it('reports idle and sends no request while the args are SKIP, then fetches once they exist', () => {
+    const { query, handler } = controlledQueryByArgs<string>();
+    const { ref, setArgs } = mountWithArgs(query, SKIP);
+
+    expect(snapshot(ref)).toEqual({
+      status: 'idle',
+      data: undefined,
+      isLoading: false,
+      isFetching: false,
+    });
+    expect(handler).not.toHaveBeenCalled();
+
+    setArgs('1');
+
+    expect(ref.status()).toBe('pending');
+    expect(handler).toHaveBeenCalledWith('1', expect.anything());
+  });
+
+  it('shares one entry and one request between args with the same values in any key order', () => {
+    const { query, handler } = controlledQueryByArgs<{
+      status: string;
+      owner: string;
+      search?: string;
+    }>();
+    mountWithArgs(query, { status: 'open', owner: 'ana' });
+    const { setArgs } = mountWithArgs(query, { owner: 'ana', status: 'open', search: undefined });
+    setArgs({ owner: 'ana', status: 'open' });
+
+    expect(handler).toHaveBeenCalledTimes(1);
+  });
+
+  it('takes a signal input as args and rejects args of the wrong type', () => {
+    const byId = defineQuery({
+      handler: async (id: string) => seed.find((task) => task.id === id),
+    });
+
+    @Component({ selector: 'lib-input-host', template: '' })
+    class Host {
+      readonly id = input.required<string>();
+      readonly task = injectQuery(byId, this.id);
+    }
+    const fixture = TestBed.createComponent(Host);
+    fixture.componentRef.setInput('id', '2');
+    fixture.detectChanges();
+
+    expect(fixture.componentInstance.task.status()).toBe('pending');
+    expectTypeOf(fixture.componentInstance.task).toEqualTypeOf<QueryRef<Task | undefined>>();
+    TestBed.runInInjectionContext(() => {
+      // @ts-expect-error byId takes a string id
+      injectQuery(byId, () => 2);
+      // @ts-expect-error byId needs its args
+      injectQuery(byId);
+    });
   });
 });

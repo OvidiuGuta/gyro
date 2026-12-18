@@ -49,4 +49,10 @@ export function resetTaskStore(): void {
 }
 
 /** Every request handler of the fake API. */
-export const handlers = [http.get('/api/tasks', () => HttpResponse.json(taskStore))];
+export const handlers = [
+  http.get('/api/tasks', () => HttpResponse.json(taskStore)),
+  http.get<{ id: string }>('/api/tasks/:id', ({ params }) => {
+    const task = taskStore.find(({ id }) => id === params.id);
+    return task ? HttpResponse.json(task) : new HttpResponse(null, { status: 404 });
+  }),
+];

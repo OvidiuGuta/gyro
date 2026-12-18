@@ -1,8 +1,11 @@
 import { TestBed } from '@angular/core/testing';
+import { provideRouter } from '@angular/router';
 import { tasks } from '@gyro/mocks';
 import { TaskList } from './task-list';
 
 describe('TaskList', () => {
+  beforeEach(() => TestBed.configureTestingModule({ providers: [provideRouter([])] }));
+
   it('shows a loading state, then the titles of the tasks GET /api/tasks serves', async () => {
     const fixture = TestBed.createComponent(TaskList);
     fixture.detectChanges();
@@ -25,6 +28,18 @@ describe('TaskList', () => {
       await fixture.whenStable();
       expect(count('open')).toBe(String(tasks.filter((task) => task.status === 'open').length));
       expect(count('done')).toBe(String(tasks.filter((task) => task.status === 'done').length));
+    });
+  });
+
+  it('links each task to its page', async () => {
+    const fixture = TestBed.createComponent(TaskList);
+
+    await vi.waitFor(async () => {
+      await fixture.whenStable();
+      const links = fixture.nativeElement.querySelectorAll('li a');
+      expect([...links].map((a: HTMLAnchorElement) => a.getAttribute('href'))).toEqual(
+        tasks.map((task) => `/tasks/${task.id}`),
+      );
     });
   });
 });

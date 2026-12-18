@@ -9,7 +9,8 @@ export interface QueryContext {
 /** A read operation, identified by the object `defineQuery` returns. It holds no state. */
 export interface QueryDefinition<TArgs, TData> {
   readonly handler: (args: TArgs, ctx: QueryContext) => Promise<TData>;
-  readonly tags: readonly Tag[];
+  /** The tags the entry for `args` belongs to. */
+  readonly tags: (args: TArgs) => readonly Tag[];
 }
 
 /** `pending` until the first fetch settles; `idle` is reserved for skipped args. */
@@ -30,17 +31,23 @@ export interface QueryRef<TData> {
 type InferredArgs<TArgs> = unknown extends TArgs ? void : TArgs;
 
 /**
- * Declares a query around any async `handler(args, ctx)`, with the tags it belongs to.
+ * Declares a query around any async `handler(args, ctx)`, with the tags it belongs to: a list, or
+ * a resolver from the args, `tags: (id) => [taskTags.byId(id)]`.
  * Args and data are inferred from the handler; an untyped first parameter means a zero-arg query.
+ * Args must be JSON-like: primitives, arrays and plain objects. Write `handler` before a `tags`
+ * resolver: TypeScript infers left to right, so a resolver written first sees `unknown` args
+ * whenever the handler leaves a parameter untyped, such as a destructured `{ signal }`.
  * Export it from a module and pass it to `injectQuery`.
  */
 export function defineQuery<TArgs, TData>(config: {
   readonly handler: (args: TArgs, ctx: QueryContext) => Promise<TData>;
-  readonly tags?: readonly Tag[];
+  readonly tags?: readonly Tag[] | ((args: NoInfer<TArgs>) => readonly Tag[]);
 }): QueryDefinition<InferredArgs<TArgs>, TData> {
+  const { tags = [] } = config;
+  // Safe, both casts: functions typed for `unknown` args accept the `undefined` a zero-arg query passes.
+  type Definition = QueryDefinition<InferredArgs<TArgs>, TData>;
   return {
-    // Safe: a handler typed for `unknown` args accepts the `undefined` a zero-arg query passes.
-    handler: config.handler as QueryDefinition<InferredArgs<TArgs>, TData>['handler'],
-    tags: config.tags ?? [],
+    handler: config.handler as Definition['handler'],
+    tags: (typeof tags === 'function' ? tags : () => tags) as Definition['tags'],
   };
 }

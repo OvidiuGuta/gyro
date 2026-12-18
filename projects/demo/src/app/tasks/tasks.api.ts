@@ -15,3 +15,13 @@ export const list = defineQuery({
     return (await response.json()) as Task[];
   },
 });
+
+/** One task by id, from `GET /api/tasks/:id`. */
+export const byId = defineQuery({
+  handler: async (id: string, { signal }) => {
+    const response = await fetch(`/api/tasks/${encodeURIComponent(id)}`, { signal });
+    if (!response.ok) throw new Error(`GET /api/tasks/${id} failed with ${response.status}`);
+    return (await response.json()) as Task;
+  },
+  tags: (id) => [taskTags.byId(id)],
+});
