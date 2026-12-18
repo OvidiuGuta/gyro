@@ -4,8 +4,8 @@
   "scripts": {
     "ng": "ng",
     "start": "ng serve",
-    "build": "ng build",
-    "watch": "ng build --watch --configuration development",
+    "build": "ng build ng-gyro",
+    "watch": "ng build ng-gyro --watch --configuration development",
     "test": "ng test"
   },
   "private": true,
@@ -29,5 +29,10 @@
     "prettier": "^3.8.1",
     "typescript": "~6.0.2",
     "vitest": "^5.0.0"
+  },
+  "msw": {
+    "workerDirectory": [
+      "projects/demo/public"
+    ]
   }
 }
