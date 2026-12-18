@@ -1,7 +1,10 @@
 import { Component, inject, Injectable, input, signal, type Signal } from '@angular/core';
 import { TestBed } from '@angular/core/testing';
+import { type } from 'arktype';
 import { injectQuery, SKIP } from './inject-query';
 import { defineQuery, type QueryDefinition, type QueryRef, type QueryStatus } from './query';
+import { SchemaValidationError } from './schema-validation';
+import type { StandardSchemaV1 } from './standard-schema';
 import { defineTag, type Tag } from './tag';
 
 interface Task {
@@ -172,6 +175,73 @@ describe('defineQuery with a Setup Factory', () => {
 
     expect(setup).not.toHaveBeenCalled();
     expect(skipped.setup).not.toHaveBeenCalled();
+  });
+});
+
+/** A task as the backend sends it: its timestamp parsed to a `Date` by the schema. */
+const TaskSchema = type({ id: 'string', title: 'string', updatedAt: 'string.date.iso.parse' });
+const wireTask = { id: '1', title: 'Write the sync ADR', updatedAt: '2026-12-01T09:00:00.000Z' };
+
+describe('defineQuery with a schema', () => {
+  it("types data as the schema's output, for a config and a Setup Factory, with no generics", () => {
+    const byId = defineQuery({
+      handler: async (id: string): Promise<unknown> => ({ ...wireTask, id }),
+      tags: (id) => [defineTag((tagId: string) => `task:${tagId}`)(id)],
+      schema: TaskSchema,
+    });
+    const list = defineQuery(() => ({
+      handler: async (): Promise<unknown> => [wireTask],
+      schema: TaskSchema.array(),
+    }));
+
+    expectTypeOf(byId).toEqualTypeOf<QueryDefinition<string, typeof TaskSchema.infer>>();
+    expectTypeOf(list).toEqualTypeOf<QueryDefinition<void, (typeof TaskSchema.infer)[]>>();
+  });
+
+  it("puts a valid response in data as the schema's output", async () => {
+    const byId = defineQuery({
+      handler: async (id: string) => ({ ...wireTask, id }),
+      schema: TaskSchema,
+    });
+    const { ref } = mountWithArgs(byId, '1');
+
+    await vi.waitFor(() => expect(ref.status()).toBe('success'));
+    expect(ref.data()).toEqual({ ...wireTask, updatedAt: new Date(wireTask.updatedAt) });
+  });
+
+  it('reports an invalid response as a SchemaValidationError carrying its issues, keeping it out of data', async () => {
+    const list = defineQuery({
+      handler: async () => [{ ...wireTask, title: 42 }],
+      schema: TaskSchema.array(),
+    });
+    const { ref } = mount(list);
+
+    await vi.waitFor(() => expect(ref.status()).toBe('error'));
+    expect(ref.error()).toBeInstanceOf(SchemaValidationError);
+    expect(ref.error()).toBeInstanceOf(Error);
+    expect(ref.error()).toMatchObject({
+      issues: [{ message: 'must be a string', path: [0, 'title'] }],
+    });
+    expect(ref.data()).toBeUndefined();
+  });
+
+  it('waits for a schema whose validate is async', async () => {
+    const issue = { message: 'title is taken' };
+    const titleSchema: StandardSchemaV1<string, string> = {
+      '~standard': {
+        version: 1,
+        vendor: 'test',
+        validate: async (value) =>
+          value === 'taken' ? { issues: [issue] } : { value: String(value) },
+      },
+    };
+    const title = defineQuery({ handler: async (value: string) => value, schema: titleSchema });
+    const valid = mountWithArgs(title, 'free');
+    const invalid = mountWithArgs(title, 'taken');
+
+    await vi.waitFor(() => expect(valid.ref.data()).toBe('free'));
+    await vi.waitFor(() => expect(invalid.ref.error()).toBeInstanceOf(SchemaValidationError));
+    expect(invalid.ref.error()).toMatchObject({ issues: [issue] });
   });
 });
 

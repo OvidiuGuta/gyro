@@ -1,6 +1,7 @@
 import { TestBed } from '@angular/core/testing';
 import { provideRouter } from '@angular/router';
 import { tasks } from '@gyro/mocks';
+import { ApiClient } from '../../api-client';
 import { TaskDetail } from './task-detail';
 
 function mount(id: string) {
@@ -31,5 +32,20 @@ describe('TaskDetail', () => {
       await fixture.whenStable();
       expect(fixture.nativeElement.textContent).toContain('Could not load this task');
     });
+  });
+
+  it('shows an error when the task the API serves breaks its schema', async () => {
+    TestBed.configureTestingModule({
+      providers: [
+        { provide: ApiClient, useValue: { get: async () => ({ ...tasks[1], version: '1' }) } },
+      ],
+    });
+    const fixture = mount('2');
+
+    await vi.waitFor(async () => {
+      await fixture.whenStable();
+      expect(fixture.nativeElement.textContent).toContain('Could not load this task');
+    });
+    expect(fixture.nativeElement.querySelector('h1')).toBeNull();
   });
 });

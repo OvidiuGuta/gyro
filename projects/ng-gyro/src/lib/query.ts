@@ -1,4 +1,6 @@
 import type { Signal } from '@angular/core';
+import { validate } from './schema-validation';
+import type { StandardSchemaV1 } from './standard-schema';
 import type { Tag } from './tag';
 
 /** What the engine hands a handler beside its args. */
@@ -7,10 +9,17 @@ export interface QueryContext {
 }
 
 /** What a Setup Factory returns, and what `defineQuery` takes directly when nothing needs injecting. */
-interface QueryConfig<TArgs, TData> {
-  readonly handler: (args: TArgs, ctx: QueryContext) => Promise<TData>;
+interface QueryConfig<TArgs, TResult, TSchema extends StandardSchemaV1 | undefined> {
+  readonly handler: (args: TArgs, ctx: QueryContext) => Promise<TResult>;
   readonly tags?: readonly Tag[] | ((args: NoInfer<TArgs>) => readonly Tag[]);
+  /** Validates the handler's result before it reaches the cache; its output becomes `data`. */
+  readonly schema?: TSchema;
 }
+
+/** A query's data: the schema's output when it has one, otherwise what the handler resolves to. */
+type QueryData<TResult, TSchema> = TSchema extends StandardSchemaV1
+  ? StandardSchemaV1.InferOutput<TSchema>
+  : TResult;
 
 /** A definition's config with its tags resolved to a function of the args. */
 export interface ResolvedQuery<TArgs, TData> {
@@ -52,22 +61,33 @@ type InferredArgs<TArgs> = unknown extends TArgs ? void : TArgs;
  * return { handler: ... } })`, which may `inject()` services. The factory runs lazily, once per
  * root injector, the first time a component reads the query.
  * Args and data are inferred from the handler; an untyped first parameter means a zero-arg query.
+ * An optional Standard Schema, `schema: TaskSchema`, validates the result, sync or async, before it
+ * reaches the cache, and its output type becomes `data`'s. A result that fails it becomes the
+ * query's error, a `SchemaValidationError` carrying the schema's issues.
  * Args must be JSON-like: primitives, arrays and plain objects. Write `handler` before a `tags`
  * resolver: TypeScript infers left to right, so a resolver written first sees `unknown` args
  * whenever the handler leaves a parameter untyped, such as a destructured `{ signal }`.
  * Export it from a module and pass it to `injectQuery`.
  */
-export function defineQuery<TArgs, TData>(
-  config: QueryConfig<TArgs, TData> | (() => QueryConfig<TArgs, TData>),
-): QueryDefinition<InferredArgs<TArgs>, TData> {
+export function defineQuery<
+  TArgs,
+  TResult,
+  TSchema extends StandardSchemaV1 | undefined = undefined,
+>(
+  config: QueryConfig<TArgs, TResult, TSchema> | (() => QueryConfig<TArgs, TResult, TSchema>),
+): QueryDefinition<InferredArgs<TArgs>, QueryData<TResult, TSchema>> {
   return {
     setup: () => {
-      const { handler, tags = [] } = typeof config === 'function' ? config() : config;
-      // Safe: functions typed for `unknown` args accept the `undefined` a zero-arg query passes.
+      const { handler, tags = [], schema } = typeof config === 'function' ? config() : config;
+      // Safe: functions typed for `unknown` args accept the `undefined` a zero-arg query passes,
+      // and the handler resolves `QueryData`: the schema's output when there is a schema, the
+      // handler's own result otherwise.
       return {
-        handler,
+        handler: schema
+          ? async (args: TArgs, ctx: QueryContext) => validate(schema, await handler(args, ctx))
+          : handler,
         tags: typeof tags === 'function' ? tags : () => tags,
-      } as ResolvedQuery<InferredArgs<TArgs>, TData>;
+      } as ResolvedQuery<InferredArgs<TArgs>, QueryData<TResult, TSchema>>;
     },
   };
 }
