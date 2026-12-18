@@ -103,4 +103,37 @@ describe('authoring surface (defineTag, defineQuery, defineMutation)', () => {
     expectTypeOf(api.tasks.create.mutate).returns.resolves.toEqualTypeOf<Task>();
     expectTypeOf(api.tasks.update.mutate).returns.resolves.toEqualTypeOf<Task>();
   });
+
+  it('infers optimistic and rollback hook types on defineMutation without manual annotations', () => {
+    const optimisticRename = defineMutation({
+      key: 'sample.optimisticRename',
+      optimistic: (args, store) => {
+        const previous = store.getQueryData(api.tasks.byId, { id: args.id });
+        store.setQueryData(api.tasks.byId, { id: args.id }, (prev) =>
+          prev ? { ...prev, title: args.title } : prev,
+        );
+        return { previousTitle: previous?.title };
+      },
+      rollback: (args, error, context, store) => {
+        expectTypeOf(args).toEqualTypeOf<{ id: string; title: string }>();
+        expectTypeOf(error).toEqualTypeOf<unknown>();
+        expectTypeOf(context).toEqualTypeOf<{ previousTitle: string | undefined }>();
+        if (context.previousTitle) {
+          store.setQueryData(api.tasks.byId, { id: args.id }, (prev) =>
+            prev ? { ...prev, title: context.previousTitle! } : prev,
+          );
+        }
+      },
+      invalidates: (args) => [taskTags.byId(args.id)],
+      mutate: async (args: { id: string; title: string }) => ({
+        id: args.id,
+        title: args.title,
+        status: 'open' as const,
+      }),
+    });
+
+    expect(optimisticRename.kind).toBe('mutation');
+    expect(typeof optimisticRename.optimistic).toBe('function');
+    expect(typeof optimisticRename.rollback).toBe('function');
+  });
 });

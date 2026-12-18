@@ -7,9 +7,15 @@ export interface RequestLogEntry {
   readonly url: string;
 }
 
+export interface SimulatedFailure {
+  readonly status: number;
+  readonly message: string;
+}
+
 export interface TaskHandlerOptions {
   readonly onRequest?: (entry: RequestLogEntry) => void;
   readonly delayMs?: number | (() => number);
+  readonly shouldFail?: (entry: RequestLogEntry) => boolean | SimulatedFailure;
 }
 
 function parseStatus(value: string | null): TaskStatus | undefined {
@@ -35,11 +41,24 @@ export function createTaskHandlers(store: TaskStore, options: TaskHandlerOptions
     }
   };
 
-  const record = (request: Request) => {
-    options.onRequest?.({
+  const record = (request: Request): RequestLogEntry => {
+    const entry: RequestLogEntry = {
       method: request.method,
       url: request.url,
-    });
+    };
+    options.onRequest?.(entry);
+    return entry;
+  };
+
+  const maybeFail = (entry: RequestLogEntry) => {
+    const result = options.shouldFail?.(entry);
+    if (!result) {
+      return null;
+    }
+    if (result === true) {
+      return HttpResponse.json({ message: `Simulated failure for ${entry.method} ${entry.url}` }, { status: 500 });
+    }
+    return HttpResponse.json({ message: result.message }, { status: result.status });
   };
 
   return [
@@ -75,8 +94,12 @@ export function createTaskHandlers(store: TaskStore, options: TaskHandlerOptions
     }),
 
     http.post('/api/tasks', async ({ request }) => {
-      record(request);
+      const entry = record(request);
       await maybeDelay();
+      const failure = maybeFail(entry);
+      if (failure) {
+        return failure;
+      }
 
       const body = (await request.json()) as CreateTaskInput;
       const created = store.create(body);
@@ -84,8 +107,12 @@ export function createTaskHandlers(store: TaskStore, options: TaskHandlerOptions
     }),
 
     http.patch('/api/tasks/:id', async ({ request, params }) => {
-      record(request);
+      const entry = record(request);
       await maybeDelay();
+      const failure = maybeFail(entry);
+      if (failure) {
+        return failure;
+      }
 
       const id = String(params.id);
       const body = (await request.json()) as Omit<UpdateTaskInput, 'id'>;
@@ -97,8 +124,12 @@ export function createTaskHandlers(store: TaskStore, options: TaskHandlerOptions
     }),
 
     http.delete('/api/tasks/:id', async ({ request, params }) => {
-      record(request);
+      const entry = record(request);
       await maybeDelay();
+      const failure = maybeFail(entry);
+      if (failure) {
+        return failure;
+      }
 
       const id = String(params.id);
       const deleted = store.delete(id);

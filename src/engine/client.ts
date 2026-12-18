@@ -1,4 +1,11 @@
-import type { MutationDefinition, QueryDefinition, QueryFetchContext, Tag } from './define';
+import type {
+  MutationDefinition,
+  OptimisticStore,
+  QueryDataUpdater,
+  QueryDefinition,
+  QueryFetchContext,
+  Tag,
+} from './define';
 import {
   createSseChannel,
   createWebSocketChannel,
@@ -15,6 +22,7 @@ import {
 } from './timeline';
 
 export { formatTimeline, type TimelineEvent, type TimelineEventType } from './timeline';
+export type { OptimisticStore, QueryDataUpdater } from './define';
 export type {
   RealtimeChannelHandle,
   SseChannelOptions,
@@ -40,14 +48,19 @@ export interface SpikeClientOptions {
   readonly invalidateCoalesceMs?: number;
 }
 
-export type QueryDataUpdater<TData> = TData | ((prev: TData | undefined) => TData | undefined);
-
 export interface SpikeClient {
   query<TData>(def: QueryDefinition<void, TData>): QueryHandle<TData>;
   query<TArgs, TData>(def: QueryDefinition<TArgs, TData>, args: TArgs): QueryHandle<TData>;
-  mutate<TResult>(def: MutationDefinition<void, TResult>): Promise<TResult>;
-  mutate<TArgs, TResult>(def: MutationDefinition<TArgs, TResult>, args: TArgs): Promise<TResult>;
+  mutate<TResult, TContext = unknown>(
+    def: MutationDefinition<void, TResult, TContext>,
+  ): Promise<TResult>;
+  mutate<TArgs, TResult, TContext = unknown>(
+    def: MutationDefinition<TArgs, TResult, TContext>,
+    args: TArgs,
+  ): Promise<TResult>;
   invalidate(tags: Tag | readonly Tag[], options?: InvalidateOptions): Promise<void>;
+  getQueryData<TData>(def: QueryDefinition<void, TData>): TData | undefined;
+  getQueryData<TArgs, TData>(def: QueryDefinition<TArgs, TData>, args: TArgs): TData | undefined;
   setQueryData<TData>(def: QueryDefinition<void, TData>, updater: QueryDataUpdater<TData>): void;
   setQueryData<TArgs, TData>(
     def: QueryDefinition<TArgs, TData>,
@@ -65,6 +78,15 @@ export interface SpikeClient {
 
 type FetchReason = 'invalidate' | 'poll' | 'stale';
 
+interface OptimisticLayer<TData = unknown> {
+  readonly mutationId: number;
+  readonly mutationKey: string;
+  readonly baseServerVersion: number;
+  status: 'pending' | 'committed';
+  committedAfterFetchSeq: number;
+  readonly apply: (prev: TData | undefined) => TData | undefined;
+}
+
 interface CacheEntry<TData = unknown> {
   readonly queryKey: string;
   readonly cacheKey: string;
@@ -76,6 +98,12 @@ interface CacheEntry<TData = unknown> {
   readonly status: WritableSignal<QueryStatus>;
   readonly isLoading: WritableSignal<boolean>;
   readonly subscribers: Set<number>;
+  serverData: TData | undefined;
+  serverStatus: QueryStatus;
+  serverVersion: number;
+  fetchSeq: number;
+  optimisticLayers: OptimisticLayer<TData>[];
+  pendingReconcileMutationKey: string | null;
   stale: boolean;
   pendingRefetch: boolean;
   inFlight: Promise<void> | null;
@@ -129,12 +157,24 @@ export function createSpikeClient(options: SpikeClientOptions = {}): SpikeClient
   const timeline = createTimelineRecorder();
   const defaultCoalesceMs = options.invalidateCoalesceMs ?? 0;
   let nextSubscriberId = 0;
+  let nextMutationId = 0;
 
   let coalesceTags = new Set<Tag>();
   let coalesceEventCount = 0;
   let coalesceSource = 'invalidate';
   let coalesceTimer: ReturnType<typeof setTimeout> | null = null;
   let coalesceWaiters: Array<{ resolve: () => void; reject: (err: unknown) => void }> = [];
+
+  function computeEffectiveData<TData>(entry: CacheEntry<TData>): TData | undefined {
+    let current = entry.serverData;
+    for (const layer of entry.optimisticLayers) {
+      const next = layer.apply(current);
+      if (next !== undefined) {
+        current = next;
+      }
+    }
+    return current;
+  }
 
   function indexEntryTags(entry: CacheEntry<unknown>): void {
     for (const tag of entry.tags) {
@@ -161,6 +201,7 @@ export function createSpikeClient(options: SpikeClientOptions = {}): SpikeClient
 
   function startFetch<TData>(entry: CacheEntry<TData>, reason?: FetchReason): Promise<void> {
     const controller = new AbortController();
+    const fetchId = ++entry.fetchSeq;
     entry.abortController = controller;
     entry.stale = false;
     entry.pendingRefetch = false;
@@ -179,11 +220,36 @@ export function createSpikeClient(options: SpikeClientOptions = {}): SpikeClient
           }
           entry.inFlight = null;
           entry.abortController = null;
-          entry.data.set(result);
+          entry.serverData = result;
+          entry.serverStatus = 'success';
+          entry.serverVersion += 1;
+
+          const reconciledKeys: string[] = [];
+          if (entry.optimisticLayers.length > 0) {
+            entry.optimisticLayers = entry.optimisticLayers.filter((layer) => {
+              if (layer.status === 'committed' && fetchId > layer.committedAfterFetchSeq) {
+                reconciledKeys.push(layer.mutationKey);
+                return false;
+              }
+              return true;
+            });
+          }
+
+          entry.data.set(computeEffectiveData(entry));
           entry.error.set(undefined);
           entry.status.set('success');
           entry.isLoading.set(false);
           timeline.record('fetch:success', entry.queryKey, entry.cacheKey);
+
+          for (const key of reconciledKeys) {
+            timeline.record('optimistic:reconcile', key, entry.cacheKey, 'after-fetch');
+          }
+          if (entry.pendingReconcileMutationKey !== null) {
+            const key = entry.pendingReconcileMutationKey;
+            entry.pendingReconcileMutationKey = null;
+            timeline.record('optimistic:reconcile', key, entry.cacheKey, 'after-concurrent-fetch');
+          }
+
           flushPendingRefetch(entry);
         },
         (err: unknown) => {
@@ -192,6 +258,7 @@ export function createSpikeClient(options: SpikeClientOptions = {}): SpikeClient
           }
           entry.inFlight = null;
           entry.abortController = null;
+          entry.serverStatus = 'error';
           entry.error.set(err);
           entry.status.set('error');
           entry.isLoading.set(false);
@@ -387,6 +454,12 @@ export function createSpikeClient(options: SpikeClientOptions = {}): SpikeClient
         status: createSignal<QueryStatus>('idle'),
         isLoading: createSignal<boolean>(false),
         subscribers: new Set<number>(),
+        serverData: undefined,
+        serverStatus: 'idle',
+        serverVersion: 0,
+        fetchSeq: 0,
+        optimisticLayers: [],
+        pendingReconcileMutationKey: null,
         stale: false,
         pendingRefetch: false,
         inFlight: null,
@@ -400,6 +473,15 @@ export function createSpikeClient(options: SpikeClientOptions = {}): SpikeClient
     return entry;
   }
 
+  function getQueryData<TArgs, TData>(
+    def: QueryDefinition<TArgs, TData>,
+    args?: TArgs,
+  ): TData | undefined {
+    const cacheKey = buildCacheKey(def.key, args);
+    const existing = cache.get(cacheKey) as CacheEntry<TData> | undefined;
+    return existing ? existing.data() : undefined;
+  }
+
   function setQueryData<TArgs, TData>(
     def: QueryDefinition<TArgs, TData>,
     argsOrUpdater: TArgs | QueryDataUpdater<TData>,
@@ -411,7 +493,7 @@ export function createSpikeClient(options: SpikeClientOptions = {}): SpikeClient
 
     const cacheKey = buildCacheKey(def.key, args);
     const existing = cache.get(cacheKey) as CacheEntry<TData> | undefined;
-    const prevValue = existing ? existing.data() : undefined;
+    const prevValue = existing ? existing.serverData : undefined;
     const nextValue =
       typeof updater === 'function'
         ? (updater as (prev: TData | undefined) => TData | undefined)(prevValue)
@@ -422,7 +504,10 @@ export function createSpikeClient(options: SpikeClientOptions = {}): SpikeClient
     }
 
     const entry = existing ?? getOrCreateEntry(def, args);
-    entry.data.set(nextValue);
+    entry.serverData = nextValue;
+    entry.serverStatus = 'success';
+    entry.serverVersion += 1;
+    entry.data.set(computeEffectiveData(entry));
     entry.error.set(undefined);
     entry.status.set('success');
     entry.isLoading.set(false);
@@ -430,22 +515,177 @@ export function createSpikeClient(options: SpikeClientOptions = {}): SpikeClient
     timeline.record('cache:write', entry.queryKey, entry.cacheKey);
   }
 
-  async function mutate<TArgs, TResult>(
-    def: MutationDefinition<TArgs, TResult>,
+  async function mutate<TArgs, TResult, TContext>(
+    def: MutationDefinition<TArgs, TResult, TContext>,
     args?: TArgs,
   ): Promise<TResult> {
+    const mutationId = ++nextMutationId;
+    const touchedEntries = new Map<
+      string,
+      { entry: CacheEntry<unknown>; baseServerVersion: number }
+    >();
+
     timeline.record('mutation:start', def.key, def.key);
+
+    let optimisticContext = undefined as TContext;
+    if (def.optimistic) {
+      const optimisticStore: OptimisticStore = {
+        getQueryData: getQueryData as OptimisticStore['getQueryData'],
+        setQueryData: (<TQArgs, TQData>(
+          qDef: QueryDefinition<TQArgs, TQData>,
+          argsOrUpdater: TQArgs | QueryDataUpdater<TQData>,
+          maybeUpdater?: QueryDataUpdater<TQData>,
+        ) => {
+          const hasArgs = maybeUpdater !== undefined;
+          const qArgs = (hasArgs ? argsOrUpdater : undefined) as TQArgs;
+          const updater = (hasArgs ? maybeUpdater : argsOrUpdater) as QueryDataUpdater<TQData>;
+          const apply =
+            typeof updater === 'function'
+              ? (updater as (prev: TQData | undefined) => TQData | undefined)
+              : () => updater;
+
+          const cacheKey = buildCacheKey(qDef.key, qArgs);
+          const existing = cache.get(cacheKey) as CacheEntry<TQData> | undefined;
+          const current = existing ? existing.data() : undefined;
+          const preview = apply(current);
+          if (preview === undefined) {
+            return;
+          }
+
+          const entry = existing ?? getOrCreateEntry(qDef, qArgs);
+          if (!touchedEntries.has(entry.cacheKey)) {
+            touchedEntries.set(entry.cacheKey, {
+              entry: entry as CacheEntry<unknown>,
+              baseServerVersion: entry.serverVersion,
+            });
+          }
+
+          entry.optimisticLayers.push({
+            mutationId,
+            mutationKey: def.key,
+            baseServerVersion: entry.serverVersion,
+            status: 'pending',
+            committedAfterFetchSeq: 0,
+            apply,
+          });
+          entry.data.set(computeEffectiveData(entry));
+          if (entry.status() === 'idle') {
+            entry.status.set('success');
+          }
+          timeline.record('optimistic:apply', def.key, entry.cacheKey, `mut#${mutationId}`);
+        }) as OptimisticStore['setQueryData'],
+      };
+
+      try {
+        optimisticContext = def.optimistic(args as TArgs, optimisticStore);
+      } catch (err: unknown) {
+        for (const { entry } of touchedEntries.values()) {
+          entry.optimisticLayers = entry.optimisticLayers.filter(
+            (layer) => layer.mutationId !== mutationId,
+          );
+          entry.data.set(computeEffectiveData(entry));
+        }
+        throw err;
+      }
+    }
+
     try {
       const result = await def.mutate(args as TArgs);
       timeline.record('mutation:success', def.key, def.key);
+
+      for (const { entry } of touchedEntries.values()) {
+        for (const layer of entry.optimisticLayers) {
+          if (layer.mutationId === mutationId) {
+            layer.status = 'committed';
+            layer.committedAfterFetchSeq = entry.fetchSeq;
+          }
+        }
+      }
+
       const tags = def.resolveInvalidates(args as TArgs, result);
       if (tags.length > 0) {
         await invalidateInternal(tags, def.key);
       }
+
+      for (const { entry } of touchedEntries.values()) {
+        const hadRemaining = entry.optimisticLayers.some(
+          (layer) => layer.mutationId === mutationId,
+        );
+        if (hadRemaining) {
+          entry.optimisticLayers = entry.optimisticLayers.filter(
+            (layer) => layer.mutationId !== mutationId,
+          );
+          entry.data.set(computeEffectiveData(entry));
+          timeline.record('optimistic:reconcile', def.key, entry.cacheKey, 'committed');
+        }
+      }
+
       return result;
     } catch (err: unknown) {
       const message = err instanceof Error ? err.message : String(err);
       timeline.record('mutation:error', def.key, def.key, message);
+
+      for (const { entry, baseServerVersion } of touchedEntries.values()) {
+        const hadLayer = entry.optimisticLayers.some((layer) => layer.mutationId === mutationId);
+        if (!hadLayer) {
+          continue;
+        }
+        entry.optimisticLayers = entry.optimisticLayers.filter(
+          (layer) => layer.mutationId !== mutationId,
+        );
+        const serverAdvanced = entry.serverVersion > baseServerVersion;
+        entry.data.set(computeEffectiveData(entry));
+        if (
+          entry.serverData === undefined &&
+          entry.optimisticLayers.length === 0 &&
+          !entry.inFlight
+        ) {
+          entry.status.set(entry.serverStatus);
+        }
+        timeline.record('optimistic:rollback', def.key, entry.cacheKey, `mut#${mutationId}`);
+        if (serverAdvanced) {
+          timeline.record('optimistic:reconcile', def.key, entry.cacheKey, 'server-truth');
+        } else if (entry.inFlight) {
+          entry.pendingReconcileMutationKey = def.key;
+        }
+      }
+
+      if (def.rollback) {
+        const rollbackStore: OptimisticStore = {
+          getQueryData: getQueryData as OptimisticStore['getQueryData'],
+          setQueryData: (<TQArgs, TQData>(
+            qDef: QueryDefinition<TQArgs, TQData>,
+            argsOrUpdater: TQArgs | QueryDataUpdater<TQData>,
+            maybeUpdater?: QueryDataUpdater<TQData>,
+          ) => {
+            const hasArgs = maybeUpdater !== undefined;
+            const qArgs = (hasArgs ? argsOrUpdater : undefined) as TQArgs;
+            const updater = (hasArgs ? maybeUpdater : argsOrUpdater) as QueryDataUpdater<TQData>;
+            const cacheKey = buildCacheKey(qDef.key, qArgs);
+            const touched = touchedEntries.get(cacheKey);
+            if (touched && touched.entry.serverVersion > touched.baseServerVersion) {
+              // Guard: never allow a stale rollback snapshot to clobber newer server truth
+              return;
+            }
+            const existing = cache.get(cacheKey) as CacheEntry<TQData> | undefined;
+            if (!existing) {
+              return;
+            }
+            const nextValue =
+              typeof updater === 'function'
+                ? (updater as (prev: TQData | undefined) => TQData | undefined)(existing.serverData)
+                : updater;
+            if (nextValue === undefined) {
+              return;
+            }
+            existing.serverData = nextValue;
+            existing.data.set(computeEffectiveData(existing));
+          }) as OptimisticStore['setQueryData'],
+        };
+
+        def.rollback(args as TArgs, err, optimisticContext, rollbackStore);
+      }
+
       throw err;
     }
   }
@@ -532,6 +772,7 @@ export function createSpikeClient(options: SpikeClientOptions = {}): SpikeClient
     query: query as SpikeClient['query'],
     mutate: mutate as SpikeClient['mutate'],
     invalidate,
+    getQueryData: getQueryData as SpikeClient['getQueryData'],
     setQueryData: setQueryData as SpikeClient['setQueryData'],
     connectSse,
     connectWebSocket,

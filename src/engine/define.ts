@@ -25,20 +25,47 @@ export interface QueryDefinition<TArgs = void, TData = unknown> {
   resolveTags(args: TArgs): readonly Tag[];
 }
 
+export type QueryDataUpdater<TData> = TData | ((prev: TData | undefined) => TData | undefined);
+
+export interface OptimisticStore {
+  getQueryData<TData>(def: QueryDefinition<void, TData>): TData | undefined;
+  getQueryData<TArgs, TData>(def: QueryDefinition<TArgs, TData>, args: TArgs): TData | undefined;
+  setQueryData<TData>(def: QueryDefinition<void, TData>, updater: QueryDataUpdater<TData>): void;
+  setQueryData<TArgs, TData>(
+    def: QueryDefinition<TArgs, TData>,
+    args: TArgs,
+    updater: QueryDataUpdater<TData>,
+  ): void;
+}
+
 export type InvalidateResolver<TArgs, TResult> =
   | readonly Tag[]
   | ((args: NoInfer<TArgs>, result: NoInfer<TResult>) => readonly Tag[]);
 
-export interface MutationConfig<TArgs, TResult> {
+export interface MutationConfig<TArgs, TResult, TContext = void> {
   readonly key: string;
   readonly invalidates?: InvalidateResolver<TArgs, TResult>;
+  readonly optimistic?: (args: NoInfer<TArgs>, store: OptimisticStore) => TContext;
+  readonly rollback?: (
+    args: NoInfer<TArgs>,
+    error: unknown,
+    context: NoInfer<TContext>,
+    store: OptimisticStore,
+  ) => void;
   readonly mutate: (args: TArgs) => Promise<TResult>;
 }
 
-export interface MutationDefinition<TArgs = void, TResult = unknown> {
+export interface MutationDefinition<TArgs = void, TResult = unknown, TContext = void> {
   readonly kind: 'mutation';
   readonly key: string;
   readonly mutate: (args: TArgs) => Promise<TResult>;
+  readonly optimistic?: (args: TArgs, store: OptimisticStore) => TContext;
+  readonly rollback?: (
+    args: TArgs,
+    error: unknown,
+    context: TContext,
+    store: OptimisticStore,
+  ) => void;
   resolveInvalidates(args: TArgs, result: TResult): readonly Tag[];
 }
 
@@ -72,16 +99,27 @@ export function defineQuery<TArgs, TData>(
   };
 }
 
-export function defineMutation<TArgs = void, TResult = unknown>(
-  config: MutationConfig<TArgs, TResult>,
-): MutationDefinition<unknown extends TArgs ? void : TArgs, TResult> {
+export function defineMutation<TArgs = void, TResult = unknown, TContext = void>(
+  config: MutationConfig<TArgs, TResult, TContext>,
+): MutationDefinition<unknown extends TArgs ? void : TArgs, TResult, TContext> {
   return {
     kind: 'mutation',
     key: config.key,
     mutate: config.mutate as MutationDefinition<
       unknown extends TArgs ? void : TArgs,
-      TResult
+      TResult,
+      TContext
     >['mutate'],
+    optimistic: config.optimistic as MutationDefinition<
+      unknown extends TArgs ? void : TArgs,
+      TResult,
+      TContext
+    >['optimistic'],
+    rollback: config.rollback as MutationDefinition<
+      unknown extends TArgs ? void : TArgs,
+      TResult,
+      TContext
+    >['rollback'],
     resolveInvalidates(
       args: unknown extends TArgs ? void : TArgs,
       result: TResult,
