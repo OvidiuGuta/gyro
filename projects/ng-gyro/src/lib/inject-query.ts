@@ -42,18 +42,26 @@ export function injectQuery<TArgs, TData>(
     return found;
   });
 
+  // The entry the effect holds a subscription on.
+  let subscribed: CacheEntry<TData> | undefined;
+
   // An effect, not an eager call: a signal input cannot be read until the inputs are set.
-  // It subscribes before releasing, so a release's eviction never reaches the current entry.
-  effect((onCleanup) => {
+  // It subscribes the new entry before unsubscribing the old one and releasing the rest, so the
+  // current entry is never idle in between, and no eviction reaches it, whatever the bound.
+  effect(() => {
     const current = entry();
-    if (current) {
-      engine.subscribe(current);
-      onCleanup(() => engine.unsubscribe(current));
+    if (current !== subscribed) {
+      if (current) engine.subscribe(current);
+      if (subscribed) engine.unsubscribe(subscribed);
+      subscribed = current;
     }
     releaseLookups(current);
   });
-  // A ref destroyed before its first render looked entries up that the effect never saw.
-  inject(DestroyRef).onDestroy(() => releaseLookups());
+  // Also covers a ref destroyed before its first render, whose lookups the effect never saw.
+  inject(DestroyRef).onDestroy(() => {
+    if (subscribed) engine.unsubscribe(subscribed);
+    releaseLookups();
+  });
 
   return {
     data: computed(() => entry()?.serverData()),

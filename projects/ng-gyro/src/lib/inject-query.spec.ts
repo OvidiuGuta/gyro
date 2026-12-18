@@ -715,6 +715,24 @@ describe('idle entries', () => {
     expect(callsFor(handler, '2')).toBe(1);
   });
 
+  it('keeps the subscribed entry through an args round trip even when the bound is 0', async () => {
+    TestBed.configureTestingModule({ providers: [provideGyro({ maxIdleEntries: 0 })] });
+    const { byId, handler } = instantQueryById();
+    const { fixture, ref, args } = mountWithArgs(byId, '2');
+    await vi.waitFor(() => expect(ref.status()).toBe('success'));
+
+    // The ref is read on each args, as a template would, before the render re-runs its effect.
+    args.set('3');
+    ref.data();
+    args.set('2');
+    ref.data();
+    fixture.detectChanges();
+
+    expect(ref.data()).toEqual({ id: '2', title: 'Task 2' });
+    expect(ref.isFetching()).toBe(false);
+    expect(callsFor(handler, '2')).toBe(1);
+  });
+
   it('counts an entry a ref looked up but was destroyed before subscribing toward the bound', async () => {
     TestBed.configureTestingModule({ providers: [provideGyro({ maxIdleEntries: 1 })] });
     const { byId, handler } = instantQueryById();
