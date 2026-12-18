@@ -1,1 +1,6 @@
-/* You can add global styles to this file, and also import other style files */
+/* Tailwind for the demo only (ADR-0006). Classes are scanned from the demo's own sources. */
+@import 'tailwindcss' source('.');
+
+:root {
+  color-scheme: dark;
+}
