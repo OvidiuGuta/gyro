@@ -1,6 +1,8 @@
 import type {
   MutationDefinition,
   OptimisticStore,
+  PaginatedFetchContext,
+  PaginatedQueryDefinition,
   QueryDataUpdater,
   QueryDefinition,
   QueryFetchContext,
@@ -39,6 +41,19 @@ export interface QueryHandle<TData> {
   unsubscribe(): void;
 }
 
+export interface PaginatedQueryHandle<TItem, TPage = unknown> {
+  readonly items: Signal<readonly TItem[]>;
+  readonly pages: Signal<readonly TPage[]>;
+  readonly pageCount: Signal<number>;
+  readonly hasNextPage: Signal<boolean>;
+  readonly error: Signal<unknown>;
+  readonly status: Signal<QueryStatus>;
+  readonly isLoading: Signal<boolean>;
+  readonly isFetchingNextPage: Signal<boolean>;
+  loadNextPage(): Promise<void>;
+  unsubscribe(): void;
+}
+
 export interface InvalidateOptions {
   readonly coalesceMs?: number;
   readonly source?: string;
@@ -51,6 +66,13 @@ export interface SpikeClientOptions {
 export interface SpikeClient {
   query<TData>(def: QueryDefinition<void, TData>): QueryHandle<TData>;
   query<TArgs, TData>(def: QueryDefinition<TArgs, TData>, args: TArgs): QueryHandle<TData>;
+  paginatedQuery<TItem, TCursor = string, TPage = unknown>(
+    def: PaginatedQueryDefinition<void, TItem, TCursor, TPage>,
+  ): PaginatedQueryHandle<TItem, TPage>;
+  paginatedQuery<TArgs, TItem, TCursor = string, TPage = unknown>(
+    def: PaginatedQueryDefinition<TArgs, TItem, TCursor, TPage>,
+    args: TArgs,
+  ): PaginatedQueryHandle<TItem, TPage>;
   mutate<TResult, TContext = unknown>(
     def: MutationDefinition<void, TResult, TContext>,
   ): Promise<TResult>;
@@ -111,6 +133,33 @@ interface CacheEntry<TData = unknown> {
   pollTimer: ReturnType<typeof setInterval> | null;
 }
 
+interface PaginatedCacheEntry<TItem = unknown, TCursor = unknown, TPage = unknown> {
+  readonly queryKey: string;
+  readonly cacheKey: string;
+  readonly tags: readonly Tag[];
+  readonly initialCursor: TCursor | undefined;
+  readonly fetchPage: (ctx: PaginatedFetchContext<TCursor>) => Promise<TPage>;
+  readonly getItems: (page: TPage) => readonly TItem[];
+  readonly getNextCursor: (page: TPage) => TCursor | null | undefined;
+  readonly getItemId?: (item: TItem) => string;
+  readonly items: WritableSignal<readonly TItem[]>;
+  readonly pages: WritableSignal<readonly TPage[]>;
+  readonly pageCount: WritableSignal<number>;
+  readonly hasNextPage: WritableSignal<boolean>;
+  readonly error: WritableSignal<unknown>;
+  readonly status: WritableSignal<QueryStatus>;
+  readonly isLoading: WritableSignal<boolean>;
+  readonly isFetchingNextPage: WritableSignal<boolean>;
+  readonly subscribers: Map<number, number>;
+  loadedPages: TPage[];
+  nextCursor: TCursor | null | undefined;
+  stale: boolean;
+  pendingRefetch: boolean;
+  inFlight: Promise<void> | null;
+  nextPageInFlight: Promise<void> | null;
+  abortController: AbortController | null;
+}
+
 function stableSerialize(value: unknown): string {
   if (value === undefined) {
     return 'undefined';
@@ -153,6 +202,7 @@ function createScopedSignal<T>(
 
 export function createSpikeClient(options: SpikeClientOptions = {}): SpikeClient {
   const cache = new Map<string, CacheEntry<unknown>>();
+  const paginatedCache = new Map<string, PaginatedCacheEntry<unknown, unknown, unknown>>();
   const tagIndex = new Map<Tag, Set<string>>();
   const timeline = createTimelineRecorder();
   const defaultCoalesceMs = options.invalidateCoalesceMs ?? 0;
@@ -176,7 +226,7 @@ export function createSpikeClient(options: SpikeClientOptions = {}): SpikeClient
     return current;
   }
 
-  function indexEntryTags(entry: CacheEntry<unknown>): void {
+  function indexEntryTags(entry: { readonly cacheKey: string; readonly tags: readonly Tag[] }): void {
     for (const tag of entry.tags) {
       let keys = tagIndex.get(tag);
       if (!keys) {
@@ -356,12 +406,19 @@ export function createSpikeClient(options: SpikeClientOptions = {}): SpikeClient
     const refetches: Promise<void>[] = [];
     for (const cacheKey of matchedKeys) {
       const entry = cache.get(cacheKey);
-      if (!entry) {
+      if (entry) {
+        const pending = invalidateEntry(entry, 'invalidate');
+        if (pending) {
+          refetches.push(pending);
+        }
         continue;
       }
-      const pending = invalidateEntry(entry, 'invalidate');
-      if (pending) {
-        refetches.push(pending);
+      const pEntry = paginatedCache.get(cacheKey);
+      if (pEntry) {
+        const pending = invalidatePaginatedEntry(pEntry, 'invalidate');
+        if (pending) {
+          refetches.push(pending);
+        }
       }
     }
 
@@ -755,6 +812,434 @@ export function createSpikeClient(options: SpikeClientOptions = {}): SpikeClient
     return handle;
   }
 
+  function activePageCount(entry: PaginatedCacheEntry<unknown, unknown, unknown>): number {
+    let maxPages = 0;
+    for (const count of entry.subscribers.values()) {
+      if (count > maxPages) {
+        maxPages = count;
+      }
+    }
+    return maxPages;
+  }
+
+  function syncPaginatedSignals<TItem, TCursor, TPage>(
+    entry: PaginatedCacheEntry<TItem, TCursor, TPage>,
+    pages: TPage[],
+  ): void {
+    entry.loadedPages = pages;
+    const lastPage = pages[pages.length - 1];
+    const nextCursor = lastPage !== undefined ? entry.getNextCursor(lastPage) : entry.initialCursor;
+    entry.nextCursor = nextCursor;
+
+    const flattened: TItem[] = [];
+    if (entry.getItemId) {
+      const seen = new Set<string>();
+      for (const page of pages) {
+        for (const item of entry.getItems(page)) {
+          const id = entry.getItemId(item);
+          if (!seen.has(id)) {
+            seen.add(id);
+            flattened.push(item);
+          }
+        }
+      }
+    } else {
+      for (const page of pages) {
+        for (const item of entry.getItems(page)) {
+          flattened.push(item);
+        }
+      }
+    }
+
+    entry.pages.set([...pages]);
+    entry.items.set(flattened);
+    entry.pageCount.set(pages.length);
+    entry.hasNextPage.set(pages.length > 0 && nextCursor !== null && nextCursor !== undefined);
+  }
+
+  function flushPendingPaginatedRefetch<TItem, TCursor, TPage>(
+    entry: PaginatedCacheEntry<TItem, TCursor, TPage>,
+  ): void {
+    if (!entry.pendingRefetch) {
+      return;
+    }
+    entry.pendingRefetch = false;
+    if (entry.subscribers.size > 0) {
+      void revalidatePaginatedEntry(entry, 'invalidate');
+    } else {
+      entry.stale = true;
+    }
+  }
+
+  function waitForPaginatedSettlement(
+    entry: PaginatedCacheEntry<unknown, unknown, unknown>,
+    initial: Promise<void>,
+  ): Promise<void> {
+    return initial.then(() => {
+      const next = entry.inFlight ?? entry.nextPageInFlight;
+      return next ? waitForPaginatedSettlement(entry, next) : undefined;
+    });
+  }
+
+  function revalidatePaginatedEntry<TItem, TCursor, TPage>(
+    entry: PaginatedCacheEntry<TItem, TCursor, TPage>,
+    reason: 'initial' | 'invalidate' | 'stale',
+  ): Promise<void> {
+    const controller = new AbortController();
+    entry.abortController = controller;
+    entry.stale = false;
+    entry.pendingRefetch = false;
+    entry.status.set('loading');
+    entry.isLoading.set(true);
+    entry.error.set(undefined);
+
+    const subscribedDepth = activePageCount(
+      entry as PaginatedCacheEntry<unknown, unknown, unknown>,
+    );
+    const targetPages = Math.max(1, subscribedDepth);
+
+    if (reason !== 'initial') {
+      timeline.record(
+        'paginate:revalidate',
+        entry.queryKey,
+        entry.cacheKey,
+        `pages=${targetPages}, strategy=sequential-cursor-chain`,
+      );
+    }
+
+    const request = (async () => {
+      try {
+        const nextPages: TPage[] = [];
+        let cursor: TCursor | undefined = entry.initialCursor;
+
+        for (let pageNumber = 1; pageNumber <= targetPages; pageNumber += 1) {
+          if (controller.signal.aborted || entry.abortController !== controller) {
+            return;
+          }
+
+          if (reason === 'initial') {
+            timeline.record(
+              'paginate:load-page',
+              entry.queryKey,
+              entry.cacheKey,
+              `page=${pageNumber}, cursor=${cursor === undefined ? 'initial' : String(cursor)}`,
+            );
+            timeline.record('fetch:start', entry.queryKey, entry.cacheKey, `page=${pageNumber}`);
+          } else {
+            timeline.record(
+              'fetch:start',
+              entry.queryKey,
+              entry.cacheKey,
+              `${reason} page=${pageNumber}/${targetPages}`,
+            );
+          }
+
+          const page = await entry.fetchPage({ signal: controller.signal, cursor });
+          if (controller.signal.aborted || entry.abortController !== controller) {
+            return;
+          }
+
+          nextPages.push(page);
+          const nextCursor = entry.getNextCursor(page);
+          const pageItems = entry.getItems(page);
+
+          timeline.record(
+            'fetch:success',
+            entry.queryKey,
+            entry.cacheKey,
+            reason === 'initial'
+              ? `page=${pageNumber}, items=${pageItems.length}, hasNext=${nextCursor !== null && nextCursor !== undefined}`
+              : `page=${pageNumber}/${targetPages}, items=${pageItems.length}`,
+          );
+
+          if (nextCursor === null || nextCursor === undefined) {
+            break;
+          }
+          cursor = nextCursor;
+        }
+
+        if (controller.signal.aborted || entry.abortController !== controller) {
+          return;
+        }
+
+        entry.inFlight = null;
+        entry.abortController = null;
+        syncPaginatedSignals(entry, nextPages);
+        entry.error.set(undefined);
+        entry.status.set('success');
+        entry.isLoading.set(false);
+
+        if (reason !== 'initial') {
+          timeline.record(
+            'paginate:revalidate',
+            entry.queryKey,
+            entry.cacheKey,
+            `completed pages=${nextPages.length}, fetches=${nextPages.length}, items=${entry.items().length}`,
+          );
+        }
+
+        flushPendingPaginatedRefetch(entry);
+      } catch (err: unknown) {
+        if (controller.signal.aborted || entry.abortController !== controller) {
+          return;
+        }
+        entry.inFlight = null;
+        entry.abortController = null;
+        entry.error.set(err);
+        entry.status.set('error');
+        entry.isLoading.set(false);
+        const message = err instanceof Error ? err.message : String(err);
+        timeline.record('fetch:error', entry.queryKey, entry.cacheKey, message);
+        flushPendingPaginatedRefetch(entry);
+      }
+    })();
+
+    entry.inFlight = request;
+    return request;
+  }
+
+  function loadNextPageForEntry<TItem, TCursor, TPage>(
+    entry: PaginatedCacheEntry<TItem, TCursor, TPage>,
+    subscriberId: number,
+  ): Promise<void> {
+    if (entry.nextPageInFlight) {
+      timeline.record('dedup:join', entry.queryKey, entry.cacheKey, `sub#${subscriberId}`);
+      return entry.nextPageInFlight;
+    }
+
+    const run = async (): Promise<void> => {
+      if (entry.inFlight) {
+        await entry.inFlight;
+      }
+      if (!entry.subscribers.has(subscriberId)) {
+        return;
+      }
+      const cursor = entry.nextCursor;
+      if (entry.loadedPages.length === 0 || cursor === null || cursor === undefined) {
+        return;
+      }
+
+      const targetPage = entry.loadedPages.length + 1;
+      const prevSubCount = entry.subscribers.get(subscriberId) ?? 1;
+      if (targetPage > prevSubCount) {
+        entry.subscribers.set(subscriberId, targetPage);
+      }
+
+      const controller = new AbortController();
+      entry.abortController = controller;
+      entry.isFetchingNextPage.set(true);
+      entry.error.set(undefined);
+
+      timeline.record(
+        'paginate:load-page',
+        entry.queryKey,
+        entry.cacheKey,
+        `page=${targetPage}, cursor=${String(cursor)}`,
+      );
+      timeline.record('fetch:start', entry.queryKey, entry.cacheKey, `page=${targetPage}`);
+
+      try {
+        const page = await entry.fetchPage({ signal: controller.signal, cursor });
+        if (controller.signal.aborted || entry.abortController !== controller) {
+          return;
+        }
+        entry.nextPageInFlight = null;
+        entry.abortController = null;
+        syncPaginatedSignals(entry, [...entry.loadedPages, page]);
+        entry.isFetchingNextPage.set(false);
+        entry.status.set('success');
+        entry.isLoading.set(false);
+
+        const nextCursor = entry.getNextCursor(page);
+        timeline.record(
+          'fetch:success',
+          entry.queryKey,
+          entry.cacheKey,
+          `page=${targetPage}, items=${entry.getItems(page).length}, hasNext=${nextCursor !== null && nextCursor !== undefined}`,
+        );
+
+        flushPendingPaginatedRefetch(entry);
+      } catch (err: unknown) {
+        if (controller.signal.aborted || entry.abortController !== controller) {
+          return;
+        }
+        entry.nextPageInFlight = null;
+        entry.abortController = null;
+        entry.isFetchingNextPage.set(false);
+        entry.error.set(err);
+        const message = err instanceof Error ? err.message : String(err);
+        timeline.record('fetch:error', entry.queryKey, entry.cacheKey, message);
+        flushPendingPaginatedRefetch(entry);
+      }
+    };
+
+    const promise = run();
+    entry.nextPageInFlight = promise;
+    return promise.finally(() => {
+      if (entry.nextPageInFlight === promise) {
+        entry.nextPageInFlight = null;
+      }
+    });
+  }
+
+  function invalidatePaginatedEntry(
+    entry: PaginatedCacheEntry<unknown, unknown, unknown>,
+    reason: 'invalidate',
+  ): Promise<void> | null {
+    if (entry.subscribers.size === 0) {
+      entry.stale = true;
+      timeline.record('cache:stale', entry.queryKey, entry.cacheKey, reason);
+      return null;
+    }
+
+    const activePromise = entry.inFlight ?? entry.nextPageInFlight;
+    if (activePromise) {
+      entry.pendingRefetch = true;
+      timeline.record('invalidate:coalesce', entry.queryKey, entry.cacheKey, 'trailing-refetch');
+      return waitForPaginatedSettlement(entry, activePromise);
+    }
+
+    return revalidatePaginatedEntry(entry, reason);
+  }
+
+  function getOrCreatePaginatedEntry<TArgs, TItem, TCursor, TPage>(
+    def: PaginatedQueryDefinition<TArgs, TItem, TCursor, TPage>,
+    args: TArgs,
+  ): PaginatedCacheEntry<TItem, TCursor, TPage> {
+    const cacheKey = buildCacheKey(def.key, args);
+    let entry = paginatedCache.get(cacheKey) as
+      | PaginatedCacheEntry<TItem, TCursor, TPage>
+      | undefined;
+
+    if (!entry) {
+      entry = {
+        queryKey: def.key,
+        cacheKey,
+        tags: def.resolveTags(args),
+        initialCursor: def.initialCursor,
+        fetchPage: (ctx) => def.fetchPage(args, ctx),
+        getItems: def.getItems,
+        getNextCursor: def.getNextCursor,
+        getItemId: def.getItemId,
+        items: createSignal<readonly TItem[]>([]),
+        pages: createSignal<readonly TPage[]>([]),
+        pageCount: createSignal<number>(0),
+        hasNextPage: createSignal<boolean>(false),
+        error: createSignal<unknown>(undefined),
+        status: createSignal<QueryStatus>('idle'),
+        isLoading: createSignal<boolean>(false),
+        isFetchingNextPage: createSignal<boolean>(false),
+        subscribers: new Map<number, number>(),
+        loadedPages: [],
+        nextCursor: def.initialCursor,
+        stale: false,
+        pendingRefetch: false,
+        inFlight: null,
+        nextPageInFlight: null,
+        abortController: null,
+      };
+      paginatedCache.set(
+        cacheKey,
+        entry as PaginatedCacheEntry<unknown, unknown, unknown>,
+      );
+      indexEntryTags(entry);
+    }
+
+    return entry;
+  }
+
+  function paginatedQuery<TArgs, TItem, TCursor, TPage>(
+    def: PaginatedQueryDefinition<TArgs, TItem, TCursor, TPage>,
+    args?: TArgs,
+  ): PaginatedQueryHandle<TItem, TPage> {
+    const entry = getOrCreatePaginatedEntry(def, args as TArgs);
+    const subscriberId = ++nextSubscriberId;
+    const initialSubscribedPages = Math.max(1, entry.loadedPages.length);
+    entry.subscribers.set(subscriberId, initialSubscribedPages);
+    timeline.record('subscribe', entry.queryKey, entry.cacheKey, `sub#${subscriberId}`);
+
+    if (entry.inFlight) {
+      timeline.record('dedup:join', entry.queryKey, entry.cacheKey, `sub#${subscriberId}`);
+    } else if (entry.status() === 'success' && !entry.stale && entry.loadedPages.length > 0) {
+      timeline.record('cache:hit', entry.queryKey, entry.cacheKey, `sub#${subscriberId}`);
+    } else {
+      void revalidatePaginatedEntry(entry, entry.stale ? 'stale' : 'initial');
+    }
+
+    let disposed = false;
+    const listenerCleanups = new Set<() => void>();
+    const isDisposed = () => disposed;
+
+    const handle: PaginatedQueryHandle<TItem, TPage> = {
+      items: createScopedSignal(entry.items, listenerCleanups, isDisposed),
+      pages: createScopedSignal(entry.pages, listenerCleanups, isDisposed),
+      pageCount: createScopedSignal(entry.pageCount, listenerCleanups, isDisposed),
+      hasNextPage: createScopedSignal(entry.hasNextPage, listenerCleanups, isDisposed),
+      error: createScopedSignal(entry.error, listenerCleanups, isDisposed),
+      status: createScopedSignal(entry.status, listenerCleanups, isDisposed),
+      isLoading: createScopedSignal(entry.isLoading, listenerCleanups, isDisposed),
+      isFetchingNextPage: createScopedSignal(
+        entry.isFetchingNextPage,
+        listenerCleanups,
+        isDisposed,
+      ),
+      loadNextPage() {
+        if (disposed) {
+          return Promise.resolve();
+        }
+        return loadNextPageForEntry(entry, subscriberId);
+      },
+      unsubscribe() {
+        if (disposed) {
+          return;
+        }
+        disposed = true;
+        for (const cleanup of Array.from(listenerCleanups)) {
+          cleanup();
+        }
+        listenerCleanups.clear();
+
+        entry.subscribers.delete(subscriberId);
+        timeline.record('unsubscribe', entry.queryKey, entry.cacheKey, `sub#${subscriberId}`);
+
+        if (entry.subscribers.size === 0) {
+          if (entry.pendingRefetch) {
+            entry.pendingRefetch = false;
+            entry.stale = true;
+          }
+          if (entry.abortController) {
+            entry.abortController.abort();
+            entry.abortController = null;
+            entry.inFlight = null;
+            entry.nextPageInFlight = null;
+            if (entry.status() === 'loading') {
+              entry.status.set('idle');
+              entry.isLoading.set(false);
+            }
+            entry.isFetchingNextPage.set(false);
+          }
+          timeline.record('entry:inactive', entry.queryKey, entry.cacheKey);
+        } else {
+          const remainingPages = activePageCount(
+            entry as PaginatedCacheEntry<unknown, unknown, unknown>,
+          );
+          if (entry.loadedPages.length > remainingPages) {
+            const dropped = entry.loadedPages.length - remainingPages;
+            syncPaginatedSignals(entry, entry.loadedPages.slice(0, remainingPages));
+            timeline.record(
+              'paginate:page-inactive',
+              entry.queryKey,
+              entry.cacheKey,
+              `activePages=${remainingPages}, droppedPages=${dropped}`,
+            );
+          }
+        }
+      },
+    };
+
+    return handle;
+  }
+
   function connectSse(sseOptions: SseChannelOptions = {}): RealtimeChannelHandle {
     return createSseChannel(sseOptions, {
       timeline,
@@ -770,6 +1255,7 @@ export function createSpikeClient(options: SpikeClientOptions = {}): SpikeClient
 
   return {
     query: query as SpikeClient['query'],
+    paginatedQuery: paginatedQuery as SpikeClient['paginatedQuery'],
     mutate: mutate as SpikeClient['mutate'],
     invalidate,
     getQueryData: getQueryData as SpikeClient['getQueryData'],

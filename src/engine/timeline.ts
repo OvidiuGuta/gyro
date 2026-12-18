@@ -24,7 +24,10 @@ export type TimelineEventType =
   | 'sse:invalidate'
   | 'ws:connect'
   | 'ws:disconnect'
-  | 'ws:message';
+  | 'ws:message'
+  | 'paginate:load-page'
+  | 'paginate:revalidate'
+  | 'paginate:page-inactive';
 
 export interface TimelineEvent {
   readonly seq: number;

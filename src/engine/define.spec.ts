@@ -1,5 +1,12 @@
 import { describe, expect, expectTypeOf, it } from 'vitest';
-import { defineMutation, defineQuery, defineTag, type Tag } from './define';
+import {
+  defineMutation,
+  definePaginatedQuery,
+  defineQuery,
+  defineTag,
+  type PaginatedFetchContext,
+  type Tag,
+} from './define';
 import { api, taskTags } from '../domain/api';
 import type { Task, TaskListResponse, TaskSummary } from '../domain/task';
 
@@ -135,5 +142,38 @@ describe('authoring surface (defineTag, defineQuery, defineMutation)', () => {
     expect(optimisticRename.kind).toBe('mutation');
     expect(typeof optimisticRename.optimistic).toBe('function');
     expect(typeof optimisticRename.rollback).toBe('function');
+  });
+
+  it('infers paginated query args, item, cursor, and page types without manual annotations', () => {
+    const sampleFeed = definePaginatedQuery({
+      key: 'sample.feed',
+      tags: (args) => (args.status ? [taskTags.byStatus(args.status)] : [taskTags.all()]),
+      fetchPage: async (
+        args: { status?: 'open' | 'done'; limit?: number },
+        ctx: PaginatedFetchContext,
+      ) => ({
+        items: [{ id: '1', title: 'First', status: args.status ?? ('open' as const) }],
+        nextCursor: ctx.cursor ? null : '1',
+      }),
+      getItems: (page) => page.items,
+      getNextCursor: (page) => page.nextCursor,
+      getItemId: (item) => item.id,
+    });
+
+    expect(sampleFeed.kind).toBe('paginatedQuery');
+    expect(sampleFeed.resolveTags({ status: 'open', limit: 2 })).toEqual(['tasks:status:open']);
+    expect(sampleFeed.resolveTags({ limit: 2 })).toEqual(['tasks']);
+    expect(api.tasks.feed.kind).toBe('paginatedQuery');
+    expect(api.tasks.feed.resolveTags({ limit: 2 })).toEqual(['tasks']);
+    expect(api.tasks.feed.resolveTags({ status: 'open', limit: 2 })).toEqual([
+      'tasks',
+      'tasks:status:open',
+    ]);
+
+    expectTypeOf(sampleFeed.getItems).returns.toEqualTypeOf<
+      readonly { id: string; title: string; status: 'open' | 'done' }[]
+    >();
+    expectTypeOf(api.tasks.feed.getItems).returns.toEqualTypeOf<readonly Task[]>();
+    expectTypeOf(api.tasks.feed.fetchPage).returns.resolves.toEqualTypeOf<TaskListResponse>();
   });
 });

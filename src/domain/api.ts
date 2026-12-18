@@ -1,4 +1,11 @@
-import { defineMutation, defineQuery, defineTag, type QueryFetchContext } from '../engine/define';
+import {
+  defineMutation,
+  definePaginatedQuery,
+  defineQuery,
+  defineTag,
+  type PaginatedFetchContext,
+  type QueryFetchContext,
+} from '../engine/define';
 import type {
   CreateTaskInput,
   Task,
@@ -53,6 +60,17 @@ const tasksListFiltered = defineQuery({
   fetch: fetchTaskList,
 });
 
+const tasksFeed = definePaginatedQuery({
+  key: 'tasks.feed',
+  tags: (args) =>
+    args.status ? [taskTags.all(), taskTags.byStatus(args.status)] : [taskTags.all()],
+  fetchPage: (args: { status?: TaskStatus; limit?: number }, ctx: PaginatedFetchContext) =>
+    fetchTaskList({ status: args.status, limit: args.limit, cursor: ctx.cursor }, ctx),
+  getItems: (page) => page.items,
+  getNextCursor: (page) => page.nextCursor,
+  getItemId: (task) => task.id,
+});
+
 const tasksById = defineQuery({
   key: 'tasks.byId',
   tags: (args) => [taskTags.byId(args.id)],
@@ -97,6 +115,7 @@ export const api = {
   tasks: {
     list: tasksList,
     listFiltered: tasksListFiltered,
+    feed: tasksFeed,
     byId: tasksById,
     summary: tasksSummary,
 

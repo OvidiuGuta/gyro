@@ -25,6 +25,42 @@ export interface QueryDefinition<TArgs = void, TData = unknown> {
   resolveTags(args: TArgs): readonly Tag[];
 }
 
+export interface PaginatedFetchContext<TCursor = string> extends QueryFetchContext {
+  readonly cursor: TCursor | undefined;
+}
+
+export interface PaginatedQueryConfig<TArgs, TItem, TCursor = string, TPage = unknown> {
+  readonly key: string;
+  readonly tags?: TagResolver<TArgs>;
+  readonly initialCursor?: TCursor;
+  readonly fetchPage: (
+    args: TArgs,
+    ctx: PaginatedFetchContext<NoInfer<TCursor>>,
+  ) => Promise<TPage>;
+  readonly getItems: (page: NoInfer<TPage>) => readonly TItem[];
+  readonly getNextCursor: (page: NoInfer<TPage>) => TCursor | null | undefined;
+  readonly getItemId?: (item: NoInfer<TItem>) => string;
+}
+
+export interface PaginatedQueryDefinition<
+  TArgs = void,
+  TItem = unknown,
+  TCursor = string,
+  TPage = unknown,
+> {
+  readonly kind: 'paginatedQuery';
+  readonly key: string;
+  readonly initialCursor?: TCursor;
+  readonly fetchPage: (
+    args: TArgs,
+    ctx: PaginatedFetchContext<TCursor>,
+  ) => Promise<TPage>;
+  readonly getItems: (page: TPage) => readonly TItem[];
+  readonly getNextCursor: (page: TPage) => TCursor | null | undefined;
+  readonly getItemId?: (item: TItem) => string;
+  resolveTags(args: TArgs): readonly Tag[];
+}
+
 export type QueryDataUpdater<TData> = TData | ((prev: TData | undefined) => TData | undefined);
 
 export interface OptimisticStore {
@@ -91,6 +127,32 @@ export function defineQuery<TArgs, TData>(
     pollIntervalMs: config.pollIntervalMs,
     fetch: config.fetch as QueryDefinition<unknown extends TArgs ? void : TArgs, TData>['fetch'],
     resolveTags(args: unknown extends TArgs ? void : TArgs): readonly Tag[] {
+      if (!config.tags) {
+        return [];
+      }
+      return typeof config.tags === 'function' ? config.tags(args as TArgs) : config.tags;
+    },
+  };
+}
+
+export function definePaginatedQuery<TArgs, TItem, TCursor = string, TPage = unknown>(
+  config: PaginatedQueryConfig<TArgs, TItem, TCursor, TPage>,
+): PaginatedQueryDefinition<unknown extends TArgs ? void : TArgs, TItem, TCursor, TPage> {
+  type ResolvedArgs = unknown extends TArgs ? void : TArgs;
+  return {
+    kind: 'paginatedQuery',
+    key: config.key,
+    initialCursor: config.initialCursor,
+    fetchPage: config.fetchPage as PaginatedQueryDefinition<
+      ResolvedArgs,
+      TItem,
+      TCursor,
+      TPage
+    >['fetchPage'],
+    getItems: config.getItems,
+    getNextCursor: config.getNextCursor,
+    getItemId: config.getItemId,
+    resolveTags(args: ResolvedArgs): readonly Tag[] {
       if (!config.tags) {
         return [];
       }
