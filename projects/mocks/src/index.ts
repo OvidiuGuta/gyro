@@ -39,4 +39,4 @@ export const tasks: readonly Task[] = [
 ];
 
 /** Every request handler of the fake API. */
-export const handlers = [http.get('/api/tasks', () => HttpResponse.json(tasks.slice(1)))];
+export const handlers = [http.get('/api/tasks', () => HttpResponse.json(tasks))];
