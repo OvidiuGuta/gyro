@@ -29,7 +29,8 @@
         "test": {
           "builder": "@angular/build:unit-test",
           "options": {
-            "tsConfig": "projects/ng-gyro/tsconfig.spec.json"
+            "tsConfig": "projects/ng-gyro/tsconfig.spec.json",
+            "setupFiles": ["projects/ng-gyro/test-setup.ts"]
           }
         }
       }

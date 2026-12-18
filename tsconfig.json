@@ -9,7 +9,8 @@
     "noFallthroughCasesInSwitch": true,
     "paths": {
       "ng-gyro": ["./dist/ng-gyro"],
-      "ng-gyro/*": ["./dist/ng-gyro/*"]
+      "ng-gyro/*": ["./dist/ng-gyro/*"],
+      "@gyro/mocks": ["./projects/mocks/src/index.ts"]
     },
     "skipLibCheck": true,
     "isolatedModules": true,
