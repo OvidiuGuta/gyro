@@ -9,7 +9,7 @@ export interface RequestLogEntry {
 
 export interface TaskHandlerOptions {
   readonly onRequest?: (entry: RequestLogEntry) => void;
-  readonly delayMs?: number;
+  readonly delayMs?: number | (() => number);
 }
 
 function parseStatus(value: string | null): TaskStatus | undefined {
@@ -29,8 +29,9 @@ function parseLimit(value: string | null): number | undefined {
 
 export function createTaskHandlers(store: TaskStore, options: TaskHandlerOptions = {}) {
   const maybeDelay = async () => {
-    if (options.delayMs && options.delayMs > 0) {
-      await delay(options.delayMs);
+    const ms = typeof options.delayMs === 'function' ? options.delayMs() : options.delayMs;
+    if (ms && ms > 0) {
+      await delay(ms);
     }
   };
 

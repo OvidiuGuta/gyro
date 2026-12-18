@@ -4,6 +4,7 @@ export type TimelineEventType =
   | 'entry:inactive'
   | 'cache:hit'
   | 'cache:stale'
+  | 'cache:write'
   | 'dedup:join'
   | 'fetch:start'
   | 'fetch:success'
@@ -12,8 +13,15 @@ export type TimelineEventType =
   | 'mutation:success'
   | 'mutation:error'
   | 'invalidate'
+  | 'invalidate:coalesce'
   | 'poll:tick'
-  | 'poll:coalesce';
+  | 'poll:coalesce'
+  | 'sse:connect'
+  | 'sse:disconnect'
+  | 'sse:invalidate'
+  | 'ws:connect'
+  | 'ws:disconnect'
+  | 'ws:message';
 
 export interface TimelineEvent {
   readonly seq: number;

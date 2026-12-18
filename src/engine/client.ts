@@ -1,4 +1,11 @@
 import type { MutationDefinition, QueryDefinition, QueryFetchContext, Tag } from './define';
+import {
+  createSseChannel,
+  createWebSocketChannel,
+  type RealtimeChannelHandle,
+  type SseChannelOptions,
+  type WebSocketChannelOptions,
+} from './realtime';
 import { createSignal, type Signal, type SignalListener, type WritableSignal } from './signal';
 import {
   createTimelineRecorder,
@@ -8,6 +15,11 @@ import {
 } from './timeline';
 
 export { formatTimeline, type TimelineEvent, type TimelineEventType } from './timeline';
+export type {
+  RealtimeChannelHandle,
+  SseChannelOptions,
+  WebSocketChannelOptions,
+} from './realtime';
 
 export type QueryStatus = 'idle' | 'loading' | 'success' | 'error';
 
@@ -19,12 +31,33 @@ export interface QueryHandle<TData> {
   unsubscribe(): void;
 }
 
+export interface InvalidateOptions {
+  readonly coalesceMs?: number;
+  readonly source?: string;
+}
+
+export interface SpikeClientOptions {
+  readonly invalidateCoalesceMs?: number;
+}
+
+export type QueryDataUpdater<TData> = TData | ((prev: TData | undefined) => TData | undefined);
+
 export interface SpikeClient {
   query<TData>(def: QueryDefinition<void, TData>): QueryHandle<TData>;
   query<TArgs, TData>(def: QueryDefinition<TArgs, TData>, args: TArgs): QueryHandle<TData>;
   mutate<TResult>(def: MutationDefinition<void, TResult>): Promise<TResult>;
   mutate<TArgs, TResult>(def: MutationDefinition<TArgs, TResult>, args: TArgs): Promise<TResult>;
-  invalidate(tags: Tag | readonly Tag[]): Promise<void>;
+  invalidate(tags: Tag | readonly Tag[], options?: InvalidateOptions): Promise<void>;
+  setQueryData<TData>(def: QueryDefinition<void, TData>, updater: QueryDataUpdater<TData>): void;
+  setQueryData<TArgs, TData>(
+    def: QueryDefinition<TArgs, TData>,
+    args: TArgs,
+    updater: QueryDataUpdater<TData>,
+  ): void;
+  connectSse(options?: SseChannelOptions): RealtimeChannelHandle;
+  connectWebSocket<TMessage = unknown>(
+    options: WebSocketChannelOptions<TMessage>,
+  ): RealtimeChannelHandle;
   getTimeline(): readonly TimelineEvent[];
   clearTimeline(): void;
   onTimeline(listener: TimelineListener): () => void;
@@ -90,11 +123,18 @@ function createScopedSignal<T>(
   return view;
 }
 
-export function createSpikeClient(): SpikeClient {
+export function createSpikeClient(options: SpikeClientOptions = {}): SpikeClient {
   const cache = new Map<string, CacheEntry<unknown>>();
   const tagIndex = new Map<Tag, Set<string>>();
   const timeline = createTimelineRecorder();
+  const defaultCoalesceMs = options.invalidateCoalesceMs ?? 0;
   let nextSubscriberId = 0;
+
+  let coalesceTags = new Set<Tag>();
+  let coalesceEventCount = 0;
+  let coalesceSource = 'invalidate';
+  let coalesceTimer: ReturnType<typeof setTimeout> | null = null;
+  let coalesceWaiters: Array<{ resolve: () => void; reject: (err: unknown) => void }> = [];
 
   function indexEntryTags(entry: CacheEntry<unknown>): void {
     for (const tag of entry.tags) {
@@ -190,6 +230,7 @@ export function createSpikeClient(): SpikeClient {
         return entry.inFlight;
       }
       entry.pendingRefetch = true;
+      timeline.record('invalidate:coalesce', entry.queryKey, entry.cacheKey, 'trailing-refetch');
       return waitForEntrySettlement(entry, entry.inFlight);
     }
 
@@ -262,8 +303,131 @@ export function createSpikeClient(): SpikeClient {
     }
   }
 
-  function invalidate(tags: Tag | readonly Tag[]): Promise<void> {
-    return invalidateInternal(tags);
+  function flushCoalescedInvalidations(): void {
+    const tags = Array.from(coalesceTags);
+    const eventCount = coalesceEventCount;
+    const source = coalesceSource;
+    const waiters = coalesceWaiters;
+
+    coalesceTags = new Set<Tag>();
+    coalesceEventCount = 0;
+    coalesceSource = 'invalidate';
+    coalesceTimer = null;
+    coalesceWaiters = [];
+
+    if (eventCount > 1) {
+      timeline.record(
+        'invalidate:coalesce',
+        source,
+        tags.join(','),
+        `${eventCount} events -> 1 flush`,
+      );
+    }
+
+    invalidateInternal(tags, source).then(
+      () => {
+        for (const waiter of waiters) {
+          waiter.resolve();
+        }
+      },
+      (err: unknown) => {
+        for (const waiter of waiters) {
+          waiter.reject(err);
+        }
+      },
+    );
+  }
+
+  function invalidate(tags: Tag | readonly Tag[], invOptions?: InvalidateOptions): Promise<void> {
+    const rawTags = Array.isArray(tags) ? tags : [tags];
+    if (rawTags.length === 0) {
+      return Promise.resolve();
+    }
+
+    const effectiveCoalesceMs = invOptions?.coalesceMs ?? defaultCoalesceMs;
+    const source = invOptions?.source ?? 'invalidate';
+
+    if (effectiveCoalesceMs <= 0) {
+      return invalidateInternal(rawTags, source);
+    }
+
+    for (const tag of rawTags) {
+      coalesceTags.add(tag);
+    }
+    coalesceEventCount += 1;
+    coalesceSource = source;
+
+    const promise = new Promise<void>((resolve, reject) => {
+      coalesceWaiters.push({ resolve, reject });
+    });
+
+    if (coalesceTimer === null) {
+      coalesceTimer = setTimeout(flushCoalescedInvalidations, effectiveCoalesceMs);
+    }
+
+    return promise;
+  }
+
+  function getOrCreateEntry<TArgs, TData>(
+    def: QueryDefinition<TArgs, TData>,
+    args: TArgs,
+  ): CacheEntry<TData> {
+    const cacheKey = buildCacheKey(def.key, args);
+    let entry = cache.get(cacheKey) as CacheEntry<TData> | undefined;
+
+    if (!entry) {
+      entry = {
+        queryKey: def.key,
+        cacheKey,
+        tags: def.resolveTags(args),
+        pollIntervalMs: def.pollIntervalMs,
+        fetch: (ctx) => def.fetch(args, ctx),
+        data: createSignal<TData | undefined>(undefined),
+        error: createSignal<unknown>(undefined),
+        status: createSignal<QueryStatus>('idle'),
+        isLoading: createSignal<boolean>(false),
+        subscribers: new Set<number>(),
+        stale: false,
+        pendingRefetch: false,
+        inFlight: null,
+        abortController: null,
+        pollTimer: null,
+      };
+      cache.set(cacheKey, entry as CacheEntry<unknown>);
+      indexEntryTags(entry as CacheEntry<unknown>);
+    }
+
+    return entry;
+  }
+
+  function setQueryData<TArgs, TData>(
+    def: QueryDefinition<TArgs, TData>,
+    argsOrUpdater: TArgs | QueryDataUpdater<TData>,
+    maybeUpdater?: QueryDataUpdater<TData>,
+  ): void {
+    const hasArgs = arguments.length >= 3;
+    const args = (hasArgs ? argsOrUpdater : undefined) as TArgs;
+    const updater = (hasArgs ? maybeUpdater : argsOrUpdater) as QueryDataUpdater<TData>;
+
+    const cacheKey = buildCacheKey(def.key, args);
+    const existing = cache.get(cacheKey) as CacheEntry<TData> | undefined;
+    const prevValue = existing ? existing.data() : undefined;
+    const nextValue =
+      typeof updater === 'function'
+        ? (updater as (prev: TData | undefined) => TData | undefined)(prevValue)
+        : updater;
+
+    if (nextValue === undefined) {
+      return;
+    }
+
+    const entry = existing ?? getOrCreateEntry(def, args);
+    entry.data.set(nextValue);
+    entry.error.set(undefined);
+    entry.status.set('success');
+    entry.isLoading.set(false);
+    entry.stale = false;
+    timeline.record('cache:write', entry.queryKey, entry.cacheKey);
   }
 
   async function mutate<TArgs, TResult>(
@@ -290,30 +454,7 @@ export function createSpikeClient(): SpikeClient {
     def: QueryDefinition<TArgs, TData>,
     args?: TArgs,
   ): QueryHandle<TData> {
-    const cacheKey = buildCacheKey(def.key, args);
-    let entry = cache.get(cacheKey) as CacheEntry<TData> | undefined;
-
-    if (!entry) {
-      entry = {
-        queryKey: def.key,
-        cacheKey,
-        tags: def.resolveTags(args as TArgs),
-        pollIntervalMs: def.pollIntervalMs,
-        fetch: (ctx) => def.fetch(args as TArgs, ctx),
-        data: createSignal<TData | undefined>(undefined),
-        error: createSignal<unknown>(undefined),
-        status: createSignal<QueryStatus>('idle'),
-        isLoading: createSignal<boolean>(false),
-        subscribers: new Set<number>(),
-        stale: false,
-        pendingRefetch: false,
-        inFlight: null,
-        abortController: null,
-        pollTimer: null,
-      };
-      cache.set(cacheKey, entry as CacheEntry<unknown>);
-      indexEntryTags(entry as CacheEntry<unknown>);
-    }
+    const entry = getOrCreateEntry(def, args as TArgs);
 
     const subscriberId = ++nextSubscriberId;
     entry.subscribers.add(subscriberId);
@@ -374,10 +515,26 @@ export function createSpikeClient(): SpikeClient {
     return handle;
   }
 
+  function connectSse(sseOptions: SseChannelOptions = {}): RealtimeChannelHandle {
+    return createSseChannel(sseOptions, {
+      timeline,
+      invalidate: (tags, invOpts) => invalidate(tags, invOpts),
+    });
+  }
+
+  function connectWebSocket<TMessage = unknown>(
+    wsOptions: WebSocketChannelOptions<TMessage>,
+  ): RealtimeChannelHandle {
+    return createWebSocketChannel(wsOptions, { timeline });
+  }
+
   return {
     query: query as SpikeClient['query'],
     mutate: mutate as SpikeClient['mutate'],
     invalidate,
+    setQueryData: setQueryData as SpikeClient['setQueryData'],
+    connectSse,
+    connectWebSocket,
     getTimeline: () => timeline.getEvents(),
     clearTimeline: () => timeline.clear(),
     onTimeline: (listener) => timeline.subscribe(listener),
