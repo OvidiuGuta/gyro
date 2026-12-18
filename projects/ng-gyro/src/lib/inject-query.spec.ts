@@ -304,14 +304,58 @@ describe('injectQuery', () => {
     expect(handler).toHaveBeenCalledTimes(1);
   });
 
-  it('reports a rejected handler as the error status', async () => {
-    const failure = new Error('backend down');
-    const list = defineQuery({ handler: async (): Promise<Task[]> => Promise.reject(failure) });
+  it('reports a throwing handler as the error status, holding exactly the thrown value', async () => {
+    // Not an Error, and thrown before any promise exists: it must still arrive untouched.
+    const failure = { code: 503 };
+    const list = defineQuery({
+      handler: (): Promise<Task[]> => {
+        throw failure;
+      },
+    });
     const { ref } = mount(list);
 
     await vi.waitFor(() => expect(ref.status()).toBe('error'));
     expect(ref.error()).toBe(failure);
     expect(ref.isFetching()).toBe(false);
+  });
+
+  it('retries nothing automatically after a failed fetch', async () => {
+    const handler = vi.fn(async (): Promise<Task[]> => Promise.reject(new Error('backend down')));
+    const { fixture, ref } = mount(defineQuery({ handler }));
+    await vi.waitFor(() => expect(ref.status()).toBe('error'));
+
+    // A macrotask and a render: anything a failure could schedule has had its chance to run.
+    await new Promise((settled) => setTimeout(settled));
+    fixture.detectChanges();
+    await fixture.whenStable();
+
+    expect(handler).toHaveBeenCalledTimes(1);
+  });
+
+  it('fetches again when an errored entry is subscribed again, and a success clears the error', async () => {
+    const failure = new Error('backend down');
+    const handler = vi
+      .fn<() => Promise<Task[]>>()
+      .mockRejectedValueOnce(failure)
+      .mockResolvedValueOnce(seed);
+    const list = defineQuery({ handler });
+    const first = mount(list);
+    await vi.waitFor(() => expect(first.ref.status()).toBe('error'));
+    first.fixture.destroy();
+
+    const { ref } = mount(list);
+
+    expect(ref.isFetching()).toBe(true);
+    await vi.waitFor(() =>
+      expect(snapshot(ref)).toEqual({
+        status: 'success',
+        data: seed,
+        isLoading: false,
+        isFetching: false,
+      }),
+    );
+    expect(ref.error()).toBeUndefined();
+    expect(handler).toHaveBeenCalledTimes(2);
   });
 
   it('works with no provider set up, taking no args for a zero-arg query', () => {

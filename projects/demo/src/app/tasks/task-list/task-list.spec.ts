@@ -1,6 +1,7 @@
 import { TestBed } from '@angular/core/testing';
 import { provideRouter } from '@angular/router';
 import { tasks } from '@gyro/mocks';
+import { ApiClient } from '../../api-client';
 import { TaskList } from './task-list';
 
 describe('TaskList', () => {
@@ -41,5 +42,20 @@ describe('TaskList', () => {
         tasks.map((task) => `/tasks/${task.id}`),
       );
     });
+  });
+
+  it('shows an error instead of the tasks when GET /api/tasks fails', async () => {
+    TestBed.configureTestingModule({
+      providers: [
+        { provide: ApiClient, useValue: { get: async () => Promise.reject(new Error('500')) } },
+      ],
+    });
+    const fixture = TestBed.createComponent(TaskList);
+
+    await vi.waitFor(async () => {
+      await fixture.whenStable();
+      expect(fixture.nativeElement.textContent).toContain('Could not load tasks');
+    });
+    expect(fixture.nativeElement.querySelector('ul')).toBeNull();
   });
 });
