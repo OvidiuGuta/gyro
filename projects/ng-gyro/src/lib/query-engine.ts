@@ -24,6 +24,10 @@ export class CacheEntry<TData> {
   /** Set once the entry leaves the cache, so a ref still holding it looks its args up afresh. */
   readonly evicted = signal(false);
   subscribers = 0;
+  /** Set when invalidated while unsubscribed; cleared when the next fetch starts. */
+  stale = false;
+  /** Collapses invalidations arriving mid-fetch into at most one Trailing Refetch on settlement. */
+  pendingRefetch = false;
   /** The controller whose `signal` the in-flight fetch's handler holds; unset once it settles. */
   controller: AbortController | undefined;
 
@@ -50,7 +54,7 @@ interface DefinitionCache {
  * Tag Index and the idle set, and runs fetches.
  * On the server platform it never calls a handler, so every entry stays `pending`; Setup
  * Factories still run, so definitions and their tags resolve the same on both platforms.
- * Internal; components reach it only through `injectQuery`.
+ * Internal; components reach it only through `injectQuery` and `injectGyro`.
  */
 @Injectable({ providedIn: 'root' })
 export class QueryEngine {
@@ -103,7 +107,7 @@ export class QueryEngine {
   }
 
   /**
-   * Subscribes to the entry. Fetches unless it already holds data or a fetch is running, so
+   * Subscribes to the entry. Fetches unless it already holds fresh data or a fetch is running, so
    * concurrent subscribers share one request. Never fetches on the server platform.
    */
   subscribe(entry: CacheEntry<unknown>): void {
@@ -111,9 +115,48 @@ export class QueryEngine {
     untracked(() => {
       entry.subscribers++;
       this.idle.delete(entry);
-      if (this.isServer || entry.status() === 'success' || entry.isFetching()) return;
+      if (this.isServer || (entry.status() === 'success' && !entry.stale) || entry.isFetching()) {
+        return;
+      }
       void this.fetch(entry);
     });
+  }
+
+  /**
+   * Invalidates one entry: refetches if subscribed, queues a Trailing Refetch if already fetching,
+   * or marks it stale with zero background fetches if unsubscribed. No-op on the server platform.
+   */
+  invalidateEntry(entry: CacheEntry<unknown>): void {
+    if (this.isServer) return;
+    // Untracked: invalidation reads and writes entry signals, and must not leak into a caller's reactive context.
+    untracked(() => {
+      if (entry.evicted()) return;
+      if (entry.isFetching()) {
+        entry.pendingRefetch = true;
+        return;
+      }
+      if (entry.subscribers > 0) {
+        void this.fetch(entry);
+      } else {
+        entry.stale = true;
+      }
+    });
+  }
+
+  /**
+   * Resolves all entries carrying any of `tags` in one deduped pass and invalidates each once.
+   * No-op on the server platform.
+   */
+  invalidateTags(tags: readonly Tag[]): void {
+    if (this.isServer || tags.length === 0) return;
+    const matched = new Set<CacheEntry<unknown>>();
+    for (const tag of tags) {
+      const entries = this.tagIndex.get(tag);
+      if (entries) {
+        for (const entry of entries) matched.add(entry);
+      }
+    }
+    for (const entry of matched) this.invalidateEntry(entry);
   }
 
   /**
@@ -174,6 +217,7 @@ export class QueryEngine {
    * subscribers moved on to meanwhile. Never rejects.
    */
   private async fetch<TData>(entry: CacheEntry<TData>) {
+    entry.stale = false;
     entry.isFetching.set(true);
     entry.controller = new AbortController();
     try {
@@ -187,7 +231,17 @@ export class QueryEngine {
       entry.status.set('error');
     } finally {
       entry.controller = undefined;
-      entry.isFetching.set(false);
+      if (entry.pendingRefetch) {
+        entry.pendingRefetch = false;
+        if (entry.subscribers > 0 && !entry.evicted() && !this.isServer) {
+          void this.fetch(entry);
+        } else {
+          entry.stale = true;
+          entry.isFetching.set(false);
+        }
+      } else {
+        entry.isFetching.set(false);
+      }
     }
   }
 }

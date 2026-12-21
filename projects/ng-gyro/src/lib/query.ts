@@ -49,6 +49,8 @@ export interface QueryRef<TData> {
   readonly isLoading: Signal<boolean>;
   /** True during any fetch. */
   readonly isFetching: Signal<boolean>;
+  /** Refetches the active entry, queues a Trailing Refetch if fetching, or does nothing when skipped. */
+  invalidate(): void;
 }
 
 /** A handler's first parameter left untyped infers `unknown`, which means the query takes no args. */

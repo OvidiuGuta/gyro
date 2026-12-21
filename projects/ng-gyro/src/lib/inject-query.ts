@@ -1,4 +1,4 @@
-import { computed, DestroyRef, effect, inject } from '@angular/core';
+import { computed, DestroyRef, effect, inject, untracked } from '@angular/core';
 import type { QueryDefinition, QueryRef } from './query';
 import { type CacheEntry, QueryEngine } from './query-engine';
 
@@ -72,5 +72,9 @@ export function injectQuery<TArgs, TData>(
       return !!current && current.isFetching() && current.serverData() === undefined;
     }),
     isFetching: computed(() => entry()?.isFetching() ?? false),
+    invalidate: () => {
+      const current = untracked(entry);
+      if (current) engine.invalidateEntry(current);
+    },
   };
 }

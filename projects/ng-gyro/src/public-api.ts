@@ -4,6 +4,8 @@
 
 export { provideGyro } from './lib/config';
 export type { GyroConfig } from './lib/config';
+export { injectGyro } from './lib/inject-gyro';
+export type { GyroHandle } from './lib/inject-gyro';
 export { injectQuery, SKIP } from './lib/inject-query';
 export { defineQuery } from './lib/query';
 export type { QueryContext, QueryDefinition, QueryRef, QueryStatus } from './lib/query';
