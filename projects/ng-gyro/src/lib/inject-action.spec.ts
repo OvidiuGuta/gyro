@@ -9,11 +9,10 @@ import {
 } from './action';
 import { injectAction } from './inject-action';
 import { injectGyro } from './inject-gyro';
-import { injectQuery } from './inject-query';
-import { defineQuery, type QueryDefinition } from './query';
 import { SchemaValidationError } from './schema-validation';
+import { deferred, mountQuery, queuedQuery } from './spec-helpers';
 import type { StandardSchemaV1 } from './standard-schema';
-import { defineTag, type Tag } from './tag';
+import { defineTag } from './tag';
 
 interface ExportInput {
   format: 'csv' | 'json';
@@ -22,40 +21,6 @@ interface ExportInput {
 interface ExportResult {
   url: string;
   bytes: number;
-}
-
-/** A promise the test settles by hand, to observe state while a call is in flight. */
-function deferred<T>() {
-  // Safe: the Promise executor runs synchronously, so `resolve` and `reject` are assigned before return.
-  let resolve!: (value: T) => void;
-  let reject!: (reason: unknown) => void;
-  const promise = new Promise<T>((res, rej) => {
-    resolve = res;
-    reject = rej;
-  });
-  return { promise, resolve, reject };
-}
-
-/** Builds a zero-arg query whose handler creates a controllable deferred per call. */
-function queuedQuery<TData>(tags: readonly Tag[] = []) {
-  const calls: ReturnType<typeof deferred<TData>>[] = [];
-  const handler = vi.fn(() => {
-    const call = deferred<TData>();
-    calls.push(call);
-    return call.promise;
-  });
-  return { query: defineQuery({ handler, tags }), handler, calls };
-}
-
-/** Mounts a host component reading a zero-arg query, returning its fixture and ref. */
-function mountQuery<TData>(def: QueryDefinition<void, TData>) {
-  @Component({ selector: 'lib-action-query-host', template: '' })
-  class Host {
-    readonly query = injectQuery(def);
-  }
-  const fixture = TestBed.createComponent(Host);
-  fixture.detectChanges();
-  return { fixture, ref: fixture.componentInstance.query };
 }
 
 /** Mounts a host component holding `injectAction(def)`, returning its fixture and ref. */

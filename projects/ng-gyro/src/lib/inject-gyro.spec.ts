@@ -3,36 +3,12 @@ import { TestBed } from '@angular/core/testing';
 import { type GyroHandle, injectGyro } from './inject-gyro';
 import { injectQuery, SKIP } from './inject-query';
 import { defineQuery, type QueryDefinition, type QueryRef } from './query';
+import { deferred, mountQuery, queuedQuery } from './spec-helpers';
 import { defineTag, type Tag } from './tag';
 
 interface Task {
   id: string;
   title: string;
-}
-
-/** A promise the test settles by hand, to observe state while a fetch runs. */
-function deferred<T>() {
-  // Safe: the Promise executor runs synchronously, so `resolve` and `reject` are assigned before return.
-  let resolve!: (value: T) => void;
-  let reject!: (reason: unknown) => void;
-  const promise = new Promise<T>((res, rej) => {
-    resolve = res;
-    reject = rej;
-  });
-  return { promise, resolve, reject };
-}
-
-/** Builds a zero-arg query whose handler creates a controllable deferred per call. */
-function queuedQuery<TData>(tags: readonly Tag[] = []) {
-  const calls: ReturnType<typeof deferred<TData>>[] = [];
-  const signals: AbortSignal[] = [];
-  const handler = vi.fn((_args: unknown, ctx: { signal: AbortSignal }) => {
-    const call = deferred<TData>();
-    calls.push(call);
-    signals.push(ctx.signal);
-    return call.promise;
-  });
-  return { query: defineQuery({ handler, tags }), handler, calls, signals };
 }
 
 /** Builds an args-taking query whose handler creates a controllable deferred per call. */
@@ -78,17 +54,6 @@ function snapshot<TData>(ref: QueryRef<TData>) {
   };
 }
 
-/** Mounts a host component reading `def`, returning its fixture and ref. */
-function mount<TData>(def: QueryDefinition<void, TData>) {
-  @Component({ selector: 'lib-gyro-host', template: '' })
-  class Host {
-    readonly query = injectQuery(def);
-  }
-  const fixture = TestBed.createComponent(Host);
-  fixture.detectChanges();
-  return { fixture, ref: fixture.componentInstance.query };
-}
-
 /** Obtains a `GyroHandle` in the current TestBed root injector. */
 function getGyro(): GyroHandle {
   return TestBed.runInInjectionContext(() => injectGyro());
@@ -105,9 +70,9 @@ describe('injectGyro().invalidate', () => {
     const detail = queuedQuery<Task>([taskByIdTag('1')]);
     const other = queuedQuery<string>([unrelatedTag()]);
 
-    const listHost = mount(list.query);
-    const detailHost = mount(detail.query);
-    const otherHost = mount(other.query);
+    const listHost = mountQuery(list.query);
+    const detailHost = mountQuery(detail.query);
+    const otherHost = mountQuery(other.query);
 
     list.calls[0].resolve([{ id: '1', title: 'v1' }]);
     detail.calls[0].resolve({ id: '1', title: 'v1' });
@@ -133,7 +98,7 @@ describe('injectGyro().invalidate', () => {
 
   it('refetches an entry matched by multiple tags in the same call only once', async () => {
     const shared = queuedQuery<Task>([tasksTag(), taskByIdTag('1'), summaryTag()]);
-    const { ref } = mount(shared.query);
+    const { ref } = mountQuery(shared.query);
 
     shared.calls[0].resolve({ id: '1', title: 'v1' });
     await vi.waitFor(() => expect(ref.status()).toBe('success'));
@@ -147,7 +112,7 @@ describe('injectGyro().invalidate', () => {
 
   it('marks an unsubscribed entry stale with zero background fetches, then refetches on next subscribe keeping prior data visible', async () => {
     const list = queuedQuery<Task[]>([tasksTag()]);
-    const first = mount(list.query);
+    const first = mountQuery(list.query);
 
     list.calls[0].resolve([{ id: '1', title: 'v1' }]);
     await vi.waitFor(() => expect(first.ref.status()).toBe('success'));
@@ -157,7 +122,7 @@ describe('injectGyro().invalidate', () => {
 
     expect(list.handler).toHaveBeenCalledTimes(1);
 
-    const second = mount(list.query);
+    const second = mountQuery(list.query);
 
     expect(list.handler).toHaveBeenCalledTimes(2);
     expect(second.ref.data()).toEqual([{ id: '1', title: 'v1' }]);
@@ -171,7 +136,7 @@ describe('injectGyro().invalidate', () => {
 
   it('does not start a parallel request when invalidated in flight, and triggers one Trailing Refetch once the fetch settles', async () => {
     const list = queuedQuery<Task[]>([tasksTag()]);
-    const { ref } = mount(list.query);
+    const { ref } = mountQuery(list.query);
 
     expect(list.handler).toHaveBeenCalledTimes(1);
 
@@ -193,7 +158,7 @@ describe('injectGyro().invalidate', () => {
 
   it('collapses multiple invalidations during one in-flight fetch into a single Trailing Refetch', async () => {
     const list = queuedQuery<Task[]>([tasksTag()]);
-    const { ref } = mount(list.query);
+    const { ref } = mountQuery(list.query);
     const gyro = getGyro();
 
     gyro.invalidate(tasksTag());
@@ -213,7 +178,7 @@ describe('injectGyro().invalidate', () => {
 
   it('skips a queued Trailing Refetch when the last subscriber leaves before settlement, keeping the entry stale for the next subscribe', async () => {
     const list = queuedQuery<Task[]>([tasksTag()]);
-    const first = mount(list.query);
+    const first = mountQuery(list.query);
 
     getGyro().invalidate(tasksTag());
     first.fixture.destroy();
@@ -223,7 +188,7 @@ describe('injectGyro().invalidate', () => {
 
     expect(list.handler).toHaveBeenCalledTimes(1);
 
-    const second = mount(list.query);
+    const second = mountQuery(list.query);
 
     expect(list.handler).toHaveBeenCalledTimes(2);
     expect(second.ref.data()).toEqual([{ id: '1', title: 'v1' }]);
@@ -238,13 +203,13 @@ describe('injectGyro().invalidate', () => {
   it('isolates tag invalidation per root injector', async () => {
     const list = queuedQuery<Task[]>([tasksTag()]);
     const gyroFromFirstInjector = getGyro();
-    const first = mount(list.query);
+    const first = mountQuery(list.query);
     list.calls[0].resolve([{ id: '1', title: 'injector-1' }]);
     await vi.waitFor(() => expect(first.ref.status()).toBe('success'));
 
     TestBed.resetTestingModule();
     const gyroFromSecondInjector = getGyro();
-    const second = mount(list.query);
+    const second = mountQuery(list.query);
     list.calls[1].resolve([{ id: '1', title: 'injector-2' }]);
     await vi.waitFor(() => expect(second.ref.status()).toBe('success'));
 
@@ -260,7 +225,7 @@ describe('injectGyro().invalidate', () => {
   it('never fires network work on the server platform', async () => {
     TestBed.configureTestingModule({ providers: [{ provide: PLATFORM_ID, useValue: 'server' }] });
     const list = queuedQuery<Task[]>([tasksTag()]);
-    const { fixture, ref } = mount(list.query);
+    const { fixture, ref } = mountQuery(list.query);
 
     getGyro().invalidate(tasksTag());
     await fixture.whenStable();
@@ -277,14 +242,14 @@ describe('injectGyro().reset', () => {
   it('drops all cached entries and clears the Tag Index for that root injector without affecting another root injector', async () => {
     const list = queuedQuery<Task[]>([tasksTag()]);
     const gyroFromFirstInjector = getGyro();
-    const first = mount(list.query);
+    const first = mountQuery(list.query);
     list.calls[0].resolve([{ id: '1', title: 'injector-1' }]);
     await vi.waitFor(() => expect(first.ref.status()).toBe('success'));
     first.fixture.destroy();
 
     TestBed.resetTestingModule();
     const gyroFromSecondInjector = getGyro();
-    const second = mount(list.query);
+    const second = mountQuery(list.query);
     list.calls[1].resolve([{ id: '1', title: 'injector-2' }]);
     await vi.waitFor(() => expect(second.ref.status()).toBe('success'));
 
@@ -306,7 +271,7 @@ describe('injectGyro().reset', () => {
     const list = queuedQuery<Task[]>([tasksTag()]);
     const detail = queuedQueryByArgs<string, Task>((id) => [taskByIdTag(id)]);
 
-    const listHost = mount(list.query);
+    const listHost = mountQuery(list.query);
     const detailHost = mountWithArgs(detail.query, '1');
 
     expect(list.signals[0].aborted).toBe(false);
@@ -338,7 +303,7 @@ describe('injectGyro().reset', () => {
     });
 
     // Mounting fresh components fetches cleanly into the new cache rather than seeing stale data.
-    const freshList = mount(list.query);
+    const freshList = mountQuery(list.query);
     const freshDetail = mountWithArgs(detail.query, '1');
     expect(list.handler).toHaveBeenCalledTimes(2);
     expect(detail.handler).toHaveBeenCalledTimes(2);
@@ -352,8 +317,8 @@ describe('injectGyro().reset', () => {
     const list = queuedQuery<Task[]>([tasksTag()]);
     const failing = queuedQuery<Task[]>([tasksTag()]);
 
-    const okHost = mount(list.query);
-    const errHost = mount(failing.query);
+    const okHost = mountQuery(list.query);
+    const errHost = mountQuery(failing.query);
 
     list.calls[0].resolve([{ id: '1', title: 'v1' }]);
     failing.calls[0].reject(new Error('boom'));
@@ -385,13 +350,13 @@ describe('injectGyro().reset', () => {
 
   it('lets a newly mounted query fetch fresh data into the new cache after reset', async () => {
     const list = queuedQuery<Task[]>([tasksTag()]);
-    const first = mount(list.query);
+    const first = mountQuery(list.query);
     list.calls[0].resolve([{ id: '1', title: 'before-reset' }]);
     await vi.waitFor(() => expect(first.ref.status()).toBe('success'));
 
     getGyro().reset();
 
-    const second = mount(list.query);
+    const second = mountQuery(list.query);
     expect(list.handler).toHaveBeenCalledTimes(2);
     expect(second.ref.status()).toBe('pending');
     expect(second.ref.isLoading()).toBe(true);
@@ -425,7 +390,7 @@ describe('injectGyro().reset', () => {
   it('re-attaches a mounted query and fetches fresh data when ref.invalidate() is called after reset, while keeping SKIP idle', async () => {
     const list = queuedQuery<Task[]>([tasksTag()]);
     const skipped = queuedQueryByArgs<string, Task>((id) => [taskByIdTag(id)]);
-    const listHost = mount(list.query);
+    const listHost = mountQuery(list.query);
     const skippedHost = mountWithArgs(skipped.query, SKIP);
 
     list.calls[0].resolve([{ id: '1', title: 'v1' }]);
@@ -452,7 +417,7 @@ describe('injectGyro().reset', () => {
 
   it('monotonically advances across repeated resets so recovered refs detach again on subsequent resets', async () => {
     const list = queuedQuery<Task[]>([tasksTag()]);
-    const { ref } = mount(list.query);
+    const { ref } = mountQuery(list.query);
     list.calls[0].resolve([{ id: '1', title: 'epoch-0' }]);
     await vi.waitFor(() => expect(ref.status()).toBe('success'));
 
@@ -486,7 +451,7 @@ describe('injectGyro().reset', () => {
   it('is safe to call on the server platform and resets mounted refs to idle without firing network work', async () => {
     TestBed.configureTestingModule({ providers: [{ provide: PLATFORM_ID, useValue: 'server' }] });
     const list = queuedQuery<Task[]>([tasksTag()]);
-    const { fixture, ref } = mount(list.query);
+    const { fixture, ref } = mountQuery(list.query);
 
     expect(ref.status()).toBe('pending');
 

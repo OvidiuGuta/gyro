@@ -300,8 +300,11 @@ export class QueryEngine {
   }
 
   /**
-   * Runs the entry's handler once; its result or its failure lands in that entry, whatever the
-   * subscribers moved on to meanwhile. Never rejects.
+   * Runs the entry's handler once and never rejects. If the entry was evicted before settlement,
+   * the result or error is discarded (never writing `serverData`, `error`, or `status`). Otherwise
+   * the settlement lands in the entry, whatever subscribers moved on to meanwhile. If a
+   * `pendingRefetch` was queued mid-fetch, settlement re-enters `fetch` when subscribers remain
+   * (and the entry is not evicted on a non-server platform), or marks the entry `stale` otherwise.
    */
   private async fetch<TData>(entry: CacheEntry<TData>) {
     entry.stale = false;
