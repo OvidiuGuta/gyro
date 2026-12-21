@@ -17,7 +17,7 @@ Gyro (`ng-gyro`) is an Angular library that gives any backend API a reactive, re
 - **Static Tag:** A zero-argument tag factory representing a broad domain slice (for example, `taskTags.all()`, `taskTags.summary()`).
 - **Parameterized Tag:** A typed tag factory accepting domain arguments to scope invalidation narrowly (for example, `taskTags.byId(id)`, `taskTags.byStatus(status)`).
 - **Query Definition (`defineQuery`):** A declaration of a read operation, identified by its module export (no string key), with an optional `tags` resolver, optional `pollIntervalMs`, optional result `schema`, and a typed `handler` function `(args, ctx)`.
-- **Handler:** The async function `(args, ctx)` every query, mutation and action definition wraps; the engine calls it and never performs a request itself. _Avoid_: fetch, fetcher, mutate, execute.
+- **Handler:** The function `(args, ctx)` every query, mutation and action definition wraps, returning a `Promise` or structural `Subscribable` (such as an Angular `HttpClient` Observable); the engine calls it and never performs a request itself. _Avoid_: fetch, fetcher, mutate, execute.
 - **Setup Factory:** The optional function a definition takes in place of its config, run once per root injector so the definition can `inject()` services before returning its config. _Avoid_: definition service, API factory.
 - **Paginated Query Definition (`definePaginatedQuery`):** A declaration of a cursor-paginated read operation specifying `fetchPage`, `getItems`, `getNextCursor`, and optional `getItemId` deduplication.
 - **Mutation Definition (`defineMutation`):** A declaration of a write operation specifying a `handler`, `invalidates` (tags to invalidate on success), and optional `optimistic` / `rollback` hooks.
