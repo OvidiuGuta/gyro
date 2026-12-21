@@ -1,13 +1,1 @@
-<h1>{{ library }} demo</h1>
-
-@if (tasks.error()) {
-  <p>Could not load tasks.</p>
-} @else if (tasks.hasValue()) {
-  <ul>
-    @for (task of tasks.value(); track task.id) {
-      <li>{{ task.title }}</li>
-    }
-  </ul>
-} @else {
-  <p>Loading tasks…</p>
-}
+<router-outlet />

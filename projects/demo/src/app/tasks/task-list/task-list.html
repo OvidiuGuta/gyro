@@ -1,0 +1,49 @@
+<main class="mx-auto max-w-2xl px-4 py-8">
+  <header class="mb-4 flex items-center justify-between gap-4">
+    <h1 class="text-lg font-semibold tracking-tight">
+      <span class="text-violet-400">ng-gyro</span> demo
+    </h1>
+    <dl class="flex gap-2 text-xs font-medium">
+      <div class="flex items-center gap-1.5 rounded-md bg-amber-500/10 px-2 py-1 text-amber-300">
+        <dt>open</dt>
+        <dd data-status-count="open" class="tabular-nums">{{ statusCounts().open }}</dd>
+      </div>
+      <div
+        class="flex items-center gap-1.5 rounded-md bg-emerald-500/10 px-2 py-1 text-emerald-300"
+      >
+        <dt>done</dt>
+        <dd data-status-count="done" class="tabular-nums">{{ statusCounts().done }}</dd>
+      </div>
+    </dl>
+  </header>
+
+  @if (tasks.status() === 'error') {
+    <p class="rounded-md border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-sm text-rose-300">
+      Could not load tasks.
+    </p>
+  } @else if (tasks.data(); as list) {
+    <ul
+      class="divide-y divide-zinc-800 overflow-hidden rounded-lg border border-zinc-800 bg-zinc-900"
+    >
+      @for (task of list; track task.id) {
+        <li class="text-sm">
+          <a
+            [routerLink]="['/tasks', task.id]"
+            class="flex items-center gap-3 px-3 py-2 hover:bg-zinc-800/60"
+          >
+            <span
+              role="img"
+              [attr.aria-label]="task.status"
+              class="size-2 shrink-0 rounded-full"
+              [class.bg-emerald-400]="task.status === 'done'"
+              [class.bg-amber-400]="task.status === 'open'"
+            ></span>
+            {{ task.title }}
+          </a>
+        </li>
+      }
+    </ul>
+  } @else {
+    <p class="text-sm text-zinc-400">Loading tasks…</p>
+  }
+</main>

@@ -16,10 +16,13 @@ Gyro (`ng-gyro`) is an Angular library that gives any backend API a reactive, re
 - **Tag:** A branded string token produced by `defineTag` that associates cached queries with domain invalidation scopes.
 - **Static Tag:** A zero-argument tag factory representing a broad domain slice (for example, `taskTags.all()`, `taskTags.summary()`).
 - **Parameterized Tag:** A typed tag factory accepting domain arguments to scope invalidation narrowly (for example, `taskTags.byId(id)`, `taskTags.byStatus(status)`).
-- **Query Definition (`defineQuery`):** A framework-free declaration of a read operation with a stable `key`, optional `tags` resolver, optional `pollIntervalMs`, and typed `fetch` function.
+- **Query Definition (`defineQuery`):** A declaration of a read operation, identified by its module export (no string key), with an optional `tags` resolver, optional `pollIntervalMs`, optional result `schema`, and a typed `handler` function `(args, ctx)`.
+- **Handler:** The async function `(args, ctx)` every query, mutation and action definition wraps; the engine calls it and never performs a request itself. _Avoid_: fetch, fetcher, mutate, execute.
+- **Setup Factory:** The optional function a definition takes in place of its config, run once per root injector so the definition can `inject()` services before returning its config. _Avoid_: definition service, API factory.
 - **Paginated Query Definition (`definePaginatedQuery`):** A declaration of a cursor-paginated read operation specifying `fetchPage`, `getItems`, `getNextCursor`, and optional `getItemId` deduplication.
-- **Mutation Definition (`defineMutation`):** A declaration of a write operation specifying `mutate`, `invalidates` (tags to invalidate on success), and optional `optimistic` / `rollback` hooks.
-- **Cache Entry:** The shared reactive record for a `(queryKey, serializedArgs)` pair, holding authoritative `serverData`, a monotonic `serverVersion`, active subscriber tracking, in-flight request state, and reactive signals.
+- **Mutation Definition (`defineMutation`):** A declaration of a write operation specifying a `handler`, `invalidates` (tags to invalidate on success), and optional `optimistic` / `rollback` hooks.
+- **Action Definition (`defineAction`):** A declaration of a one-off call that never touches the cache: no tags, no invalidation, no optimistic hooks (for example, a file download or upload). _Avoid_: command, effect.
+- **Cache Entry:** The shared reactive record for a `(definition, serializedArgs)` pair, holding authoritative `serverData`, a monotonic `serverVersion`, active subscriber tracking, in-flight request state, and reactive signals.
 - **Tag Index:** The reverse map from `Tag` to the set of matching `cacheKey`s used to resolve invalidations in O(matching entries).
 - **Invalidation:** Marking matching cache entries stale and triggering a coordinated refetch for every matching entry that currently has active subscribers (unsubscribed entries are marked `stale` with zero background fetches).
 - **Coalescing Window:** A short debounce/batching window (`coalesceMs`) that merges rapid invalidation events (such as SSE bursts) into a single invalidation flush.
