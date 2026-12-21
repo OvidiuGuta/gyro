@@ -1,7 +1,7 @@
 import type { Signal } from '@angular/core';
 import type { CallArgs, CallStatus } from './call-ref';
-import { validate } from './schema-validation';
 import type { StandardSchemaV1 } from './standard-schema';
+import { type HandlerResult, wrapHandler } from './subscribable';
 import type { Tag } from './tag';
 
 /** What the engine hands a mutation handler beside its args. */
@@ -20,7 +20,7 @@ type MutationData<TResult, TSchema> = TSchema extends StandardSchemaV1
 
 /** What a Setup Factory returns, and what `defineMutation` takes directly when nothing needs injecting. */
 interface MutationConfig<TArgs, TResult, TSchema extends StandardSchemaV1 | undefined> {
-  readonly handler: (args: TArgs, ctx: MutationContext) => Promise<TResult>;
+  readonly handler: (args: TArgs, ctx: MutationContext) => HandlerResult<TResult>;
   readonly invalidates?:
     | readonly Tag[]
     | ((
@@ -66,7 +66,8 @@ export interface MutationRef<TArgs, TData> {
 }
 
 /**
- * Declares a mutation around any async `handler(args, ctx)`, with the tags it invalidates on
+ * Declares a mutation around any `handler(args, ctx)` returning a `Promise` or structural
+ * `Subscribable` (such as an Angular `HttpClient` `Observable`), with the tags it invalidates on
  * success: a static list, or a resolver `(args, result) => Tag[]`.
  * Takes the config, or a Setup Factory returning it, `defineMutation(() => { const api =
  * inject(Api); return { handler: ... } })`, which may `inject()` services. The factory runs
@@ -93,12 +94,10 @@ export function defineMutation<
         schema,
       } = typeof config === 'function' ? config() : config;
       // Safe: functions typed for `unknown` args accept the `undefined` a zero-arg mutation passes,
-      // and the handler resolves `MutationData`: the schema's output when there is a schema, the
-      // handler's own result otherwise.
+      // and the wrapped handler resolves `MutationData`: the schema's output when there is a
+      // schema, the handler's own result otherwise.
       return {
-        handler: schema
-          ? async (args: TArgs, ctx: MutationContext) => validate(schema, await handler(args, ctx))
-          : handler,
+        handler: wrapHandler(handler, schema),
         invalidates: typeof invalidates === 'function' ? invalidates : () => invalidates,
       } as ResolvedMutation<InferredArgs<TArgs>, MutationData<TResult, TSchema>>;
     },
