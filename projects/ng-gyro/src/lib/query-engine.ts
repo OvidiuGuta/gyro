@@ -8,7 +8,9 @@ import {
   signal,
   untracked,
 } from '@angular/core';
+import type { ActionDefinition } from './action';
 import { GYRO_CONFIG } from './config';
+import type { MutationDefinition } from './mutation';
 import type { QueryContext, QueryDefinition, QueryStatus, ResolvedQuery } from './query';
 import type { Tag } from './tag';
 
@@ -24,6 +26,10 @@ export class CacheEntry<TData> {
   /** Set once the entry leaves the cache, so a ref still holding it looks its args up afresh. */
   readonly evicted = signal(false);
   subscribers = 0;
+  /** Set when invalidated while unsubscribed; cleared when the next fetch starts. */
+  stale = false;
+  /** Collapses invalidations arriving mid-fetch into at most one Trailing Refetch on settlement. */
+  pendingRefetch = false;
   /** The controller whose `signal` the in-flight fetch's handler holds; unset once it settles. */
   controller: AbortController | undefined;
 
@@ -50,16 +56,23 @@ interface DefinitionCache {
  * Tag Index and the idle set, and runs fetches.
  * On the server platform it never calls a handler, so every entry stays `pending`; Setup
  * Factories still run, so definitions and their tags resolve the same on both platforms.
- * Internal; components reach it only through `injectQuery`.
+ * Internal; components reach it only through `injectQuery`, `injectMutation`, `injectAction` and `injectGyro`.
  */
 @Injectable({ providedIn: 'root' })
 export class QueryEngine {
   private readonly injector = inject(EnvironmentInjector);
   private readonly maxIdleEntries = inject(GYRO_CONFIG).maxIdleEntries;
-  private readonly isServer = isPlatformServer(inject(PLATFORM_ID));
+  readonly isServer = isPlatformServer(inject(PLATFORM_ID));
+  private readonly _epoch = signal(0);
+  /** Monotonic generation bumped on `reset()`, so refs detach and pre-reset work can be distinguished. */
+  readonly epoch = this._epoch.asReadonly();
   // Keyed by the definition object itself, a definition's identity being its module export.
   // `never` args admit every definition.
   private readonly definitions = new Map<QueryDefinition<never, unknown>, DefinitionCache>();
+  /** Resolved Setup Factory results for mutations and actions, cached once per root injector. */
+  private readonly setups = new Map<object, unknown>();
+  /** Controllers for in-flight mutations and actions, aborted only by `reset()`. */
+  private readonly activeWrites = new Set<AbortController>();
   /** Tag to the entries that carry it, filled as entries are created, for invalidation to resolve. */
   private readonly tagIndex = new Map<Tag, Set<CacheEntry<unknown>>>();
   /**
@@ -103,7 +116,7 @@ export class QueryEngine {
   }
 
   /**
-   * Subscribes to the entry. Fetches unless it already holds data or a fetch is running, so
+   * Subscribes to the entry. Fetches unless it already holds fresh data or a fetch is running, so
    * concurrent subscribers share one request. Never fetches on the server platform.
    */
   subscribe(entry: CacheEntry<unknown>): void {
@@ -111,9 +124,114 @@ export class QueryEngine {
     untracked(() => {
       entry.subscribers++;
       this.idle.delete(entry);
-      if (this.isServer || entry.status() === 'success' || entry.isFetching()) return;
+      if (this.isServer || (entry.status() === 'success' && !entry.stale) || entry.isFetching()) {
+        return;
+      }
       void this.fetch(entry);
     });
+  }
+
+  /**
+   * Invalidates one entry: refetches if subscribed, queues a Trailing Refetch if already fetching,
+   * or marks it stale with zero background fetches if unsubscribed. No-op on the server platform.
+   */
+  invalidateEntry(entry: CacheEntry<unknown>): void {
+    if (this.isServer) return;
+    // Untracked: invalidation reads and writes entry signals, and must not leak into a caller's reactive context.
+    untracked(() => {
+      if (entry.evicted()) return;
+      if (entry.isFetching()) {
+        entry.pendingRefetch = true;
+        return;
+      }
+      if (entry.subscribers > 0) {
+        void this.fetch(entry);
+      } else {
+        entry.stale = true;
+      }
+    });
+  }
+
+  /**
+   * Resolves all entries carrying any of `tags` in one deduped pass and invalidates each once.
+   * No-op on the server platform.
+   */
+  invalidateTags(tags: readonly Tag[]): void {
+    if (this.isServer || tags.length === 0) return;
+    const matched = new Set<CacheEntry<unknown>>();
+    for (const tag of tags) {
+      const entries = this.tagIndex.get(tag);
+      if (entries) {
+        for (const entry of entries) matched.add(entry);
+      }
+    }
+    for (const entry of matched) this.invalidateEntry(entry);
+  }
+
+  /**
+   * Runs a mutation's handler (resolving its Setup Factory once per root injector on first use),
+   * tracking its `AbortController` for `reset()`. On success, triggers background tag invalidation
+   * without awaiting refetches, unless `reset()` advanced `epoch` while the call was in flight.
+   */
+  async runMutation<TArgs, TData>(
+    def: MutationDefinition<TArgs, TData>,
+    args: TArgs,
+  ): Promise<TData> {
+    const mutation = this.resolveSetup(def);
+    const startEpoch = untracked(this.epoch);
+    const controller = new AbortController();
+    this.activeWrites.add(controller);
+    try {
+      const result = await mutation.handler(args, { signal: controller.signal });
+      if (untracked(this.epoch) === startEpoch) {
+        this.invalidateTags(mutation.invalidates(args, result));
+      }
+      return result;
+    } finally {
+      this.activeWrites.delete(controller);
+    }
+  }
+
+  /**
+   * Runs an action's handler (resolving its Setup Factory once per root injector on first use),
+   * tracking its `AbortController` for `reset()`. Never reads, writes, or invalidates any Cache Entry.
+   */
+  async runAction<TArgs, TData>(def: ActionDefinition<TArgs, TData>, args: TArgs): Promise<TData> {
+    const action = this.resolveSetup(def);
+    const controller = new AbortController();
+    this.activeWrites.add(controller);
+    try {
+      return await action.handler(args, { signal: controller.signal });
+    } finally {
+      this.activeWrites.delete(controller);
+    }
+  }
+
+  /**
+   * Drops every cached entry, clears the Tag Index and idle set, bumps the monotonic epoch,
+   * and aborts every in-flight query fetch and write. Safe when empty or on the server platform.
+   */
+  reset(): void {
+    const controllers: AbortController[] = [...this.activeWrites];
+    this.activeWrites.clear();
+    // Untracked: resetting writes entry and epoch signals and must not leak into a caller's reactive context.
+    untracked(() => {
+      this._epoch.update((n) => n + 1);
+      for (const cache of this.definitions.values()) {
+        for (const entry of cache.entries.values()) {
+          if (entry.controller) {
+            controllers.push(entry.controller);
+            entry.controller = undefined;
+          }
+          entry.pendingRefetch = false;
+          entry.evicted.set(true);
+        }
+        cache.entries.clear();
+      }
+      this.tagIndex.clear();
+      this.idle.clear();
+    });
+    for (const controller of controllers) controller.abort();
   }
 
   /**
@@ -169,25 +287,54 @@ export class QueryEngine {
     return cache;
   }
 
+  /** Runs a mutation's or action's Setup Factory once in this root injector and caches the result. */
+  private resolveSetup<T>(def: { readonly setup: () => T }): T {
+    const existing = this.setups.get(def);
+    if (existing !== undefined) {
+      // Safe: `setups` only stores the result returned by `def.setup()`.
+      return existing as T;
+    }
+    const resolved = untracked(() => runInInjectionContext(this.injector, def.setup));
+    this.setups.set(def, resolved);
+    return resolved;
+  }
+
   /**
-   * Runs the entry's handler once; its result or its failure lands in that entry, whatever the
-   * subscribers moved on to meanwhile. Never rejects.
+   * Runs the entry's handler once and never rejects. If the entry was evicted before settlement,
+   * the result or error is discarded (never writing `serverData`, `error`, or `status`). Otherwise
+   * the settlement lands in the entry, whatever subscribers moved on to meanwhile. If a
+   * `pendingRefetch` was queued mid-fetch, settlement re-enters `fetch` when subscribers remain
+   * (and the entry is not evicted on a non-server platform), or marks the entry `stale` otherwise.
    */
   private async fetch<TData>(entry: CacheEntry<TData>) {
+    entry.stale = false;
     entry.isFetching.set(true);
-    entry.controller = new AbortController();
+    const controller = new AbortController();
+    entry.controller = controller;
     try {
-      const data = await entry.run({ signal: entry.controller.signal });
+      const data = await entry.run({ signal: controller.signal });
+      if (entry.evicted()) return;
       entry.serverData.set(data);
       entry.serverVersion++;
       entry.error.set(undefined);
       entry.status.set('success');
     } catch (error) {
+      if (entry.evicted()) return;
       entry.error.set(error);
       entry.status.set('error');
     } finally {
-      entry.controller = undefined;
-      entry.isFetching.set(false);
+      if (entry.controller === controller) entry.controller = undefined;
+      if (entry.pendingRefetch) {
+        entry.pendingRefetch = false;
+        if (entry.subscribers > 0 && !entry.evicted() && !this.isServer) {
+          void this.fetch(entry);
+        } else {
+          entry.stale = true;
+          entry.isFetching.set(false);
+        }
+      } else {
+        entry.isFetching.set(false);
+      }
     }
   }
 }

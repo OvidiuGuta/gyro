@@ -828,4 +828,88 @@ describe('on the server platform', () => {
       vi.useRealTimers();
     }
   });
+
+  it('never fires network work when ref.invalidate() is called on the server platform', async () => {
+    const { list, handler } = controlledQuery();
+    const { fixture, ref } = mount(list);
+
+    ref.invalidate();
+    await fixture.whenStable();
+
+    expect(handler).not.toHaveBeenCalled();
+    expect(ref.isFetching()).toBe(false);
+  });
+});
+
+describe('QueryRef.invalidate', () => {
+  it('refetches the active entry while keeping prior data visible', async () => {
+    const { query, handler, calls } = controlledQueryByArgs<string>();
+    const { ref } = mountWithArgs(query, '1');
+
+    calls[0].resolve({ id: '1', title: 'v1' });
+    await vi.waitFor(() => expect(ref.status()).toBe('success'));
+
+    ref.invalidate();
+
+    expect(handler).toHaveBeenCalledTimes(2);
+    expect(ref.data()).toEqual({ id: '1', title: 'v1' });
+    expect(ref.isFetching()).toBe(true);
+    expect(ref.isLoading()).toBe(false);
+
+    calls[1].resolve({ id: '1', title: 'v2' });
+    await vi.waitFor(() => expect(ref.data()).toEqual({ id: '1', title: 'v2' }));
+    expect(ref.isFetching()).toBe(false);
+  });
+
+  it('queues a Trailing Refetch when called while already fetching', async () => {
+    const { query, handler, calls } = controlledQueryByArgs<string>();
+    const { ref } = mountWithArgs(query, '1');
+
+    expect(handler).toHaveBeenCalledTimes(1);
+
+    ref.invalidate();
+    ref.invalidate();
+
+    expect(handler).toHaveBeenCalledTimes(1);
+
+    calls[0].resolve({ id: '1', title: 'v1' });
+    await vi.waitFor(() => expect(handler).toHaveBeenCalledTimes(2));
+    expect(ref.isFetching()).toBe(true);
+
+    calls[1].resolve({ id: '1', title: 'v2' });
+    await vi.waitFor(() => expect(ref.data()).toEqual({ id: '1', title: 'v2' }));
+    expect(ref.isFetching()).toBe(false);
+    expect(handler).toHaveBeenCalledTimes(2);
+  });
+
+  it('does nothing when the query is currently SKIPped', () => {
+    const { query, handler } = controlledQueryByArgs<string>();
+    const { ref } = mountWithArgs(query, SKIP);
+
+    ref.invalidate();
+
+    expect(handler).not.toHaveBeenCalled();
+    expect(ref.status()).toBe('idle');
+    expect(ref.isFetching()).toBe(false);
+  });
+
+  it('isolates ref.invalidate() per root injector', async () => {
+    const { query, handler, calls } = controlledQueryByArgs<string>();
+    const first = mountWithArgs(query, '1');
+    calls[0].resolve({ id: '1', title: 'injector-1' });
+    await vi.waitFor(() => expect(first.ref.status()).toBe('success'));
+
+    TestBed.resetTestingModule();
+    const second = mountWithArgs(query, '1');
+    calls[1].resolve({ id: '1', title: 'injector-2' });
+    await vi.waitFor(() => expect(second.ref.status()).toBe('success'));
+
+    first.ref.invalidate();
+    expect(handler).toHaveBeenCalledTimes(2);
+    expect(second.ref.isFetching()).toBe(false);
+
+    second.ref.invalidate();
+    expect(handler).toHaveBeenCalledTimes(3);
+    expect(second.ref.isFetching()).toBe(true);
+  });
 });

@@ -1,10 +1,20 @@
 import { Component, inject, Injectable, signal, type Signal } from '@angular/core';
 import { TestBed } from '@angular/core/testing';
-import { tasks as seed } from '@gyro/mocks';
+import { tasks as seed, type TaskPatch } from '@gyro/mocks';
 import { type } from 'arktype';
-import { defineQuery, defineTag, injectQuery, SKIP } from './public-api';
+import {
+  defineAction,
+  defineMutation,
+  defineQuery,
+  defineTag,
+  injectAction,
+  injectGyro,
+  injectMutation,
+  injectQuery,
+  SKIP,
+} from './public-api';
 
-// The leaf's seam: definitions written as an app writes them, read through `injectQuery` from the
+// The leaf's seam: definitions written as an app writes them, read and mutated through the
 // public entry point, against `@gyro/mocks` served by `msw/node`, counting the requests sent.
 
 /**
@@ -19,6 +29,18 @@ class Api {
     this.sent.push(`/api${path}`);
     const response = await fetch(`/api${path}`, { signal });
     if (!response.ok) throw new Error(`GET /api${path} failed with ${response.status}`);
+    return response.json();
+  }
+
+  async patch(path: string, body: unknown, signal: AbortSignal): Promise<unknown> {
+    this.sent.push(`PATCH /api${path}`);
+    const response = await fetch(`/api${path}`, {
+      method: 'PATCH',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(body),
+      signal,
+    });
+    if (!response.ok) throw new Error(`PATCH /api${path} failed with ${response.status}`);
     return response.json();
   }
 }
@@ -47,6 +69,27 @@ const byId = defineQuery(() => {
     handler: (id: string, { signal }) => api.get(`/tasks/${id}`, signal),
     tags: (id) => [taskTags.byId(id)],
     schema: TaskSchema,
+  };
+});
+
+interface UpdateTaskArgs extends TaskPatch {
+  id: string;
+}
+
+const update = defineMutation(() => {
+  const api = inject(Api);
+  return {
+    handler: ({ id, ...patch }: UpdateTaskArgs, { signal }) => api.patch(`/tasks/${id}`, patch, signal),
+    invalidates: (_args, task) => [taskTags.all(), taskTags.byId(task.id)],
+    schema: TaskSchema,
+  };
+});
+
+const exportTasks = defineAction(() => {
+  const api = inject(Api);
+  return {
+    handler: (_args, { signal }) => api.get('/tasks', signal),
+    schema: TaskSchema.array(),
   };
 });
 
@@ -128,5 +171,128 @@ describe('queries at the public API, against the mock backend', () => {
     expect(ref.isFetching()).toBe(true);
     await vi.waitFor(() => expect(ref.status()).toBe('error'));
     expect(requests('/api/tasks/missing')).toBe(2);
+  });
+});
+
+@Component({ selector: 'lib-edit-page', template: '' })
+class EditPage {
+  readonly update = injectMutation(update);
+  readonly exportTasks = injectAction(exportTasks);
+  readonly gyro = injectGyro();
+}
+
+describe('mutations, actions, invalidation and reset at the public API, against the mock backend', () => {
+  const requests = (entry: string) =>
+    TestBed.inject(Api).sent.filter((sent) => sent === entry).length;
+
+  it('patches a task through MSW, refreshes subscribed queries live, and marks unsubscribed entries stale until remount', async () => {
+    const listPage = TestBed.createComponent(ListPage);
+    listPage.detectChanges();
+    const detail = mountTask('2');
+    const editor = TestBed.createComponent(EditPage);
+    editor.detectChanges();
+
+    await vi.waitFor(() => expect(listPage.componentInstance.tasks.data()).toEqual(seed));
+    await vi.waitFor(() => expect(detail.ref.data()).toEqual(seed[1]));
+
+    // Unsubscribe the list query so it is cached off-screen when the mutation runs.
+    listPage.destroy();
+
+    const mut = editor.componentInstance.update;
+    expectTypeOf(mut.mutate).toEqualTypeOf<(args: UpdateTaskArgs) => void>();
+    expectTypeOf(mut.mutateAsync).toEqualTypeOf<
+      (args: UpdateTaskArgs) => Promise<typeof TaskSchema.infer>
+    >();
+    expectTypeOf(mut.lastResult).toEqualTypeOf<Signal<typeof TaskSchema.infer | undefined>>();
+
+    const updated = await mut.mutateAsync({ id: '2', title: 'Renamed via API', status: 'done' });
+    expect(updated.title).toBe('Renamed via API');
+    expect(updated.status).toBe('done');
+    expect(updated.version).toBe(seed[1].version + 1);
+    expect(mut.isPending()).toBe(false);
+    expect(mut.lastResult()).toEqual(updated);
+
+    // Subscribed detail query refreshes live; unsubscribed list query does not fetch in the background.
+    await vi.waitFor(() => expect(detail.ref.data()).toEqual(updated));
+    expect(requests('PATCH /api/tasks/2')).toBe(1);
+    expect(requests('/api/tasks/2')).toBe(2);
+    expect(requests('/api/tasks')).toBe(1);
+
+    // Remounting the stale list refetches while keeping prior data visible (`isLoading: false`).
+    const listAgain = TestBed.createComponent(ListPage);
+    listAgain.detectChanges();
+    expect(listAgain.componentInstance.tasks.data()).toEqual(seed);
+    expect(listAgain.componentInstance.tasks.isFetching()).toBe(true);
+    expect(listAgain.componentInstance.tasks.isLoading()).toBe(false);
+    await vi.waitFor(() =>
+      expect(listAgain.componentInstance.tasks.data()?.[1]).toEqual(updated),
+    );
+    expect(requests('/api/tasks')).toBe(2);
+  });
+
+  it('never invalidates tags when a mutation fails against MSW', async () => {
+    const listPage = TestBed.createComponent(ListPage);
+    listPage.detectChanges();
+    const editor = TestBed.createComponent(EditPage);
+    editor.detectChanges();
+    await vi.waitFor(() => expect(listPage.componentInstance.tasks.data()).toEqual(seed));
+
+    const mut = editor.componentInstance.update;
+    await expect(mut.mutateAsync({ id: 'missing', title: 'Nope' })).rejects.toThrow(
+      'PATCH /api/tasks/missing failed with 404',
+    );
+    expect(mut.status()).toBe('error');
+    expect(requests('/api/tasks')).toBe(1);
+  });
+
+  it('runs a one-off action against MSW with schema validation without touching cached queries', async () => {
+    const listPage = TestBed.createComponent(ListPage);
+    listPage.detectChanges();
+    const editor = TestBed.createComponent(EditPage);
+    editor.detectChanges();
+    await vi.waitFor(() => expect(listPage.componentInstance.tasks.data()).toEqual(seed));
+
+    const action = editor.componentInstance.exportTasks;
+    expectTypeOf(action.run).toEqualTypeOf<() => void>();
+    expectTypeOf(action.runAsync).toEqualTypeOf<() => Promise<(typeof TaskSchema.infer)[]>>();
+
+    const exported = await action.runAsync();
+    expect(exported).toEqual(seed);
+    expect(action.status()).toBe('success');
+    expect(action.lastResult()).toEqual(seed);
+    expect(listPage.componentInstance.tasks.isFetching()).toBe(false);
+    // One GET from the initial query, one GET from the action itself — no query refetch.
+    expect(requests('/api/tasks')).toBe(2);
+  });
+
+  it('supports imperative ref.invalidate(), gyro.invalidate(), and gyro.reset() recovery against MSW', async () => {
+    const listPage = TestBed.createComponent(ListPage);
+    listPage.detectChanges();
+    const detail = mountTask('1');
+    const editor = TestBed.createComponent(EditPage);
+    editor.detectChanges();
+
+    await vi.waitFor(() => expect(listPage.componentInstance.tasks.data()).toEqual(seed));
+    await vi.waitFor(() => expect(detail.ref.data()).toEqual(seed[0]));
+
+    detail.ref.invalidate();
+    await vi.waitFor(() => expect(requests('/api/tasks/1')).toBe(2));
+    await vi.waitFor(() => expect(detail.ref.isFetching()).toBe(false));
+
+    editor.componentInstance.gyro.invalidate(taskTags.all());
+    await vi.waitFor(() => expect(requests('/api/tasks')).toBe(2));
+    await vi.waitFor(() => expect(listPage.componentInstance.tasks.isFetching()).toBe(false));
+
+    editor.componentInstance.gyro.reset();
+    expect(listPage.componentInstance.tasks.status()).toBe('idle');
+    expect(listPage.componentInstance.tasks.data()).toBeUndefined();
+    expect(detail.ref.status()).toBe('idle');
+    expect(detail.ref.data()).toBeUndefined();
+    expect(requests('/api/tasks')).toBe(2);
+    expect(requests('/api/tasks/1')).toBe(2);
+
+    detail.ref.invalidate();
+    await vi.waitFor(() => expect(detail.ref.data()).toEqual(seed[0]));
+    expect(requests('/api/tasks/1')).toBe(3);
   });
 });

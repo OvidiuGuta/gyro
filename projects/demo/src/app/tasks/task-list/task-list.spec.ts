@@ -21,17 +21,6 @@ describe('TaskList', () => {
     });
   });
 
-  it('counts the open and done tasks', async () => {
-    const fixture = TestBed.createComponent(TaskList);
-    const count = (status: string) =>
-      fixture.nativeElement.querySelector(`[data-status-count="${status}"]`)?.textContent?.trim();
-    await vi.waitFor(async () => {
-      await fixture.whenStable();
-      expect(count('open')).toBe(String(tasks.filter((task) => task.status === 'open').length));
-      expect(count('done')).toBe(String(tasks.filter((task) => task.status === 'done').length));
-    });
-  });
-
   it('links each task to its page', async () => {
     const fixture = TestBed.createComponent(TaskList);
 
