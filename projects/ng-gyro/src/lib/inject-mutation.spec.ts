@@ -10,7 +10,13 @@ import {
   type MutationStatus,
 } from './mutation';
 import { SchemaValidationError } from './schema-validation';
-import { controlledSubscribable, deferred, mountQuery, queuedQuery } from './spec-helpers';
+import {
+  controlledSubscribable,
+  deferred,
+  mountQuery,
+  queuedQuery,
+  syncSubscribable,
+} from './spec-helpers';
 import type { StandardSchemaV1 } from './standard-schema';
 import { defineTag } from './tag';
 
@@ -716,11 +722,11 @@ describe('injectMutation — Subscribable handlers', () => {
     const unknownSub = controlledSubscribable<unknown>().subscribable;
 
     const update = defineMutation({
-      handler: (input: UpdateTaskInput) => (input.id ? taskSub : taskSub),
+      handler: (_input: UpdateTaskInput) => taskSub,
       invalidates: (input, result) => [tasksTag(), taskByIdTag(input.id), taskByIdTag(result.id)],
     });
     const validated = defineMutation({
-      handler: (input: UpdateTaskInput) => (input.id ? unknownSub : unknownSub),
+      handler: (_input: UpdateTaskInput) => unknownSub,
       invalidates: (_input, result) => [taskByIdTag(result.id)],
       schema: TaskSchema,
     });
@@ -740,7 +746,7 @@ describe('injectMutation — Subscribable handlers', () => {
 
     const ctrl = controlledSubscribable<unknown>();
     const update = defineMutation({
-      handler: (input: UpdateTaskInput) => (input.id ? ctrl.subscribable : ctrl.subscribable),
+      handler: (_input: UpdateTaskInput) => ctrl.subscribable,
       invalidates: [tasksTag()],
       schema: TaskSchema,
     });
@@ -757,22 +763,11 @@ describe('injectMutation — Subscribable handlers', () => {
     expect(list.handler).toHaveBeenCalledTimes(2);
 
     // Synchronous emission inside subscribe() also resolves and unsubscribes cleanly.
-    const syncUnsubscribe = vi.fn();
-    const syncSave = defineMutation({
-      handler: () => ({
-        subscribe(observer: {
-          next: (value: Task) => void;
-          error: (err: unknown) => void;
-          complete: () => void;
-        }) {
-          observer.next(saved);
-          return { unsubscribe: syncUnsubscribe };
-        },
-      }),
-    });
+    const sync = syncSubscribable(saved);
+    const syncSave = defineMutation({ handler: () => sync.subscribable });
     const syncHost = mountMutation(syncSave);
     await expect(syncHost.ref.mutateAsync()).resolves.toEqual(saved);
-    expect(syncUnsubscribe).toHaveBeenCalledTimes(1);
+    expect(sync.unsubscribe).toHaveBeenCalledTimes(1);
   });
 
   it('rejects with Error on empty completion, propagates exact error on error emission, and skips invalidation', async () => {

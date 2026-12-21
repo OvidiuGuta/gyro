@@ -15,7 +15,7 @@ import { injectGyro } from './inject-gyro';
 import { injectQuery, SKIP } from './inject-query';
 import { defineQuery, type QueryDefinition, type QueryRef, type QueryStatus } from './query';
 import { SchemaValidationError } from './schema-validation';
-import { controlledSubscribable } from './spec-helpers';
+import { controlledSubscribable, syncSubscribable } from './spec-helpers';
 import type { StandardSchemaV1 } from './standard-schema';
 import { defineTag, type Tag } from './tag';
 
@@ -926,7 +926,7 @@ describe('injectQuery — Subscribable handlers', () => {
 
     const list = defineQuery({ handler: () => listSub });
     const byId = defineQuery({
-      handler: (id: string, { signal }) => (signal.aborted ? itemSub : itemSub),
+      handler: (_id: string) => itemSub,
       tags: (id) => [byIdTag(id)],
     });
     const validated = defineQuery({
@@ -959,25 +959,14 @@ describe('injectQuery — Subscribable handlers', () => {
   });
 
   it('resolves cleanly and still unsubscribes when a Subscribable emits synchronously inside subscribe()', async () => {
-    const unsubscribe = vi.fn();
-    const list = defineQuery({
-      handler: () => ({
-        subscribe(observer: {
-          next: (value: Task[]) => void;
-          error: (err: unknown) => void;
-          complete: () => void;
-        }) {
-          observer.next(seed);
-          return { unsubscribe };
-        },
-      }),
-    });
+    const sync = syncSubscribable(seed);
+    const list = defineQuery({ handler: () => sync.subscribable });
 
     const { ref } = mount(list);
 
     await vi.waitFor(() => expect(ref.status()).toBe('success'));
     expect(ref.data()).toEqual(seed);
-    expect(unsubscribe).toHaveBeenCalledTimes(1);
+    expect(sync.unsubscribe).toHaveBeenCalledTimes(1);
   });
 
   it('rejects with an Error when a Subscribable completes without emitting', async () => {
@@ -1009,7 +998,7 @@ describe('injectQuery — Subscribable handlers', () => {
     const goodQuery = defineQuery({ handler: () => good.subscribable, schema: TaskSchema });
     const { ref: goodRef } = mountWithArgs(
       defineQuery({
-        handler: (id: string) => (id ? good.subscribable : good.subscribable),
+        handler: (_id: string) => good.subscribable,
         schema: TaskSchema,
       }),
       '1',
@@ -1036,7 +1025,7 @@ describe('injectQuery — Subscribable handlers', () => {
 
   it('immediately unsubscribes an in-flight Subscribable when ctx.signal aborts on query cancellation', async () => {
     const ctrl = controlledSubscribable<Task>();
-    const byId = defineQuery({ handler: (id: string) => (id ? ctrl.subscribable : ctrl.subscribable) });
+    const byId = defineQuery({ handler: (_id: string) => ctrl.subscribable });
     const controller = new AbortController();
 
     const pending = byId.setup().handler('1', { signal: controller.signal });

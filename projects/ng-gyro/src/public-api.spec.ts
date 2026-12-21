@@ -11,7 +11,7 @@ import { Component, inject, Injectable, signal, type Signal } from '@angular/cor
 import { TestBed } from '@angular/core/testing';
 import { tasks as seed, type Task, type TaskPatch } from '@gyro/mocks';
 import { type } from 'arktype';
-import { controlledSubscribable } from './lib/spec-helpers';
+import { controlledSubscribable, syncSubscribable } from './lib/spec-helpers';
 import {
   defineAction,
   defineMutation,
@@ -316,8 +316,7 @@ describe('Subscribable handlers at the public API', () => {
 
     const listSub = defineQuery({ handler: () => queryCtrl.subscribable });
     const renameSub = defineMutation({
-      handler: (args: { id: string; title: string }) =>
-        args.id ? mutationCtrl.subscribable : mutationCtrl.subscribable,
+      handler: (_args: { id: string; title: string }) => mutationCtrl.subscribable,
     });
     const countSub = defineAction({ handler: () => actionCtrl.subscribable });
 
@@ -365,26 +364,9 @@ describe('Subscribable handlers at the public API', () => {
   });
 
   it('resolves cleanly and unsubscribes when a Subscribable emits synchronously inside subscribe()', async () => {
-    const syncSource = <T>(value: T) => {
-      const unsubscribe = vi.fn();
-      return {
-        unsubscribe,
-        subscribable: {
-          subscribe(observer: {
-            next: (v: T) => void;
-            error: (e: unknown) => void;
-            complete: () => void;
-          }) {
-            observer.next(value);
-            return { unsubscribe };
-          },
-        },
-      };
-    };
-
-    const qSrc = syncSource(seed[0]);
-    const mSrc = syncSource(seed[1]);
-    const aSrc = syncSource('done');
+    const qSrc = syncSubscribable(seed[0]);
+    const mSrc = syncSubscribable(seed[1]);
+    const aSrc = syncSubscribable('done');
 
     const qDef = defineQuery({ handler: () => qSrc.subscribable });
     const mDef = defineMutation({ handler: () => mSrc.subscribable });

@@ -65,3 +65,21 @@ export function controlledSubscribable<T>() {
     complete: () => activeObserver?.complete(),
   };
 }
+
+/** A hand-crafted structural Subscribable that emits `value` synchronously inside `subscribe()`. */
+export function syncSubscribable<T>(value: T) {
+  const unsubscribe = vi.fn();
+  return {
+    subscribable: {
+      subscribe(observer: {
+        next: (value: T) => void;
+        error: (err: unknown) => void;
+        complete: () => void;
+      }) {
+        observer.next(value);
+        return { unsubscribe };
+      },
+    },
+    unsubscribe,
+  };
+}

@@ -10,7 +10,13 @@ import {
 import { injectAction } from './inject-action';
 import { injectGyro } from './inject-gyro';
 import { SchemaValidationError } from './schema-validation';
-import { controlledSubscribable, deferred, mountQuery, queuedQuery } from './spec-helpers';
+import {
+  controlledSubscribable,
+  deferred,
+  mountQuery,
+  queuedQuery,
+  syncSubscribable,
+} from './spec-helpers';
 import type { StandardSchemaV1 } from './standard-schema';
 import { defineTag } from './tag';
 
@@ -542,10 +548,10 @@ describe('injectAction — Subscribable handlers', () => {
     const unknownSub = controlledSubscribable<unknown>().subscribable;
 
     const exportReport = defineAction({
-      handler: (input: ExportInput) => (input.format ? exportSub : exportSub),
+      handler: (_input: ExportInput) => exportSub,
     });
     const validated = defineAction({
-      handler: (input: ExportInput) => (input.format ? unknownSub : unknownSub),
+      handler: (_input: ExportInput) => unknownSub,
       schema: ExportSchema,
     });
 
@@ -559,7 +565,7 @@ describe('injectAction — Subscribable handlers', () => {
     const ExportSchema = type({ url: 'string', bytes: 'number' });
     const ctrl = controlledSubscribable<unknown>();
     const exportReport = defineAction({
-      handler: (input: ExportInput) => (input.format ? ctrl.subscribable : ctrl.subscribable),
+      handler: (_input: ExportInput) => ctrl.subscribable,
       schema: ExportSchema,
     });
     const { ref } = mountAction(exportReport);
@@ -572,22 +578,11 @@ describe('injectAction — Subscribable handlers', () => {
     expect(ctrl.unsubscribe).toHaveBeenCalledTimes(1);
     expect(ref.lastResult()).toEqual(payload);
 
-    const syncUnsubscribe = vi.fn();
-    const syncAction = defineAction({
-      handler: () => ({
-        subscribe(observer: {
-          next: (value: ExportResult) => void;
-          error: (err: unknown) => void;
-          complete: () => void;
-        }) {
-          observer.next(payload);
-          return { unsubscribe: syncUnsubscribe };
-        },
-      }),
-    });
+    const sync = syncSubscribable(payload);
+    const syncAction = defineAction({ handler: () => sync.subscribable });
     const syncHost = mountAction(syncAction);
     await expect(syncHost.ref.runAsync()).resolves.toEqual(payload);
-    expect(syncUnsubscribe).toHaveBeenCalledTimes(1);
+    expect(sync.unsubscribe).toHaveBeenCalledTimes(1);
   });
 
   it('rejects with Error on empty completion and propagates exact error on error emission', async () => {
