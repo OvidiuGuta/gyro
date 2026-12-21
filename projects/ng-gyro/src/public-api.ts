@@ -6,7 +6,15 @@ export { provideGyro } from './lib/config';
 export type { GyroConfig } from './lib/config';
 export { injectGyro } from './lib/inject-gyro';
 export type { GyroHandle } from './lib/inject-gyro';
+export { injectMutation } from './lib/inject-mutation';
 export { injectQuery, SKIP } from './lib/inject-query';
+export { defineMutation } from './lib/mutation';
+export type {
+  MutationContext,
+  MutationDefinition,
+  MutationRef,
+  MutationStatus,
+} from './lib/mutation';
 export { defineQuery } from './lib/query';
 export type { QueryContext, QueryDefinition, QueryRef, QueryStatus } from './lib/query';
 export { SchemaValidationError } from './lib/schema-validation';
