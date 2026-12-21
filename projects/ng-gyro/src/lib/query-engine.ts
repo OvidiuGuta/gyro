@@ -61,6 +61,9 @@ export class QueryEngine {
   private readonly injector = inject(EnvironmentInjector);
   private readonly maxIdleEntries = inject(GYRO_CONFIG).maxIdleEntries;
   private readonly isServer = isPlatformServer(inject(PLATFORM_ID));
+  private readonly _epoch = signal(0);
+  /** Monotonic generation bumped on `reset()`, so refs detach and pre-reset work can be distinguished. */
+  readonly epoch = this._epoch.asReadonly();
   // Keyed by the definition object itself, a definition's identity being its module export.
   // `never` args admit every definition.
   private readonly definitions = new Map<QueryDefinition<never, unknown>, DefinitionCache>();
@@ -160,6 +163,32 @@ export class QueryEngine {
   }
 
   /**
+   * Drops every cached entry, clears the Tag Index and idle set, bumps the monotonic epoch,
+   * and aborts every in-flight query fetch. Safe when empty or on the server platform.
+   */
+  reset(): void {
+    const controllers: AbortController[] = [];
+    // Untracked: resetting writes entry and epoch signals and must not leak into a caller's reactive context.
+    untracked(() => {
+      this._epoch.update((n) => n + 1);
+      for (const cache of this.definitions.values()) {
+        for (const entry of cache.entries.values()) {
+          if (entry.controller) {
+            controllers.push(entry.controller);
+            entry.controller = undefined;
+          }
+          entry.pendingRefetch = false;
+          entry.evicted.set(true);
+        }
+        cache.entries.clear();
+      }
+      this.tagIndex.clear();
+      this.idle.clear();
+    });
+    for (const controller of controllers) controller.abort();
+  }
+
+  /**
    * Releases one subscription taken by `subscribe`. The last one leaving idles the entry, as
    * `release` does. A running fetch carries on either way: an evicted entry is out of every
    * lookup, so its late result lands where nothing reads it.
@@ -219,18 +248,21 @@ export class QueryEngine {
   private async fetch<TData>(entry: CacheEntry<TData>) {
     entry.stale = false;
     entry.isFetching.set(true);
-    entry.controller = new AbortController();
+    const controller = new AbortController();
+    entry.controller = controller;
     try {
-      const data = await entry.run({ signal: entry.controller.signal });
+      const data = await entry.run({ signal: controller.signal });
+      if (entry.evicted()) return;
       entry.serverData.set(data);
       entry.serverVersion++;
       entry.error.set(undefined);
       entry.status.set('success');
     } catch (error) {
+      if (entry.evicted()) return;
       entry.error.set(error);
       entry.status.set('error');
     } finally {
-      entry.controller = undefined;
+      if (entry.controller === controller) entry.controller = undefined;
       if (entry.pendingRefetch) {
         entry.pendingRefetch = false;
         if (entry.subscribers > 0 && !entry.evicted() && !this.isServer) {

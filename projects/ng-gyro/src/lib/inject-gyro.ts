@@ -6,6 +6,8 @@ import type { Tag } from './tag';
 export interface GyroHandle {
   /** Refreshes subscribed entries carrying any of `tags` and marks unsubscribed ones stale. */
   invalidate(...tags: readonly Tag[]): void;
+  /** Drops all cached entries, aborts in-flight fetches, and resets mounted refs to `idle`. */
+  reset(): void;
 }
 
 /**
@@ -16,5 +18,6 @@ export function injectGyro(): GyroHandle {
   const engine = inject(QueryEngine);
   return {
     invalidate: (...tags) => engine.invalidateTags(tags),
+    reset: () => engine.reset(),
   };
 }

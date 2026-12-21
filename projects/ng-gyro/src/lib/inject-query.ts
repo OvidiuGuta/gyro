@@ -1,4 +1,4 @@
-import { computed, DestroyRef, effect, inject, untracked } from '@angular/core';
+import { computed, DestroyRef, effect, inject, signal, untracked } from '@angular/core';
 import type { QueryDefinition, QueryRef } from './query';
 import { type CacheEntry, QueryEngine } from './query-engine';
 
@@ -31,10 +31,26 @@ export function injectQuery<TArgs, TData>(
     for (const left of lookedUp) if (left !== except) engine.release(left);
     lookedUp.clear();
   };
+  const currentArgs = computed(args);
+  const reattach = signal(0);
+  let attachedEpoch = untracked(engine.epoch);
+  let hasLastArgs = false;
+  let lastArgs: TArgs | typeof SKIP | undefined;
+  let destroyed = false;
+
   // Args equal in value resolve to the same entry object, so this changes only when they differ,
-  // or when the entry is evicted before the effect below subscribes to it.
+  // when the entry is evicted before the effect subscribes, or when `reset()` bumps the epoch.
   const entry = computed(() => {
-    const current = args();
+    reattach();
+    const epoch = engine.epoch();
+    const current = currentArgs();
+    const argsChanged = hasLastArgs && !Object.is(current, lastArgs);
+    lastArgs = current;
+    hasLastArgs = true;
+    if (epoch !== attachedEpoch) {
+      if (!argsChanged) return undefined;
+      attachedEpoch = epoch;
+    }
     if (current === SKIP) return undefined;
     const found = engine.entryFor(def, current);
     found.evicted();
@@ -44,21 +60,22 @@ export function injectQuery<TArgs, TData>(
 
   // The entry the effect holds a subscription on.
   let subscribed: CacheEntry<TData> | undefined;
-
-  // An effect, not an eager call: a signal input cannot be read until the inputs are set.
-  // It subscribes the new entry before unsubscribing the old one and releasing the rest, so the
-  // current entry is never idle in between, and no eviction reaches it, whatever the bound.
-  effect(() => {
-    const current = entry();
+  const syncSubscription = (current: CacheEntry<TData> | undefined) => {
     if (current !== subscribed) {
       if (current) engine.subscribe(current);
       if (subscribed) engine.unsubscribe(subscribed);
       subscribed = current;
     }
     releaseLookups(current);
-  });
+  };
+
+  // An effect, not an eager call: a signal input cannot be read until the inputs are set.
+  // It subscribes the new entry before unsubscribing the old one and releasing the rest, so the
+  // current entry is never idle in between, and no eviction reaches it, whatever the bound.
+  effect(() => syncSubscription(entry()));
   // Also covers a ref destroyed before its first render, whose lookups the effect never saw.
   inject(DestroyRef).onDestroy(() => {
+    destroyed = true;
     if (subscribed) engine.unsubscribe(subscribed);
     releaseLookups();
   });
@@ -73,8 +90,25 @@ export function injectQuery<TArgs, TData>(
     }),
     isFetching: computed(() => entry()?.isFetching() ?? false),
     invalidate: () => {
-      const current = untracked(entry);
-      if (current) engine.invalidateEntry(current);
+      if (destroyed) return;
+      const current = untracked(() => {
+        const epoch = engine.epoch();
+        if (epoch !== attachedEpoch) {
+          const value = currentArgs();
+          if (value === SKIP) return undefined;
+          attachedEpoch = epoch;
+          lastArgs = value;
+          hasLastArgs = true;
+          reattach.update((n) => n + 1);
+        }
+        return entry();
+      });
+      if (!current) return;
+      if (current !== subscribed) {
+        syncSubscription(current);
+      } else {
+        engine.invalidateEntry(current);
+      }
     },
   };
 }
