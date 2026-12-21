@@ -1,7 +1,7 @@
 import type { Signal } from '@angular/core';
 import type { CallArgs, CallStatus } from './call-ref';
 import type { StandardSchemaV1 } from './standard-schema';
-import { type HandlerResult, wrapHandler } from './subscribable';
+import { type HandlerResult, type InferHandlerResult, wrapHandler } from './subscribable';
 
 /** What the engine hands an action handler beside its args. */
 export interface ActionContext {
@@ -13,13 +13,17 @@ export interface ActionContext {
 type InferredArgs<TArgs> = unknown extends TArgs ? void : TArgs;
 
 /** An action's result: the schema's output when it has one, otherwise what the handler resolves to. */
-type ActionData<TResult, TSchema> = TSchema extends StandardSchemaV1
+type ActionData<TReturn, TSchema> = TSchema extends StandardSchemaV1
   ? StandardSchemaV1.InferOutput<TSchema>
-  : TResult;
+  : InferHandlerResult<TReturn>;
 
 /** What a Setup Factory returns, and what `defineAction` takes directly when nothing needs injecting. */
-interface ActionConfig<TArgs, TResult, TSchema extends StandardSchemaV1 | undefined> {
-  readonly handler: (args: TArgs, ctx: ActionContext) => HandlerResult<TResult>;
+interface ActionConfig<
+  TArgs,
+  TReturn extends HandlerResult<unknown>,
+  TSchema extends StandardSchemaV1 | undefined,
+> {
+  readonly handler: (args: TArgs, ctx: ActionContext) => TReturn;
   /** Validates the handler's result before it resolves; its output becomes `lastResult`. */
   readonly schema?: TSchema;
   /** Actions never interact with the cache; use `defineMutation` for tag invalidation. */
@@ -74,11 +78,11 @@ export interface ActionRef<TArgs, TData> {
  */
 export function defineAction<
   TArgs,
-  TResult,
+  TReturn extends HandlerResult<unknown>,
   TSchema extends StandardSchemaV1 | undefined = undefined,
 >(
-  config: ActionConfig<TArgs, TResult, TSchema> | (() => ActionConfig<TArgs, TResult, TSchema>),
-): ActionDefinition<InferredArgs<TArgs>, ActionData<TResult, TSchema>> {
+  config: ActionConfig<TArgs, TReturn, TSchema> | (() => ActionConfig<TArgs, TReturn, TSchema>),
+): ActionDefinition<InferredArgs<TArgs>, ActionData<TReturn, TSchema>> {
   return {
     setup: () => {
       const { handler, schema } = typeof config === 'function' ? config() : config;
@@ -87,7 +91,7 @@ export function defineAction<
       // the handler's own result otherwise.
       return {
         handler: wrapHandler(handler, schema),
-      } as ResolvedAction<InferredArgs<TArgs>, ActionData<TResult, TSchema>>;
+      } as ResolvedAction<InferredArgs<TArgs>, ActionData<TReturn, TSchema>>;
     },
   };
 }

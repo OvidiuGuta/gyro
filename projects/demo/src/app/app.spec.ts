@@ -1,16 +1,36 @@
+import { HttpClient, provideHttpClient, withFetch } from '@angular/common/http';
 import { TestBed } from '@angular/core/testing';
 import { provideRouter, Router, withComponentInputBinding } from '@angular/router';
 import { RouterTestingHarness } from '@angular/router/testing';
 import { tasks } from '@gyro/mocks';
 import { NG_GYRO_TESTING } from 'ng-gyro/testing';
 import { App } from './app';
+import { appConfig } from './app.config';
 import { routes } from './app.routes';
 import { TaskDetail } from './tasks/task-detail/task-detail';
 import { TaskList } from './tasks/task-list/task-list';
 
+describe('appConfig', () => {
+  it('provides Angular HttpClient configured with fetch', async () => {
+    const fetchSpy = vi.spyOn(globalThis, 'fetch');
+    TestBed.configureTestingModule({ providers: appConfig.providers });
+    const http = TestBed.inject(HttpClient);
+
+    const fetched = await new Promise((resolve, reject) => {
+      http.get('/api/tasks').subscribe({ next: resolve, error: reject });
+    });
+
+    expect(fetched).toEqual(tasks);
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+    fetchSpy.mockRestore();
+  });
+});
+
 describe('App', () => {
   it('displays a persistent header summary of open and done task counts', async () => {
-    TestBed.configureTestingModule({ providers: [provideRouter(routes)] });
+    TestBed.configureTestingModule({
+      providers: [provideRouter(routes), provideHttpClient(withFetch())],
+    });
     const fixture = TestBed.createComponent(App);
     const count = (status: string) =>
       fixture.nativeElement
@@ -26,7 +46,10 @@ describe('App', () => {
 
   it('updates the persistent header counts and detail view live on save, and shows the updated task back on /', async () => {
     TestBed.configureTestingModule({
-      providers: [provideRouter(routes, withComponentInputBinding())],
+      providers: [
+        provideRouter(routes, withComponentInputBinding()),
+        provideHttpClient(withFetch()),
+      ],
     });
     const fixture = TestBed.createComponent(App);
     const router = TestBed.inject(Router);
@@ -79,7 +102,9 @@ describe('App', () => {
 
 describe('App routes', () => {
   it('shows the task list at /', async () => {
-    TestBed.configureTestingModule({ providers: [provideRouter(routes)] });
+    TestBed.configureTestingModule({
+      providers: [provideRouter(routes), provideHttpClient(withFetch())],
+    });
     const harness = await RouterTestingHarness.create();
 
     await harness.navigateByUrl('/', TaskList);
@@ -87,7 +112,10 @@ describe('App routes', () => {
 
   it('shows the task at /tasks/:id, with the id bound from the route', async () => {
     TestBed.configureTestingModule({
-      providers: [provideRouter(routes, withComponentInputBinding())],
+      providers: [
+        provideRouter(routes, withComponentInputBinding()),
+        provideHttpClient(withFetch()),
+      ],
     });
     const harness = await RouterTestingHarness.create();
 

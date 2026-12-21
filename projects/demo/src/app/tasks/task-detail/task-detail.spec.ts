@@ -1,11 +1,16 @@
+import { provideHttpClient, withFetch } from '@angular/common/http';
+import { HttpTestingController, provideHttpClientTesting } from '@angular/common/http/testing';
+import { EnvironmentProviders, Provider } from '@angular/core';
 import { TestBed } from '@angular/core/testing';
 import { provideRouter } from '@angular/router';
 import { tasks } from '@gyro/mocks';
-import { ApiClient } from '../../api-client';
 import { TaskDetail } from './task-detail';
 
-function mount(id: string) {
-  TestBed.configureTestingModule({ providers: [provideRouter([])] });
+function mount(
+  id: string,
+  httpProviders: (Provider | EnvironmentProviders)[] = [provideHttpClient(withFetch())],
+) {
+  TestBed.configureTestingModule({ providers: [provideRouter([]), ...httpProviders] });
   const fixture = TestBed.createComponent(TaskDetail);
   fixture.componentRef.setInput('id', id);
   return fixture;
@@ -49,18 +54,18 @@ describe('TaskDetail', () => {
   });
 
   it('shows an error when the task the API serves breaks its schema', async () => {
-    TestBed.configureTestingModule({
-      providers: [
-        { provide: ApiClient, useValue: { get: async () => ({ ...tasks[1], version: '1' }) } },
-      ],
-    });
-    const fixture = mount('2');
+    const fixture = mount('2', [provideHttpClient(), provideHttpClientTesting()]);
+    const httpTesting = TestBed.inject(HttpTestingController);
+    fixture.detectChanges();
+
+    httpTesting.expectOne('/api/tasks/2').flush({ ...tasks[1], version: '1' });
 
     await vi.waitFor(async () => {
       await fixture.whenStable();
       expect(fixture.nativeElement.textContent).toContain('Could not load this task');
     });
     expect(fixture.nativeElement.querySelector('h1')).toBeNull();
+    httpTesting.verify();
   });
 
   it('saves an edited title and refreshes the detail view with the updated task', async () => {
@@ -108,19 +113,12 @@ describe('TaskDetail', () => {
   });
 
   it('shows an error when saving an edit fails', async () => {
-    TestBed.configureTestingModule({
-      providers: [
-        {
-          provide: ApiClient,
-          useValue: {
-            get: async () => tasks[1],
-            patch: async () => Promise.reject(new Error('500')),
-          },
-        },
-      ],
-    });
-    const fixture = mount('2');
+    const fixture = mount('2', [provideHttpClient(), provideHttpClientTesting()]);
+    const httpTesting = TestBed.inject(HttpTestingController);
     const element: HTMLElement = fixture.nativeElement;
+    fixture.detectChanges();
+
+    httpTesting.expectOne('/api/tasks/2').flush(tasks[1]);
 
     await vi.waitFor(async () => {
       await fixture.whenStable();
@@ -128,36 +126,40 @@ describe('TaskDetail', () => {
     });
 
     getButton(element, 'Mark done').click();
+    const patchReq = httpTesting.expectOne(
+      (req) => req.url === '/api/tasks/2' && req.method === 'PATCH',
+    );
+    patchReq.flush('Server error', { status: 500, statusText: 'Internal Server Error' });
 
     await vi.waitFor(async () => {
       await fixture.whenStable();
       expect(element.textContent).toContain('Could not save changes');
     });
+    httpTesting.verify();
   });
 
   it('re-fetches GET /api/tasks/:id when Refresh is clicked', async () => {
-    const get = vi
-      .fn()
-      .mockResolvedValueOnce(tasks[1])
-      .mockResolvedValueOnce({ ...tasks[1], title: 'Refreshed from server', version: 9 });
-    TestBed.configureTestingModule({
-      providers: [{ provide: ApiClient, useValue: { get, patch: vi.fn() } }],
-    });
-    const fixture = mount('2');
+    const fixture = mount('2', [provideHttpClient(), provideHttpClientTesting()]);
+    const httpTesting = TestBed.inject(HttpTestingController);
     const element: HTMLElement = fixture.nativeElement;
+    fixture.detectChanges();
+
+    httpTesting.expectOne('/api/tasks/2').flush(tasks[1]);
 
     await vi.waitFor(async () => {
       await fixture.whenStable();
       expect(element.querySelector('h1')?.textContent?.trim()).toBe(tasks[1].title);
     });
-    expect(get).toHaveBeenCalledTimes(1);
 
     getButton(element, 'Refresh').click();
+    httpTesting
+      .expectOne('/api/tasks/2')
+      .flush({ ...tasks[1], title: 'Refreshed from server', version: 9 });
 
     await vi.waitFor(async () => {
       await fixture.whenStable();
       expect(element.querySelector('h1')?.textContent?.trim()).toBe('Refreshed from server');
     });
-    expect(get).toHaveBeenCalledTimes(2);
+    httpTesting.verify();
   });
 });

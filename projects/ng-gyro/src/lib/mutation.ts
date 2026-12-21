@@ -1,7 +1,7 @@
 import type { Signal } from '@angular/core';
 import type { CallArgs, CallStatus } from './call-ref';
 import type { StandardSchemaV1 } from './standard-schema';
-import { type HandlerResult, wrapHandler } from './subscribable';
+import { type HandlerResult, type InferHandlerResult, wrapHandler } from './subscribable';
 import type { Tag } from './tag';
 
 /** What the engine hands a mutation handler beside its args. */
@@ -14,18 +14,22 @@ export interface MutationContext {
 type InferredArgs<TArgs> = unknown extends TArgs ? void : TArgs;
 
 /** A mutation's result: the schema's output when it has one, otherwise what the handler resolves to. */
-type MutationData<TResult, TSchema> = TSchema extends StandardSchemaV1
+type MutationData<TReturn, TSchema> = TSchema extends StandardSchemaV1
   ? StandardSchemaV1.InferOutput<TSchema>
-  : TResult;
+  : InferHandlerResult<TReturn>;
 
 /** What a Setup Factory returns, and what `defineMutation` takes directly when nothing needs injecting. */
-interface MutationConfig<TArgs, TResult, TSchema extends StandardSchemaV1 | undefined> {
-  readonly handler: (args: TArgs, ctx: MutationContext) => HandlerResult<TResult>;
+interface MutationConfig<
+  TArgs,
+  TReturn extends HandlerResult<unknown>,
+  TSchema extends StandardSchemaV1 | undefined,
+> {
+  readonly handler: (args: TArgs, ctx: MutationContext) => TReturn;
   readonly invalidates?:
     | readonly Tag[]
     | ((
         args: NoInfer<InferredArgs<TArgs>>,
-        result: NoInfer<MutationData<TResult, TSchema>>,
+        result: NoInfer<MutationData<TReturn, TSchema>>,
       ) => readonly Tag[]);
   /** Validates the handler's result before invalidation and before it resolves; its output becomes `lastResult`. */
   readonly schema?: TSchema;
@@ -81,11 +85,13 @@ export interface MutationRef<TArgs, TData> {
  */
 export function defineMutation<
   TArgs,
-  TResult,
+  TReturn extends HandlerResult<unknown>,
   TSchema extends StandardSchemaV1 | undefined = undefined,
 >(
-  config: MutationConfig<TArgs, TResult, TSchema> | (() => MutationConfig<TArgs, TResult, TSchema>),
-): MutationDefinition<InferredArgs<TArgs>, MutationData<TResult, TSchema>> {
+  config:
+    | MutationConfig<TArgs, TReturn, TSchema>
+    | (() => MutationConfig<TArgs, TReturn, TSchema>),
+): MutationDefinition<InferredArgs<TArgs>, MutationData<TReturn, TSchema>> {
   return {
     setup: () => {
       const {
@@ -99,7 +105,7 @@ export function defineMutation<
       return {
         handler: wrapHandler(handler, schema),
         invalidates: typeof invalidates === 'function' ? invalidates : () => invalidates,
-      } as ResolvedMutation<InferredArgs<TArgs>, MutationData<TResult, TSchema>>;
+      } as ResolvedMutation<InferredArgs<TArgs>, MutationData<TReturn, TSchema>>;
     },
   };
 }

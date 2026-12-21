@@ -24,6 +24,20 @@ export interface Subscribable<T> {
 /** What a query, mutation, or action handler may return. */
 export type HandlerResult<T> = Promise<T> | Subscribable<T>;
 
+/**
+ * Extracts the resolved or emitted value type from a `Promise` or structural `Subscribable`.
+ * Matches RxJS `Observable.subscribe`'s callback overload before the observer-object form because
+ * TypeScript infers conditional types against an overloaded method's last signature.
+ */
+export type InferHandlerResult<TReturn> =
+  TReturn extends Promise<infer T>
+    ? T
+    : TReturn extends { subscribe(next?: ((value: infer T) => void) | null): Unsubscribable }
+      ? T
+      : TReturn extends Subscribable<infer T>
+        ? T
+        : never;
+
 function isSubscribable<T>(value: HandlerResult<T>): value is Subscribable<T> {
   return (
     typeof value === 'object' &&
