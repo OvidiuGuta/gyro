@@ -1,7 +1,7 @@
 # 04 — Actions (defineAction and injectAction)
 
 **Epic:** 3.2
-**Status:** todo
+**Status:** done
 **Label:** ready-for-agent
 **Blocked by:** #3
 **Integration:** deferred to #6
@@ -9,9 +9,20 @@
 
 **Demoable outcome:** Components run cache-free one-off `defineAction` definitions through `injectAction` (`run`, `runAsync`, `reset`, `isPending`, `lastResult`, `error`, `status`) with inferred args and result, optional Setup Factory and result Standard Schema, concurrent latest-started tracking, survival across component destroy, and `reset()` abort — without touching the cache or tags.
 
-- [ ] `defineAction` wraps any async Handler `(args, ctx)` with `ctx.signal`, infers args and result types (including zero-arg actions), supports an optional Setup Factory run lazily once per root injector, and supports an optional Standard Schema on the result (`SchemaValidationError` on failure).
-- [ ] `defineAction` accepts no `invalidates` or tag configuration and never reads, writes, or invalidates any Cache Entry.
-- [ ] `injectAction` returns read-only signals (`isPending`, `lastResult`, `error`, `status`), fire-and-forget `run` (errors captured on the ref with no unhandled promise rejection), rejecting `runAsync` returning `Promise<TData>`, and `reset()` clearing ref state back to `idle`.
-- [ ] Overlapping calls on the same `ActionRef` run concurrently with latest-started tracking for `lastResult`, `error` and `status`, `isPending` true until all in-flight calls settle, and ref `reset()` ignoring earlier settlements.
-- [ ] Destroying the component holding `injectAction` mid-flight lets the action finish; calling `injectGyro().reset()` aborts in-flight actions via `ctx.signal`.
-- [ ] Actions remain isolated per root injector, SSR-safe, free of RxJS, and within the core size budget.
+- [x] `defineAction` wraps any async Handler `(args, ctx)` with `ctx.signal`, infers args and result types (including zero-arg actions), supports an optional Setup Factory run lazily once per root injector, and supports an optional Standard Schema on the result (`SchemaValidationError` on failure).
+- [x] `defineAction` accepts no `invalidates` or tag configuration and never reads, writes, or invalidates any Cache Entry.
+- [x] `injectAction` returns read-only signals (`isPending`, `lastResult`, `error`, `status`), fire-and-forget `run` (errors captured on the ref with no unhandled promise rejection), rejecting `runAsync` returning `Promise<TData>`, and `reset()` clearing ref state back to `idle`.
+- [x] Overlapping calls on the same `ActionRef` run concurrently with latest-started tracking for `lastResult`, `error` and `status`, `isPending` true until all in-flight calls settle, and ref `reset()` ignoring earlier settlements.
+- [x] Destroying the component holding `injectAction` mid-flight lets the action finish; calling `injectGyro().reset()` aborts in-flight actions via `ctx.signal`.
+- [x] Actions remain isolated per root injector, SSR-safe, free of RxJS, and within the core size budget.
+
+## Proof
+
+_Built on:_ 1ba4d4b6c1caba8e354a6b28ca820c6de00abf7c
+
+- `defineAction` wraps any async Handler `(args, ctx)` with `ctx.signal`, infers args and result types (including zero-arg actions), supports an optional Setup Factory run lazily once per root injector, and supports an optional Standard Schema on the result (`SchemaValidationError` on failure) — test: `projects/ng-gyro/src/lib/inject-action.spec.ts` › `defineAction > infers a zero-arg action and its result from the handler, including when ctx is used with an untyped first parameter`, `defineAction > infers args and result types from the handler and rejects invalidates or tags configuration`, `defineAction > runs a Setup Factory lazily once per root injector on first action call, inside the root injection context`, `defineAction > validates the result through an optional Standard Schema (sync and async), inferring the validated output type`, `defineAction > fails with SchemaValidationError carrying schema issues when the result fails validation`, passing
+- `defineAction` accepts no `invalidates` or tag configuration and never reads, writes, or invalidates any Cache Entry — test: `projects/ng-gyro/src/lib/inject-action.spec.ts` › `defineAction > infers args and result types from the handler and rejects invalidates or tags configuration`, `defineAction > never reads, writes, or invalidates any Cache Entry when run`, passing
+- `injectAction` returns read-only signals (`isPending`, `lastResult`, `error`, `status`), fire-and-forget `run` (errors captured on the ref with no unhandled promise rejection), rejecting `runAsync` returning `Promise<TData>`, and `reset()` clearing ref state back to `idle` — test: `projects/ng-gyro/src/lib/inject-action.spec.ts` › `injectAction > starts idle with empty read-only signals and exposes typed run/runAsync overloads`, `injectAction > updates signals through pending to success on run and runAsync, passing args and an AbortSignal in ctx`, `injectAction > captures handler errors on the ref in fire-and-forget run without producing an unhandled promise rejection`, `injectAction > rejects runAsync with the handler error while also capturing it on the ref`, `injectAction > clears ref state back to idle on ref.reset()`, passing
+- Overlapping calls on the same `ActionRef` run concurrently with latest-started tracking for `lastResult`, `error` and `status`, `isPending` true until all in-flight calls settle, and ref `reset()` ignoring earlier settlements — test: `projects/ng-gyro/src/lib/inject-action.spec.ts` › `injectAction — concurrency and ref reset > runs overlapping calls concurrently, reflects only the latest-started call in lastResult/error/status, and keeps isPending true until every in-flight call settles`, `injectAction — concurrency and ref reset > ignores an older slow failure after a newer call succeeds and ignores an older slow success after a newer call fails`, `injectAction — concurrency and ref reset > prevents earlier in-flight settlements from overwriting cleared state after ref.reset()`, passing
+- Destroying the component holding `injectAction` mid-flight lets the action finish; calling `injectGyro().reset()` aborts in-flight actions via `ctx.signal` — test: `projects/ng-gyro/src/lib/inject-action.spec.ts` › `injectAction — lifecycle and reset > does not abort an in-flight action when the host component is destroyed, letting it finish`, `injectAction — lifecycle and reset > aborts in-flight actions via ctx.signal when injectGyro().reset() is called`, passing
+- Actions remain isolated per root injector, SSR-safe, free of RxJS, and within the core size budget — test: `projects/ng-gyro/src/lib/inject-action.spec.ts` › `injectAction — isolation and SSR > isolates action Setup Factory state per root injector`, `injectAction — isolation and SSR > is SSR-safe: stays idle and never invokes the handler on the server platform`, passing (core bundle 2.84 kB / 10 kB limit)

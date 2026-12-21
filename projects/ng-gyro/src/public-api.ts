@@ -2,8 +2,11 @@
  * Public API Surface of ng-gyro
  */
 
+export { defineAction } from './lib/action';
+export type { ActionContext, ActionDefinition, ActionRef, ActionStatus } from './lib/action';
 export { provideGyro } from './lib/config';
 export type { GyroConfig } from './lib/config';
+export { injectAction } from './lib/inject-action';
 export { injectGyro } from './lib/inject-gyro';
 export type { GyroHandle } from './lib/inject-gyro';
 export { injectMutation } from './lib/inject-mutation';

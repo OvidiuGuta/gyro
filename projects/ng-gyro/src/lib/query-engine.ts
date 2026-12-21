@@ -8,8 +8,9 @@ import {
   signal,
   untracked,
 } from '@angular/core';
+import type { ActionDefinition } from './action';
 import { GYRO_CONFIG } from './config';
-import type { MutationDefinition, ResolvedMutation } from './mutation';
+import type { MutationDefinition } from './mutation';
 import type { QueryContext, QueryDefinition, QueryStatus, ResolvedQuery } from './query';
 import type { Tag } from './tag';
 
@@ -55,7 +56,7 @@ interface DefinitionCache {
  * Tag Index and the idle set, and runs fetches.
  * On the server platform it never calls a handler, so every entry stays `pending`; Setup
  * Factories still run, so definitions and their tags resolve the same on both platforms.
- * Internal; components reach it only through `injectQuery`, `injectMutation` and `injectGyro`.
+ * Internal; components reach it only through `injectQuery`, `injectMutation`, `injectAction` and `injectGyro`.
  */
 @Injectable({ providedIn: 'root' })
 export class QueryEngine {
@@ -68,9 +69,9 @@ export class QueryEngine {
   // Keyed by the definition object itself, a definition's identity being its module export.
   // `never` args admit every definition.
   private readonly definitions = new Map<QueryDefinition<never, unknown>, DefinitionCache>();
-  /** Resolved Setup Factory results for mutations, cached once per root injector. */
-  private readonly mutations = new Map<object, unknown>();
-  /** Controllers for in-flight writes, aborted only by `reset()`. */
+  /** Resolved Setup Factory results for mutations and actions, cached once per root injector. */
+  private readonly setups = new Map<object, unknown>();
+  /** Controllers for in-flight mutations and actions, aborted only by `reset()`. */
   private readonly activeWrites = new Set<AbortController>();
   /** Tag to the entries that carry it, filled as entries are created, for invalidation to resolve. */
   private readonly tagIndex = new Map<Tag, Set<CacheEntry<unknown>>>();
@@ -176,11 +177,7 @@ export class QueryEngine {
     def: MutationDefinition<TArgs, TData>,
     args: TArgs,
   ): Promise<TData> {
-    // Safe: `setUpMutation` caches the resolved mutation created directly from `def`.
-    const mutation = (this.mutations.get(def) ?? this.setUpMutation(def)) as ResolvedMutation<
-      TArgs,
-      TData
-    >;
+    const mutation = this.resolveSetup(def);
     const startEpoch = untracked(this.epoch);
     const controller = new AbortController();
     this.activeWrites.add(controller);
@@ -190,6 +187,21 @@ export class QueryEngine {
         this.invalidateTags(mutation.invalidates(args, result));
       }
       return result;
+    } finally {
+      this.activeWrites.delete(controller);
+    }
+  }
+
+  /**
+   * Runs an action's handler (resolving its Setup Factory once per root injector on first use),
+   * tracking its `AbortController` for `reset()`. Never reads, writes, or invalidates any Cache Entry.
+   */
+  async runAction<TArgs, TData>(def: ActionDefinition<TArgs, TData>, args: TArgs): Promise<TData> {
+    const action = this.resolveSetup(def);
+    const controller = new AbortController();
+    this.activeWrites.add(controller);
+    try {
+      return await action.handler(args, { signal: controller.signal });
     } finally {
       this.activeWrites.delete(controller);
     }
@@ -275,13 +287,16 @@ export class QueryEngine {
     return cache;
   }
 
-  /** Runs a mutation's Setup Factory once in this root injector and caches the resolved config. */
-  private setUpMutation<TArgs, TData>(
-    def: MutationDefinition<TArgs, TData>,
-  ): ResolvedMutation<TArgs, TData> {
-    const mutation = untracked(() => runInInjectionContext(this.injector, def.setup));
-    this.mutations.set(def, mutation);
-    return mutation;
+  /** Runs a mutation's or action's Setup Factory once in this root injector and caches the result. */
+  private resolveSetup<T>(def: { readonly setup: () => T }): T {
+    const existing = this.setups.get(def);
+    if (existing !== undefined) {
+      // Safe: `setups` only stores the result returned by `def.setup()`.
+      return existing as T;
+    }
+    const resolved = untracked(() => runInInjectionContext(this.injector, def.setup));
+    this.setups.set(def, resolved);
+    return resolved;
   }
 
   /**

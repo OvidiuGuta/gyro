@@ -1,10 +1,6 @@
-import { computed, inject, signal } from '@angular/core';
-import type {
-  MutationCallArgs,
-  MutationDefinition,
-  MutationRef,
-  MutationStatus,
-} from './mutation';
+import { inject } from '@angular/core';
+import { createCallRef } from './call-ref';
+import type { MutationDefinition, MutationRef } from './mutation';
 import { QueryEngine } from './query-engine';
 
 /**
@@ -19,59 +15,17 @@ export function injectMutation<TArgs, TData>(
   def: MutationDefinition<TArgs, TData>,
 ): MutationRef<TArgs, TData> {
   const engine = inject(QueryEngine);
-  const status = signal<MutationStatus>('idle');
-  const lastResult = signal<TData | undefined>(undefined);
-  const error = signal<unknown>(undefined);
-  const activeCount = signal(0);
-  const isPending = computed(() => activeCount() > 0);
-  let latestCallId = 0;
-
-  const execute = async (args: TArgs): Promise<TData> => {
-    const callId = ++latestCallId;
-    activeCount.update((n) => n + 1);
-    status.set('pending');
-    error.set(undefined);
-    try {
-      const result = await engine.runMutation(def, args);
-      if (callId === latestCallId) {
-        lastResult.set(result);
-        error.set(undefined);
-        status.set('success');
-      }
-      return result;
-    } catch (err) {
-      if (callId === latestCallId) {
-        error.set(err);
-        status.set('error');
-      }
-      throw err;
-    } finally {
-      activeCount.update((n) => n - 1);
-    }
-  };
-
+  const { isPending, lastResult, error, status, fire, fireAsync, reset } = createCallRef(
+    engine,
+    (args: TArgs) => engine.runMutation(def, args),
+  );
   return {
     isPending,
-    lastResult: lastResult.asReadonly(),
-    error: error.asReadonly(),
-    status: status.asReadonly(),
-    mutate: (...[args]: MutationCallArgs<TArgs>): void => {
-      if (engine.isServer) return;
-      // Safe: zero-arg mutations pass `undefined` as `void`, which matches `TArgs`.
-      void execute(args as TArgs).catch(() => {
-        // Error is already captured on `error` and `status` by `execute`.
-      });
-    },
-    mutateAsync: (...[args]: MutationCallArgs<TArgs>): Promise<TData> => {
-      if (engine.isServer) return new Promise<TData>(() => undefined);
-      // Safe: zero-arg mutations pass `undefined` as `void`, which matches `TArgs`.
-      return execute(args as TArgs);
-    },
-    reset: (): void => {
-      latestCallId++;
-      status.set('idle');
-      lastResult.set(undefined);
-      error.set(undefined);
-    },
+    lastResult,
+    error,
+    status,
+    mutate: fire,
+    mutateAsync: fireAsync,
+    reset,
   };
 }

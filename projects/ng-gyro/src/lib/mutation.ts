@@ -1,4 +1,5 @@
 import type { Signal } from '@angular/core';
+import type { CallArgs, CallStatus } from './call-ref';
 import { validate } from './schema-validation';
 import type { StandardSchemaV1 } from './standard-schema';
 import type { Tag } from './tag';
@@ -16,9 +17,6 @@ type InferredArgs<TArgs> = unknown extends TArgs ? void : TArgs;
 type MutationData<TResult, TSchema> = TSchema extends StandardSchemaV1
   ? StandardSchemaV1.InferOutput<TSchema>
   : TResult;
-
-/** Tuple of arguments accepted by `mutate` / `mutateAsync`: empty for zero-arg mutations, `[args]` otherwise. */
-export type MutationCallArgs<TArgs> = [TArgs] extends [void] ? [] : [args: TArgs];
 
 /** What a Setup Factory returns, and what `defineMutation` takes directly when nothing needs injecting. */
 interface MutationConfig<TArgs, TResult, TSchema extends StandardSchemaV1 | undefined> {
@@ -50,7 +48,7 @@ export interface MutationDefinition<TArgs, TData> {
 }
 
 /** `idle` initially and after `reset()`; otherwise reflects the latest-started call. */
-export type MutationStatus = 'idle' | 'pending' | 'success' | 'error';
+export type MutationStatus = CallStatus;
 
 /** The read-only signals and triggers `injectMutation` returns for one component-scoped handle. */
 export interface MutationRef<TArgs, TData> {
@@ -60,9 +58,9 @@ export interface MutationRef<TArgs, TData> {
   readonly error: Signal<unknown>;
   readonly status: Signal<MutationStatus>;
   /** Fire-and-forget trigger: captures any error on the ref with no unhandled promise rejection. */
-  mutate(...args: MutationCallArgs<TArgs>): void;
+  mutate(...args: CallArgs<TArgs>): void;
   /** Async trigger: resolves with the validated result or rejects on error while updating ref signals. */
-  mutateAsync(...args: MutationCallArgs<TArgs>): Promise<TData>;
+  mutateAsync(...args: CallArgs<TArgs>): Promise<TData>;
   /** Clears ref state back to `idle` and ignores settlements of earlier in-flight calls. */
   reset(): void;
 }
