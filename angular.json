@@ -36,7 +36,8 @@
           "builder": "@angular/build:unit-test",
           "options": {
             "tsConfig": "projects/ng-gyro/tsconfig.spec.json",
-            "setupFiles": ["projects/mocks/src/node-setup.ts"]
+            "setupFiles": ["projects/mocks/src/node-setup.ts"],
+            "watch": false
           }
         },
         "lint": {
@@ -94,6 +95,10 @@
         },
         "serve": {
           "builder": "@angular/build:dev-server",
+          "options": {
+            "host": "0.0.0.0",
+            "allowedHosts": true
+          },
           "configurations": {
             "production": {
               "buildTarget": "demo:build:production"
@@ -108,7 +113,8 @@
           "builder": "@angular/build:unit-test",
           "options": {
             "tsConfig": "projects/demo/tsconfig.spec.json",
-            "setupFiles": ["projects/mocks/src/node-setup.ts"]
+            "setupFiles": ["projects/mocks/src/node-setup.ts"],
+            "watch": false
           }
         },
         "e2e": {
