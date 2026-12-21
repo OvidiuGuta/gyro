@@ -1,5 +1,7 @@
 # Subscribable handlers and HttpClient integration
 
+**Status:** ready-for-review
+
 Handlers in `defineQuery`, `defineMutation` and `defineAction` accept structural `Subscribable<T>` return values (such as Angular `HttpClient` Observables) alongside `Promise<T>` with zero `rxjs` imports. The demo switches off its local `ApiClient` to `HttpClient`, and the core `ng-gyro` size budget is tightened.
 
 ## Decisions
