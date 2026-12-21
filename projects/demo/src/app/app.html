@@ -1,1 +1,20 @@
+<header class="border-b border-zinc-800">
+  <div class="mx-auto flex max-w-2xl items-center justify-between gap-4 px-4 py-4">
+    <a routerLink="/" class="text-lg font-semibold tracking-tight">
+      <span class="text-violet-400">ng-gyro</span> demo
+    </a>
+    <dl class="flex gap-2 text-xs font-medium">
+      <div class="flex items-center gap-1.5 rounded-md bg-amber-500/10 px-2 py-1 text-amber-300">
+        <dt>open</dt>
+        <dd data-status-count="open" class="tabular-nums">{{ statusCounts().open }}</dd>
+      </div>
+      <div
+        class="flex items-center gap-1.5 rounded-md bg-emerald-500/10 px-2 py-1 text-emerald-300"
+      >
+        <dt>done</dt>
+        <dd data-status-count="done" class="tabular-nums">{{ statusCounts().done }}</dd>
+      </div>
+    </dl>
+  </div>
+</header>
 <router-outlet />

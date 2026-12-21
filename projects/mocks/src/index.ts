@@ -48,11 +48,30 @@ export function resetTaskStore(): void {
   taskStore = seededTasks();
 }
 
+/** Fields `PATCH /api/tasks/:id` accepts to update an existing task. */
+export type TaskPatch = Partial<Pick<Task, 'title' | 'status'>>;
+
 /** Every request handler of the fake API. */
 export const handlers = [
   http.get('/api/tasks', () => HttpResponse.json(taskStore)),
   http.get<{ id: string }>('/api/tasks/:id', ({ params }) => {
     const task = taskStore.find(({ id }) => id === params.id);
     return task ? HttpResponse.json(task) : new HttpResponse(null, { status: 404 });
+  }),
+  http.patch<{ id: string }, TaskPatch>('/api/tasks/:id', async ({ params, request }) => {
+    const index = taskStore.findIndex(({ id }) => id === params.id);
+    if (index === -1) return new HttpResponse(null, { status: 404 });
+
+    const patch = await request.json();
+    const current = taskStore[index];
+    const updated: Task = {
+      ...current,
+      ...(patch.title !== undefined ? { title: patch.title } : {}),
+      ...(patch.status !== undefined ? { status: patch.status } : {}),
+      updatedAt: new Date().toISOString(),
+      version: current.version + 1,
+    };
+    taskStore[index] = updated;
+    return HttpResponse.json(updated);
   }),
 ];

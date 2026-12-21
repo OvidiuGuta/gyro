@@ -1,10 +1,10 @@
-import { Component, input } from '@angular/core';
 import { DatePipe } from '@angular/common';
+import { Component, computed, input, linkedSignal } from '@angular/core';
 import { RouterLink } from '@angular/router';
-import { injectQuery } from 'ng-gyro';
+import { injectMutation, injectQuery } from 'ng-gyro';
 import * as tasks from '../tasks.api';
 
-/** The `/tasks/:id` page: shows one task, its id bound from the route. */
+/** The `/tasks/:id` page: shows, edits, and manually refreshes one task. */
 @Component({
   selector: 'app-task-detail',
   imports: [DatePipe, RouterLink],
@@ -15,4 +15,35 @@ export class TaskDetail {
   readonly id = input.required<string>();
 
   protected readonly task = injectQuery(tasks.byId, this.id);
+  protected readonly update = injectMutation(tasks.update);
+  protected readonly titleDraft = linkedSignal(() => this.task.data()?.title ?? '');
+
+  protected readonly canSaveTitle = computed(() => {
+    const current = this.task.data();
+    const draft = this.titleDraft().trim();
+    return Boolean(current && draft && draft !== current.title);
+  });
+
+  protected onTitleInput(event: Event): void {
+    if (event.target instanceof HTMLInputElement) {
+      this.titleDraft.set(event.target.value);
+    }
+  }
+
+  protected saveTitle(event: SubmitEvent): void {
+    event.preventDefault();
+    const current = this.task.data();
+    const title = this.titleDraft().trim();
+    if (!current || !title || title === current.title) return;
+    this.update.mutate({ id: current.id, title });
+  }
+
+  protected toggleStatus(): void {
+    const current = this.task.data();
+    if (!current) return;
+    this.update.mutate({
+      id: current.id,
+      status: current.status === 'done' ? 'open' : 'done',
+    });
+  }
 }

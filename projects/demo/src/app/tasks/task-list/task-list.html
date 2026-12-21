@@ -1,21 +1,5 @@
 <main class="mx-auto max-w-2xl px-4 py-8">
-  <header class="mb-4 flex items-center justify-between gap-4">
-    <h1 class="text-lg font-semibold tracking-tight">
-      <span class="text-violet-400">ng-gyro</span> demo
-    </h1>
-    <dl class="flex gap-2 text-xs font-medium">
-      <div class="flex items-center gap-1.5 rounded-md bg-amber-500/10 px-2 py-1 text-amber-300">
-        <dt>open</dt>
-        <dd data-status-count="open" class="tabular-nums">{{ statusCounts().open }}</dd>
-      </div>
-      <div
-        class="flex items-center gap-1.5 rounded-md bg-emerald-500/10 px-2 py-1 text-emerald-300"
-      >
-        <dt>done</dt>
-        <dd data-status-count="done" class="tabular-nums">{{ statusCounts().done }}</dd>
-      </div>
-    </dl>
-  </header>
+  <h1 class="mb-4 text-lg font-semibold tracking-tight">Tasks</h1>
 
   @if (tasks.status() === 'error') {
     <p class="rounded-md border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-sm text-rose-300">
