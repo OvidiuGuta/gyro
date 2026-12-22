@@ -489,7 +489,7 @@ export class QueryEngine {
     return cache;
   }
 
-  /** Runs a mutation's or action's Setup Factory once in this root injector and caches the result. */
+  /** Runs a mutation's, action's, or channel's Setup Factory once in this root injector and caches the result. */
   private resolveSetup<T>(def: { readonly setup: () => T }): T {
     const existing = this.setups.get(def);
     if (existing !== undefined) {
@@ -689,19 +689,16 @@ export class QueryEngine {
         runtime.cleanup = undefined;
       }
     }
-    let firstError: unknown;
-    let hasError = false;
+    const errors: unknown[] = [];
     for (const cleanup of cleanups) {
       try {
         cleanup();
       } catch (err) {
-        if (!hasError) {
-          hasError = true;
-          firstError = err;
-        }
+        errors.push(err);
       }
     }
-    if (hasError) throw firstError;
+    if (errors.length === 1) throw errors[0];
+    if (errors.length > 1) throw new AggregateError(errors, 'Channel cleanup failed');
   }
 
   private enqueueChannelTags(runtime: ChannelRuntime, coalesceMs: number, tags: readonly Tag[]) {

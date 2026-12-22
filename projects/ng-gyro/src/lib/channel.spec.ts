@@ -1,11 +1,9 @@
 import {
-  Component,
   createEnvironmentInjector,
   EnvironmentInjector,
   inject,
   Injectable,
   PLATFORM_ID,
-  signal,
 } from '@angular/core';
 import { TestBed } from '@angular/core/testing';
 import { type } from 'arktype';
@@ -17,10 +15,10 @@ import {
 } from './channel';
 import { provideGyro } from './config';
 import { injectGyro, type GyroHandle } from './inject-gyro';
-import { injectQuery, SKIP } from './inject-query';
+import { SKIP } from './inject-query';
 import { ɵGYRO_CHANNEL_INTERCEPTOR, type ɵGyroChannelInterceptor } from './interceptor';
-import { defineQuery, type QueryDefinition } from './query';
-import { deferred, mountQuery, queuedQuery } from './spec-helpers';
+import { defineQuery } from './query';
+import { deferred, mountQuery, mountWithArgs, queuedQuery, queuedQueryByArgs } from './spec-helpers';
 import { defineTag, type Tag } from './tag';
 
 interface Task {
@@ -82,38 +80,6 @@ function controllableChannel<TEvent = TaskEvent>(options: {
       return latestControls;
     },
   };
-}
-
-/** Builds an args-taking query with controllable deferred responses. */
-function queuedQueryByArgs<TArgs, TData>(tags?: (args: TArgs) => readonly Tag[]) {
-  const calls: ReturnType<typeof deferred<TData>>[] = [];
-  const signals: AbortSignal[] = [];
-  const handler = vi.fn((_args: TArgs, ctx: { signal: AbortSignal }) => {
-    const call = deferred<TData>();
-    calls.push(call);
-    signals.push(ctx.signal);
-    return call.promise;
-  });
-  return { query: defineQuery({ handler, tags }), handler, calls, signals };
-}
-
-/** Mounts a host component reading a parameterized query with reactive args. */
-function mountWithArgs<TArgs, TData>(
-  def: QueryDefinition<TArgs, TData>,
-  initial: NoInfer<TArgs> | typeof SKIP,
-) {
-  const args = signal<TArgs | typeof SKIP>(initial);
-  @Component({ selector: 'lib-channel-args-host', template: '' })
-  class Host {
-    readonly query = injectQuery(def, args);
-  }
-  const fixture = TestBed.createComponent(Host);
-  fixture.detectChanges();
-  const setArgs = (next: TArgs | typeof SKIP) => {
-    args.set(next);
-    fixture.detectChanges();
-  };
-  return { fixture, ref: fixture.componentInstance.query, setArgs };
 }
 
 describe('defineChannel — direct config, Setup Factory, and type inference', () => {
@@ -467,6 +433,82 @@ describe('Change Channel lifecycle — lazy connect, persistence, reset, root de
     expect(list.handler).not.toHaveBeenCalled();
 
     expect(() => TestBed.runInInjectionContext(() => injectGyro().reset())).not.toThrow();
+  });
+
+  it('runs every channel cleanup on disconnect: rethrows a single error directly and wraps multiple errors in AggregateError', () => {
+    const firstError = new Error('channel A cleanup failed');
+    const secondError = new Error('channel C cleanup failed');
+
+    // (a) Single cleanup throwing rethrows that exact error while still running all other cleanups.
+    const cleanupA1 = vi.fn(() => {
+      throw firstError;
+    });
+    const cleanupB1 = vi.fn();
+    const chA1 = defineChannel<string>({
+      connect: () => cleanupA1,
+      onEvent: () => undefined,
+    });
+    const chB1 = defineChannel<string>({
+      connect: () => cleanupB1,
+      onEvent: () => undefined,
+    });
+
+    TestBed.configureTestingModule({ providers: [provideGyro({ channels: [chA1, chB1] })] });
+    const list = queuedQuery<Task[]>([tasksTag()]);
+    const host1 = mountQuery(list.query);
+
+    let caughtSingle: unknown;
+    try {
+      TestBed.runInInjectionContext(() => injectGyro().reset());
+    } catch (err) {
+      caughtSingle = err;
+    }
+    expect(caughtSingle).toBe(firstError);
+    expect(cleanupA1).toHaveBeenCalledTimes(1);
+    expect(cleanupB1).toHaveBeenCalledTimes(1);
+    host1.fixture.destroy();
+
+    // (b) Multiple cleanups throwing still run every cleanup and rethrow an AggregateError containing all errors.
+    TestBed.resetTestingModule();
+    const cleanupA2 = vi.fn(() => {
+      throw firstError;
+    });
+    const cleanupB2 = vi.fn();
+    const cleanupC2 = vi.fn(() => {
+      throw secondError;
+    });
+    const chA2 = defineChannel<string>({
+      connect: () => cleanupA2,
+      onEvent: () => undefined,
+    });
+    const chB2 = defineChannel<string>({
+      connect: () => cleanupB2,
+      onEvent: () => undefined,
+    });
+    const chC2 = defineChannel<string>({
+      connect: () => cleanupC2,
+      onEvent: () => undefined,
+    });
+
+    TestBed.configureTestingModule({
+      providers: [provideGyro({ channels: [chA2, chB2, chC2] })],
+    });
+    const host2 = mountQuery(list.query);
+
+    let caughtMulti: unknown;
+    try {
+      TestBed.runInInjectionContext(() => injectGyro().reset());
+    } catch (err) {
+      caughtMulti = err;
+    }
+    expect(cleanupA2).toHaveBeenCalledTimes(1);
+    expect(cleanupB2).toHaveBeenCalledTimes(1);
+    expect(cleanupC2).toHaveBeenCalledTimes(1);
+    expect(caughtMulti).toBeInstanceOf(AggregateError);
+    if (caughtMulti instanceof AggregateError) {
+      expect(caughtMulti.errors).toEqual([firstError, secondError]);
+    }
+    host2.fixture.destroy();
   });
 });
 

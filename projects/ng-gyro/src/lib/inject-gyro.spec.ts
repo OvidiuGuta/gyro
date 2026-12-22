@@ -1,50 +1,18 @@
-import { Component, PLATFORM_ID, signal } from '@angular/core';
+import { PLATFORM_ID } from '@angular/core';
 import { TestBed } from '@angular/core/testing';
 import { type } from 'arktype';
 import type { QueryDataUpdater } from '../public-api';
 import { provideGyro } from './config';
 import { type GyroHandle, injectGyro } from './inject-gyro';
-import { injectQuery, SKIP } from './inject-query';
-import { defineQuery, type QueryDefinition, type QueryRef } from './query';
-import { deferred, mountQuery, queuedQuery } from './spec-helpers';
+import { SKIP } from './inject-query';
+import { defineQuery, type QueryRef } from './query';
+import { deferred, mountQuery, mountWithArgs, queuedQuery, queuedQueryByArgs } from './spec-helpers';
 import type { StandardSchemaV1 } from './standard-schema';
-import { defineTag, type Tag } from './tag';
+import { defineTag } from './tag';
 
 interface Task {
   id: string;
   title: string;
-}
-
-/** Builds an args-taking query whose handler creates a controllable deferred per call. */
-function queuedQueryByArgs<TArgs, TData>(tags?: (args: TArgs) => readonly Tag[]) {
-  const calls: ReturnType<typeof deferred<TData>>[] = [];
-  const signals: AbortSignal[] = [];
-  const handler = vi.fn((_args: TArgs, ctx: { signal: AbortSignal }) => {
-    const call = deferred<TData>();
-    calls.push(call);
-    signals.push(ctx.signal);
-    return call.promise;
-  });
-  return { query: defineQuery({ handler, tags }), handler, calls, signals };
-}
-
-/** Mounts a host component reading `def` with reactive args, returning its fixture, ref and setter. */
-function mountWithArgs<TArgs, TData>(
-  def: QueryDefinition<TArgs, TData>,
-  initial: NoInfer<TArgs> | typeof SKIP,
-) {
-  const args = signal<TArgs | typeof SKIP>(initial);
-  @Component({ selector: 'lib-gyro-args-host', template: '' })
-  class Host {
-    readonly query = injectQuery(def, args);
-  }
-  const fixture = TestBed.createComponent(Host);
-  fixture.detectChanges();
-  const setArgs = (next: TArgs | typeof SKIP) => {
-    args.set(next);
-    fixture.detectChanges();
-  };
-  return { fixture, ref: fixture.componentInstance.query, setArgs };
 }
 
 /** Captures the five state signals of a `QueryRef` for concise assertions. */

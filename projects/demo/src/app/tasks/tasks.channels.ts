@@ -36,6 +36,25 @@ function parseWsEvent(raw: unknown): WsTaskPushEvent | null {
   return null;
 }
 
+function dispatchParsedPayload<TEvent>(
+  data: unknown,
+  parse: (raw: unknown) => TEvent | null,
+  emit: (event: TEvent) => void,
+  channelName: string,
+  payloadKind: string,
+): void {
+  try {
+    const event = parse(data);
+    if (event) {
+      emit(event);
+    } else {
+      console.error(`[${channelName}] Ignoring unexpected ${payloadKind} payload`, data);
+    }
+  } catch (error) {
+    console.error(`[${channelName}] Failed to parse ${payloadKind} payload`, error);
+  }
+}
+
 function buildWebSocketUrl(path: string): URL {
   const url = new URL(path, globalThis.location.href);
   url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:';
@@ -62,16 +81,7 @@ export const tasksSseChannel = defineChannel<SseTaskChangedEvent>({
 
     const onTaskChanged = (message: Event) => {
       if (!(message instanceof MessageEvent)) return;
-      try {
-        const event = parseSseEvent(message.data);
-        if (event) {
-          emit(event);
-        } else {
-          console.error('[tasksSseChannel] Ignoring unexpected SSE payload', message.data);
-        }
-      } catch (error) {
-        console.error('[tasksSseChannel] Failed to parse SSE payload', error);
-      }
+      dispatchParsedPayload(message.data, parseSseEvent, emit, 'tasksSseChannel', 'SSE');
     };
 
     source.addEventListener('open', onOpen);
@@ -98,16 +108,7 @@ export const tasksWsChannel = defineChannel<WsTaskPushEvent>({
     const socket = new WebSocket(buildWebSocketUrl('/ws/updates'));
 
     const onMessage = (message: MessageEvent) => {
-      try {
-        const event = parseWsEvent(message.data);
-        if (event) {
-          emit(event);
-        } else {
-          console.error('[tasksWsChannel] Ignoring unexpected WebSocket payload', message.data);
-        }
-      } catch (error) {
-        console.error('[tasksWsChannel] Failed to parse WebSocket payload', error);
-      }
+      dispatchParsedPayload(message.data, parseWsEvent, emit, 'tasksWsChannel', 'WebSocket');
     };
 
     socket.addEventListener('message', onMessage);

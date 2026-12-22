@@ -1,6 +1,6 @@
 /*
- * The demo's task queries and mutations. Import as a group, `import * as tasks from './tasks.api'`,
- * and pass a definition to `injectQuery` or `injectMutation`.
+ * The demo's task queries, mutations, and actions. Import as a group, `import * as tasks from './tasks.api'`,
+ * and pass a definition to `injectQuery`, `injectMutation`, or `injectAction`.
  */
 import { HttpClient } from '@angular/common/http';
 import { inject } from '@angular/core';

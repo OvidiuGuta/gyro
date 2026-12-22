@@ -86,6 +86,16 @@ export function buildRealtimeHandlers(store: TaskStoreAccess): readonly AnyHandl
     }
   };
 
+  const simRoute = (path: string, label: string, notify: (updated: Task) => void) =>
+    http.post(path, async ({ request }) => {
+      const id = await readSimTargetId(request);
+      const updated = mutateForSimulation(store, id, label);
+      if (!updated) return new HttpResponse(null, { status: 404 });
+
+      notify(updated);
+      return HttpResponse.json(updated);
+    });
+
   return [
     sse<{ 'task:changed': SseTaskChangedEvent }>('/api/events', ({ client, request }) => {
       sseClients.add(client);
@@ -96,47 +106,27 @@ export function buildRealtimeHandlers(store: TaskStoreAccess): readonly AnyHandl
       wsClients.add(client);
       client.addEventListener('close', () => wsClients.delete(client), { once: true });
     }),
-    http.post('/api/sim/sse-update', async ({ request }) => {
-      const id = await readSimTargetId(request);
-      const updated = mutateForSimulation(store, id, 'SSE');
-      if (!updated) return new HttpResponse(null, { status: 404 });
-
+    simRoute('/api/sim/sse-update', 'SSE', (updated) => {
       broadcastSse(updated.id);
-      return HttpResponse.json(updated);
     }),
-    http.post('/api/sim/sse-burst', async ({ request }) => {
-      const id = await readSimTargetId(request);
-      const updated = mutateForSimulation(store, id, 'Burst');
-      if (!updated) return new HttpResponse(null, { status: 404 });
-
+    simRoute('/api/sim/sse-burst', 'Burst', (updated) => {
       for (let i = 0; i < SSE_BURST_COUNT; i++) {
         broadcastSse(updated.id);
       }
-      return HttpResponse.json(updated);
     }),
-    http.post('/api/sim/sse-drop', async ({ request }) => {
-      const id = await readSimTargetId(request);
-      const updated = mutateForSimulation(store, id, 'Recovered');
-      if (!updated) return new HttpResponse(null, { status: 404 });
-
+    simRoute('/api/sim/sse-drop', 'Recovered', () => {
       const activeClients = [...sseClients];
       sseClients.clear();
       for (const client of activeClients) {
         client.close();
       }
-      return HttpResponse.json(updated);
     }),
-    http.post('/api/sim/ws-push', async ({ request }) => {
-      const id = await readSimTargetId(request);
-      const updated = mutateForSimulation(store, id, 'WS');
-      if (!updated) return new HttpResponse(null, { status: 404 });
-
+    simRoute('/api/sim/ws-push', 'WS', (updated) => {
       const payload: WsTaskPushEvent = { type: 'task:updated', task: updated };
       const encoded = JSON.stringify(payload);
       for (const client of wsClients) {
         client.send(encoded);
       }
-      return HttpResponse.json(updated);
     }),
   ];
 }
