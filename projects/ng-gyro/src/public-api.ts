@@ -19,7 +19,13 @@ export type {
   MutationStatus,
 } from './lib/mutation';
 export { defineQuery } from './lib/query';
-export type { QueryContext, QueryDefinition, QueryRef, QueryStatus } from './lib/query';
+export type {
+  QueryContext,
+  QueryDefinition,
+  QueryOptions,
+  QueryRef,
+  QueryStatus,
+} from './lib/query';
 export { SchemaValidationError } from './lib/schema-validation';
 export { defineTag } from './lib/tag';
 export type { Tag } from './lib/tag';

@@ -18,6 +18,8 @@ interface QueryConfig<
   readonly tags?: readonly Tag[] | ((args: NoInfer<TArgs>) => readonly Tag[]);
   /** Validates the handler's result before it reaches the cache; its output becomes `data`. */
   readonly schema?: TSchema;
+  /** Default fixed-delay polling interval in milliseconds; non-positive or non-finite values disable polling. */
+  readonly pollIntervalMs?: number;
 }
 
 /** A query's data: the schema's output when it has one, otherwise what the handler resolves to. */
@@ -30,6 +32,8 @@ export interface ResolvedQuery<TArgs, TData> {
   readonly handler: (args: TArgs, ctx: QueryContext) => Promise<TData>;
   /** The tags the entry for `args` belongs to. */
   readonly tags: (args: TArgs) => readonly Tag[];
+  /** Normalized positive finite default polling interval in milliseconds, or `undefined` when disabled. */
+  readonly pollIntervalMs: number | undefined;
 }
 
 /** A read operation, identified by the object `defineQuery` returns. It holds no state. */
@@ -39,6 +43,19 @@ export interface QueryDefinition<TArgs, TData> {
    * on first use, and keeps the result beside that injector's cache.
    */
   readonly setup: () => ResolvedQuery<TArgs, TData>;
+}
+
+/** Raw per-subscriber poll interval value before normalization. */
+export type PollIntervalInput = number | false | undefined;
+
+/** Options passed to `injectQuery` to configure per-subscriber behavior such as polling. */
+export interface QueryOptions {
+  /**
+   * Fixed-delay polling interval in milliseconds for this subscriber, or a reactive getter/signal.
+   * `false` disables polling even when `defineQuery` sets a default; `undefined` inherits the
+   * definition default; non-positive (`<= 0`) or non-finite values disable polling.
+   */
+  readonly pollIntervalMs?: PollIntervalInput | (() => PollIntervalInput);
 }
 
 /** `pending` until the first fetch settles; `idle` when args are `SKIP`ped or detached by `reset()`. */
@@ -60,6 +77,13 @@ export interface QueryRef<TData> {
 /** A handler's first parameter left untyped infers `unknown`, which means the query takes no args. */
 type InferredArgs<TArgs> = unknown extends TArgs ? void : TArgs;
 
+/** Normalizes a poll interval to a positive finite number of milliseconds, or `undefined` when disabled. */
+export function normalizePollInterval(interval: PollIntervalInput): number | undefined {
+  return typeof interval === 'number' && Number.isFinite(interval) && interval > 0
+    ? interval
+    : undefined;
+}
+
 /**
  * Declares a query around any `handler(args, ctx)` returning a `Promise` or structural
  * `Subscribable` (such as an Angular `HttpClient` `Observable`), with the tags it belongs to: a
@@ -71,6 +95,8 @@ type InferredArgs<TArgs> = unknown extends TArgs ? void : TArgs;
  * An optional Standard Schema, `schema: TaskSchema`, validates the result, sync or async, before it
  * reaches the cache, and its output type becomes `data`'s. A result that fails it becomes the
  * query's error, a `SchemaValidationError` carrying the schema's issues.
+ * An optional `pollIntervalMs` sets a default fixed-delay polling interval in milliseconds
+ * (non-positive or non-finite values disable polling).
  * Args must be JSON-like: primitives, arrays and plain objects. Write `handler` before a `tags`
  * resolver: TypeScript infers left to right, so a resolver written first sees `unknown` args
  * whenever the handler leaves a parameter untyped, such as a destructured `{ signal }`.
@@ -85,13 +111,19 @@ export function defineQuery<
 ): QueryDefinition<InferredArgs<TArgs>, QueryData<TReturn, TSchema>> {
   return {
     setup: () => {
-      const { handler, tags = [], schema } = typeof config === 'function' ? config() : config;
+      const {
+        handler,
+        tags = [],
+        schema,
+        pollIntervalMs,
+      } = typeof config === 'function' ? config() : config;
       // Safe: functions typed for `unknown` args accept the `undefined` a zero-arg query passes,
       // and the wrapped handler resolves `QueryData`: the schema's output when there is a schema,
       // the handler's own result otherwise.
       return {
         handler: wrapHandler(handler, schema),
         tags: typeof tags === 'function' ? tags : () => tags,
+        pollIntervalMs: normalizePollInterval(pollIntervalMs),
       } as ResolvedQuery<InferredArgs<TArgs>, QueryData<TReturn, TSchema>>;
     },
   };

@@ -13,7 +13,13 @@ import { type } from 'arktype';
 import { provideGyro } from './config';
 import { injectGyro } from './inject-gyro';
 import { injectQuery, SKIP } from './inject-query';
-import { defineQuery, type QueryDefinition, type QueryRef, type QueryStatus } from './query';
+import {
+  defineQuery,
+  type QueryDefinition,
+  type QueryOptions,
+  type QueryRef,
+  type QueryStatus,
+} from './query';
 import { SchemaValidationError } from './schema-validation';
 import { controlledSubscribable, syncSubscribable } from './spec-helpers';
 import type { StandardSchemaV1 } from './standard-schema';
@@ -379,7 +385,9 @@ describe('injectQuery', () => {
     TestBed.runInInjectionContext(() => (ref = injectQuery(list)));
 
     expect(ref?.status()).toBe('pending');
-    expectTypeOf(injectQuery<Task[]>).parameters.toEqualTypeOf<[QueryDefinition<void, Task[]>]>();
+    expectTypeOf(injectQuery<Task[]>).parameters.toEqualTypeOf<
+      [QueryDefinition<void, Task[]>, QueryOptions?]
+    >();
   });
 
   it('exposes read-only signals typed from the definition', () => {

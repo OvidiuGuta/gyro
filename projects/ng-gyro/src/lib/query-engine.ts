@@ -1,5 +1,7 @@
 import { isPlatformServer } from '@angular/common';
 import {
+  DestroyRef,
+  DOCUMENT,
   EnvironmentInjector,
   inject,
   Injectable,
@@ -12,7 +14,14 @@ import type { ActionDefinition } from './action';
 import { GYRO_CONFIG } from './config';
 import { ɵGYRO_HANDLER_INTERCEPTOR } from './interceptor';
 import type { MutationDefinition } from './mutation';
-import type { QueryContext, QueryDefinition, QueryStatus, ResolvedQuery } from './query';
+import {
+  normalizePollInterval,
+  type PollIntervalInput,
+  type QueryContext,
+  type QueryDefinition,
+  type QueryStatus,
+  type ResolvedQuery,
+} from './query';
 import type { Tag } from './tag';
 
 /** The shared record behind every ref to one definition and args, holding the server's data. */
@@ -26,22 +35,29 @@ export class CacheEntry<TData> {
   readonly isFetching = signal(false);
   /** Set once the entry leaves the cache, so a ref still holding it looks its args up afresh. */
   readonly evicted = signal(false);
-  subscribers = 0;
+  /** Active subscribers mapped to their effective positive finite poll interval, or `undefined` when not polling. */
+  readonly subscribers = new Map<object, number | undefined>();
   /** Set when invalidated while unsubscribed; cleared when the next fetch starts. */
   stale = false;
   /** Collapses invalidations arriving mid-fetch into at most one Trailing Refetch on settlement. */
   pendingRefetch = false;
   /** The controller whose `signal` the in-flight fetch's handler holds; unset once it settles. */
   controller: AbortController | undefined;
+  /** Timestamp (`Date.now()`) of the last fetch settlement (success or error), for fixed-delay polling. */
+  lastSettledAt: number | undefined;
+  /** Pending fixed-delay poll timer handle, cleared on fetch start, zero subscribers, eviction, or reset. */
+  pollTimer: ReturnType<typeof setTimeout> | undefined;
 
   /**
    * @param run the definition's handler bound to this entry's args
    * @param tags the tags resolved from this entry's args
+   * @param pollIntervalMs normalized positive finite default polling interval, or `undefined` when disabled
    * @param removeFromDefinition drops this entry from its definition's entries, on eviction
    */
   constructor(
     readonly run: (ctx: QueryContext) => Promise<TData>,
     readonly tags: readonly Tag[],
+    readonly pollIntervalMs: number | undefined,
     readonly removeFromDefinition: () => void,
   ) {}
 }
@@ -64,6 +80,7 @@ export class QueryEngine {
   private readonly injector = inject(EnvironmentInjector);
   private readonly maxIdleEntries = inject(GYRO_CONFIG).maxIdleEntries;
   private readonly interceptor = inject(ɵGYRO_HANDLER_INTERCEPTOR, { optional: true });
+  private readonly document = inject(DOCUMENT, { optional: true });
   readonly isServer = isPlatformServer(inject(PLATFORM_ID));
   private readonly _epoch = signal(0);
   /** Monotonic generation bumped on `reset()`, so refs detach and pre-reset work can be distinguished. */
@@ -83,6 +100,24 @@ export class QueryEngine {
    * once its last subscriber leaves, or once the caller that looked it up releases it unsubscribed.
    */
   private readonly idle = new Set<CacheEntry<unknown>>();
+  /** Subscribed entries with an active poll interval, paused/resumed on tab visibility changes. */
+  private readonly pollingEntries = new Set<CacheEntry<unknown>>();
+
+  constructor() {
+    const destroyRef = inject(DestroyRef);
+    if (!this.isServer && this.document) {
+      const doc = this.document;
+      const onVisibilityChange = () => this.handleVisibilityChange();
+      doc.addEventListener('visibilitychange', onVisibilityChange);
+      destroyRef.onDestroy(() => doc.removeEventListener('visibilitychange', onVisibilityChange));
+    }
+    destroyRef.onDestroy(() => {
+      for (const entry of this.pollingEntries) {
+        this.clearPollTimer(entry);
+      }
+      this.pollingEntries.clear();
+    });
+  }
 
   /**
    * The entry for `def` and `args`, created on first use. Args equal in value share one entry.
@@ -109,7 +144,9 @@ export class QueryEngine {
       ? // Safe: the interceptor returns `TData` for `def`, bypassing the real handler and schema.
         (ctx: QueryContext) => interceptor.execute(def, args, ctx) as Promise<TData>
       : (ctx: QueryContext) => query.handler(args, ctx);
-    const entry = new CacheEntry(run, query.tags(args), () => cache.entries.delete(key));
+    const entry = new CacheEntry(run, query.tags(args), query.pollIntervalMs, () =>
+      cache.entries.delete(key),
+    );
     cache.entries.set(key, entry);
     for (const tag of entry.tags) {
       const tagged = this.tagIndex.get(tag) ?? new Set();
@@ -119,18 +156,47 @@ export class QueryEngine {
   }
 
   /**
-   * Subscribes to the entry. Fetches unless it already holds fresh data or a fetch is running, so
-   * concurrent subscribers share one request. Never fetches on the server platform.
+   * Subscribes to the entry with an optional per-subscriber `pollIntervalMs` override.
+   * Fetches unless it already holds fresh data or a fetch is running, so concurrent subscribers
+   * share one request. Never fetches on the server platform.
    */
-  subscribe(entry: CacheEntry<unknown>): void {
+  subscribe(
+    entry: CacheEntry<unknown>,
+    subscriber: object,
+    pollIntervalMs?: PollIntervalInput,
+  ): void {
     // Untracked: subscribing reads and writes entry signals, and must not leak into a caller's reactive context.
     untracked(() => {
-      entry.subscribers++;
+      entry.subscribers.set(
+        subscriber,
+        resolveSubscriberPollInterval(entry.pollIntervalMs, pollIntervalMs),
+      );
       this.idle.delete(entry);
-      if (this.isServer || (entry.status() === 'success' && !entry.stale) || entry.isFetching()) {
+      if (this.isServer || entry.isFetching()) return;
+      if (entry.status() === 'success' && !entry.stale) {
+        this.schedulePoll(entry);
         return;
       }
       void this.fetch(entry);
+    });
+  }
+
+  /**
+   * Updates an active subscriber's `pollIntervalMs` override and immediately reschedules polling
+   * using the entry's new shortest active interval.
+   */
+  updatePollInterval(
+    entry: CacheEntry<unknown>,
+    subscriber: object,
+    pollIntervalMs: PollIntervalInput,
+  ): void {
+    // Untracked: rescheduling reads entry signals and must not leak into a caller's reactive context.
+    untracked(() => {
+      if (!entry.subscribers.has(subscriber)) return;
+      const next = resolveSubscriberPollInterval(entry.pollIntervalMs, pollIntervalMs);
+      if (entry.subscribers.get(subscriber) === next) return;
+      entry.subscribers.set(subscriber, next);
+      this.schedulePoll(entry);
     });
   }
 
@@ -147,7 +213,7 @@ export class QueryEngine {
         entry.pendingRefetch = true;
         return;
       }
-      if (entry.subscribers > 0) {
+      if (entry.subscribers.size > 0) {
         void this.fetch(entry);
       } else {
         entry.stale = true;
@@ -228,6 +294,7 @@ export class QueryEngine {
       this._epoch.update((n) => n + 1);
       for (const cache of this.definitions.values()) {
         for (const entry of cache.entries.values()) {
+          this.clearPollTimer(entry);
           if (entry.controller) {
             controllers.push(entry.controller);
             entry.controller = undefined;
@@ -239,17 +306,28 @@ export class QueryEngine {
       }
       this.tagIndex.clear();
       this.idle.clear();
+      this.pollingEntries.clear();
     });
     for (const controller of controllers) controller.abort();
   }
 
   /**
-   * Releases one subscription taken by `subscribe`. The last one leaving idles the entry, as
-   * `release` does. A running fetch carries on either way: an evicted entry is out of every
-   * lookup, so its late result lands where nothing reads it.
+   * Releases one subscription taken by `subscribe`. If other subscribers remain, immediately
+   * recalculates the entry's shortest poll interval; the last one leaving stops polling and idles
+   * the entry, as `release` does. A running fetch carries on either way: an evicted entry is out
+   * of every lookup, so its late result lands where nothing reads it.
    */
-  unsubscribe(entry: CacheEntry<unknown>): void {
-    entry.subscribers--;
+  unsubscribe(entry: CacheEntry<unknown>, subscriber: object): void {
+    // Untracked: rescheduling reads entry signals and must not leak into a caller's reactive context.
+    untracked(() => {
+      if (!entry.subscribers.delete(subscriber)) return;
+      if (entry.subscribers.size === 0) {
+        this.pollingEntries.delete(entry);
+        this.clearPollTimer(entry);
+      } else {
+        this.schedulePoll(entry);
+      }
+    });
     this.release(entry);
   }
 
@@ -261,7 +339,7 @@ export class QueryEngine {
   release(entry: CacheEntry<unknown>): void {
     // Untracked: a caller's effect must not track `evicted`, nor the writes an eviction makes.
     untracked(() => {
-      if (entry.subscribers > 0 || entry.evicted()) return;
+      if (entry.subscribers.size > 0 || entry.evicted()) return;
       this.idle.add(entry);
       for (const oldest of this.idle) {
         if (this.idle.size <= this.maxIdleEntries) break;
@@ -275,6 +353,8 @@ export class QueryEngine {
    * flagged evicted for any ref that looked it up but has not subscribed yet.
    */
   private evict(entry: CacheEntry<unknown>) {
+    this.pollingEntries.delete(entry);
+    this.clearPollTimer(entry);
     this.idle.delete(entry);
     entry.removeFromDefinition();
     entry.evicted.set(true);
@@ -316,6 +396,7 @@ export class QueryEngine {
    * (and the entry is not evicted on a non-server platform), or marks the entry `stale` otherwise.
    */
   private async fetch<TData>(entry: CacheEntry<TData>) {
+    this.clearPollTimer(entry);
     entry.stale = false;
     entry.isFetching.set(true);
     const controller = new AbortController();
@@ -333,9 +414,10 @@ export class QueryEngine {
       entry.status.set('error');
     } finally {
       if (entry.controller === controller) entry.controller = undefined;
+      if (!entry.evicted()) entry.lastSettledAt = Date.now();
       if (entry.pendingRefetch) {
         entry.pendingRefetch = false;
-        if (entry.subscribers > 0 && !entry.evicted() && !this.isServer) {
+        if (entry.subscribers.size > 0 && !entry.evicted() && !this.isServer) {
           void this.fetch(entry);
         } else {
           entry.stale = true;
@@ -343,9 +425,104 @@ export class QueryEngine {
         }
       } else {
         entry.isFetching.set(false);
+        this.schedulePoll(entry);
       }
     }
   }
+
+  /** Returns the shortest active poll interval across all subscribers of `entry`, or `undefined`. */
+  private effectivePollInterval(entry: CacheEntry<unknown>): number | undefined {
+    let shortest: number | undefined;
+    for (const interval of entry.subscribers.values()) {
+      if (interval !== undefined && (shortest === undefined || interval < shortest)) {
+        shortest = interval;
+      }
+    }
+    return shortest;
+  }
+
+  /** Clears any pending poll timer on `entry`. */
+  private clearPollTimer(entry: CacheEntry<unknown>) {
+    if (entry.pollTimer !== undefined) {
+      clearTimeout(entry.pollTimer);
+      entry.pollTimer = undefined;
+    }
+  }
+
+  /** Returns true when the browser tab is hidden (`document.visibilityState === 'hidden'`). */
+  private isHidden(): boolean {
+    return this.document?.visibilityState === 'hidden';
+  }
+
+  /** Pauses all active poll timers on hidden and resumes subscribed polling entries on visible. */
+  private handleVisibilityChange() {
+    // Untracked: visibility callbacks read/write entry signals and must not leak into any reactive context.
+    untracked(() => {
+      if (this.isHidden()) {
+        for (const entry of this.pollingEntries) {
+          this.clearPollTimer(entry);
+        }
+      } else {
+        for (const entry of this.pollingEntries) {
+          this.schedulePoll(entry);
+        }
+      }
+    });
+  }
+
+  /**
+   * Schedules the next fixed-delay poll tick for `entry` based on `lastSettledAt`.
+   * Fetches immediately when overdue (`remaining <= 0`); otherwise schedules a single `setTimeout`.
+   */
+  private schedulePoll(entry: CacheEntry<unknown>) {
+    this.clearPollTimer(entry);
+    const interval = this.effectivePollInterval(entry);
+    if (
+      interval === undefined ||
+      this.isServer ||
+      entry.subscribers.size === 0 ||
+      entry.evicted()
+    ) {
+      this.pollingEntries.delete(entry);
+      return;
+    }
+    this.pollingEntries.add(entry);
+    if (entry.isFetching() || this.isHidden()) {
+      return;
+    }
+    const remaining =
+      entry.lastSettledAt === undefined ? interval : interval - (Date.now() - entry.lastSettledAt);
+    if (remaining <= 0) {
+      void this.fetch(entry);
+      return;
+    }
+    entry.pollTimer = setTimeout(() => {
+      entry.pollTimer = undefined;
+      this.onPollTick(entry);
+    }, remaining);
+  }
+
+  /** Executes a scheduled poll tick, coalescing non-trailing if a fetch is already in flight. */
+  private onPollTick(entry: CacheEntry<unknown>) {
+    if (
+      this.isServer ||
+      this.isHidden() ||
+      entry.evicted() ||
+      entry.subscribers.size === 0 ||
+      entry.isFetching()
+    ) {
+      return;
+    }
+    void this.fetch(entry);
+  }
+}
+
+/** Resolves a subscriber's effective poll interval: `undefined` inherits the definition default; `false` or invalid numbers disable. */
+function resolveSubscriberPollInterval(
+  entryDefault: number | undefined,
+  override: PollIntervalInput,
+): number | undefined {
+  return override === undefined ? entryDefault : normalizePollInterval(override);
 }
 
 /**

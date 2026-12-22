@@ -1,4 +1,4 @@
-import { Component, signal } from '@angular/core';
+import { Component, DOCUMENT, signal } from '@angular/core';
 import { TestBed } from '@angular/core/testing';
 import {
   defineAction,
@@ -9,11 +9,13 @@ import {
   injectGyro,
   injectMutation,
   injectQuery,
+  type QueryOptions,
 } from 'ng-gyro';
 import * as testingApi from './public-api';
 import {
   GyroTestingController,
   provideGyroTesting,
+  stub,
   testDefinition,
 } from './public-api';
 
@@ -342,5 +344,142 @@ describe('ng-gyro/testing seam integration', () => {
     expect(unsubscribe).toHaveBeenCalledTimes(1);
     await expect(testDefinition(failingStream).run()).rejects.toBe(streamErr);
     await expect(testDefinition(failingAction).run()).rejects.toBe(asyncErr);
+  });
+});
+
+describe('polling with provideGyroTesting and GyroTestingController under fake timers', () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.useRealTimers();
+  });
+
+  it('drives polled queries deterministically with expectOne/flush, error recovery, reactive pollIntervalMs, and reset under fake timers', async () => {
+    const list = defineQuery({
+      handler: (): Promise<Item[]> => Promise.reject(new Error('real handler must not run')),
+      pollIntervalMs: 1000,
+    });
+    const detail = defineQuery({
+      handler: (_id: string): Promise<Item> =>
+        Promise.reject(new Error('real handler must not run')),
+    });
+
+    TestBed.configureTestingModule({ providers: [provideGyroTesting()] });
+    const controller = TestBed.inject(GyroTestingController);
+
+    const detailInterval = signal<number | false>(500);
+    const detailOptions: QueryOptions = { pollIntervalMs: detailInterval };
+
+    @Component({ selector: 'lib-seam-poll-ctrl-host', template: '' })
+    class Host {
+      readonly items = injectQuery(list);
+      readonly item = injectQuery(detail, () => '1', detailOptions);
+      readonly gyro = injectGyro();
+    }
+
+    const fixture = TestBed.createComponent(Host);
+    fixture.detectChanges();
+    const { items, item, gyro } = fixture.componentInstance;
+
+    controller.expectOne(list).flush([{ id: '1', name: 'v1' }]);
+    controller.expectOne(detail, '1').flush({ id: '1', name: 'd1' });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(items.data()).toEqual([{ id: '1', name: 'v1' }]);
+    expect(item.data()).toEqual({ id: '1', name: 'd1' });
+
+    // Detail polls at 500ms; list has not polled yet.
+    await vi.advanceTimersByTimeAsync(499);
+    controller.expectNone(detail);
+    controller.expectNone(list);
+
+    await vi.advanceTimersByTimeAsync(1);
+    controller.expectOne(detail, '1').flush({ id: '1', name: 'd2' });
+    controller.expectNone(list);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(item.data()).toEqual({ id: '1', name: 'd2' });
+
+    // Disable detail polling via signal; at t=1000 only list polls, then fails and recovers on next tick.
+    detailInterval.set(false);
+    fixture.detectChanges();
+    await vi.advanceTimersByTimeAsync(500);
+    controller.expectNone(detail);
+    const failedPoll = controller.expectOne(list);
+    const pollErr = new Error('transient poll failure');
+    failedPoll.error(pollErr);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(items.status()).toBe('error');
+    expect(items.error()).toBe(pollErr);
+
+    await vi.advanceTimersByTimeAsync(1000);
+    controller.expectOne(list).flush([{ id: '1', name: 'recovered' }]);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(items.status()).toBe('success');
+    expect(items.data()).toEqual([{ id: '1', name: 'recovered' }]);
+
+    // Next poll starts and is aborted by gyro.reset(), stopping further polls.
+    await vi.advanceTimersByTimeAsync(1000);
+    const inFlightPoll = controller.expectOne(list);
+    gyro.reset();
+    expect(inFlightPoll.aborted).toBe(true);
+    expect(items.status()).toBe('idle');
+
+    await vi.advanceTimersByTimeAsync(5000);
+    controller.expectNone(list);
+    controller.verify();
+  });
+
+  it('drives polled queries with declarative stub() and pauses/resumes across visibility transitions under fake timers', async () => {
+    let version = 0;
+    const list = defineQuery({
+      handler: (): Promise<Item[]> => Promise.reject(new Error('real handler must not run')),
+      pollIntervalMs: 1000,
+    });
+
+    TestBed.configureTestingModule({
+      providers: [
+        provideGyroTesting(
+          stub(list, () => {
+            version += 1;
+            return [{ id: '1', name: `v${version}` }];
+          }),
+        ),
+      ],
+    });
+    const controller = TestBed.inject(GyroTestingController);
+    const doc = TestBed.inject(DOCUMENT);
+    let visibility: DocumentVisibilityState = 'visible';
+    vi.spyOn(doc, 'visibilityState', 'get').mockImplementation(() => visibility);
+    const setVisibility = (next: DocumentVisibilityState) => {
+      visibility = next;
+      doc.dispatchEvent(new Event('visibilitychange'));
+    };
+
+    @Component({ selector: 'lib-seam-poll-stub-host', template: '' })
+    class Host {
+      readonly items = injectQuery(list);
+    }
+
+    const fixture = TestBed.createComponent(Host);
+    fixture.detectChanges();
+    const { items } = fixture.componentInstance;
+
+    await vi.advanceTimersByTimeAsync(0);
+    expect(items.data()).toEqual([{ id: '1', name: 'v1' }]);
+
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(items.data()).toEqual([{ id: '1', name: 'v2' }]);
+
+    // Hidden tab pauses polling; returning visible overdue catches up immediately.
+    setVisibility('hidden');
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(items.data()).toEqual([{ id: '1', name: 'v2' }]);
+
+    setVisibility('visible');
+    await vi.advanceTimersByTimeAsync(0);
+    expect(items.data()).toEqual([{ id: '1', name: 'v3' }]);
+    controller.verify();
   });
 });
