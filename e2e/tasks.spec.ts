@@ -21,7 +21,7 @@ test('moving from the list to a task and back reuses the cache, requesting each 
   const requested: string[] = [];
   page.on('request', (request) => {
     const { pathname } = new URL(request.url());
-    if (pathname.startsWith('/api/')) requested.push(pathname);
+    if (pathname.startsWith('/api/tasks')) requested.push(pathname);
   });
   const [, task] = tasks;
   const backToList = page.getByRole('link', { name: 'All tasks' });

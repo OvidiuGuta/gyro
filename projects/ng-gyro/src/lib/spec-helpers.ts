@@ -1,6 +1,6 @@
-import { Component } from '@angular/core';
+import { Component, signal } from '@angular/core';
 import { TestBed } from '@angular/core/testing';
-import { injectQuery } from './inject-query';
+import { injectQuery, type SKIP } from './inject-query';
 import { defineQuery, type QueryDefinition } from './query';
 import type { Tag } from './tag';
 
@@ -38,6 +38,38 @@ export function mountQuery<TData>(def: QueryDefinition<void, TData>) {
   const fixture = TestBed.createComponent(Host);
   fixture.detectChanges();
   return { fixture, ref: fixture.componentInstance.query };
+}
+
+/** Builds an args-taking query whose handler creates a controllable deferred per call. */
+export function queuedQueryByArgs<TArgs, TData>(tags?: (args: TArgs) => readonly Tag[]) {
+  const calls: ReturnType<typeof deferred<TData>>[] = [];
+  const signals: AbortSignal[] = [];
+  const handler = vi.fn((_args: TArgs, ctx: { signal: AbortSignal }) => {
+    const call = deferred<TData>();
+    calls.push(call);
+    signals.push(ctx.signal);
+    return call.promise;
+  });
+  return { query: defineQuery({ handler, tags }), handler, calls, signals };
+}
+
+/** Mounts a host component reading `def` with reactive args, returning its fixture, ref and setter. */
+export function mountWithArgs<TArgs, TData>(
+  def: QueryDefinition<TArgs, TData>,
+  initial: NoInfer<TArgs> | typeof SKIP,
+) {
+  const args = signal<TArgs | typeof SKIP>(initial);
+  @Component({ selector: 'lib-query-args-host', template: '' })
+  class Host {
+    readonly query = injectQuery(def, args);
+  }
+  const fixture = TestBed.createComponent(Host);
+  fixture.detectChanges();
+  const setArgs = (next: TArgs | typeof SKIP) => {
+    args.set(next);
+    fixture.detectChanges();
+  };
+  return { fixture, ref: fixture.componentInstance.query, setArgs };
 }
 
 /** A hand-crafted structural Subscribable the test drives by hand (no RxJS). */

@@ -1,27 +1,31 @@
-import { InjectionToken, makeEnvironmentProviders, type EnvironmentProviders } from '@angular/core';
+import {
+  inject,
+  makeEnvironmentProviders,
+  provideEnvironmentInitializer,
+  type EnvironmentProviders,
+} from '@angular/core';
+import { GYRO_CONFIG, GYRO_CONFIG_DEFAULTS, type GyroConfig } from './config-token';
+import { QueryEngine } from './query-engine';
 
-/** Gyro's tunables, each optional, overriding its default. */
-export interface GyroConfig {
-  /** How many unsubscribed entries stay cached; the least recently used goes first. Default 100. */
-  readonly maxIdleEntries?: number;
-}
-
-const defaults: Required<GyroConfig> = { maxIdleEntries: 100 };
-
-/** The config in effect: the defaults, overridden by whatever `provideGyro` was given. */
-export const GYRO_CONFIG = new InjectionToken<Required<GyroConfig>>('GYRO_CONFIG', {
-  providedIn: 'root',
-  factory: () => defaults,
-});
+export { GYRO_CONFIG } from './config-token';
+export type { GyroConfig } from './config-token';
 
 /**
- * Overrides Gyro's config for an app, `provideGyro({ maxIdleEntries: 50 })`, in its root providers.
- * Optional: `injectQuery` works with no provider at all.
+ * Overrides Gyro's config for an app, e.g. `provideGyro({ maxIdleEntries: 50, channels: [sse] })`,
+ * in its root providers. Optional: `injectQuery` works with no provider at all.
  */
 export function provideGyro(config: GyroConfig = {}): EnvironmentProviders {
   // Field by field, so an option given as `undefined` keeps its default rather than erasing it.
   const resolved: Required<GyroConfig> = {
-    maxIdleEntries: config.maxIdleEntries ?? defaults.maxIdleEntries,
+    maxIdleEntries: config.maxIdleEntries ?? GYRO_CONFIG_DEFAULTS.maxIdleEntries,
+    channels: config.channels ?? GYRO_CONFIG_DEFAULTS.channels,
   };
-  return makeEnvironmentProviders([{ provide: GYRO_CONFIG, useValue: resolved }]);
+  return makeEnvironmentProviders([
+    { provide: GYRO_CONFIG, useValue: resolved },
+    ...(resolved.channels.length > 0
+      ? // Instantiate QueryEngine on root init so configured channels register with any
+        // `ɵGYRO_CHANNEL_INTERCEPTOR` before the first query subscribes (connections stay lazy).
+        [provideEnvironmentInitializer(() => void inject(QueryEngine))]
+      : []),
+  ]);
 }
