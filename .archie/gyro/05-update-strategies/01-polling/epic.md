@@ -1,5 +1,7 @@
 # Polling
 
+**Status:** ready-for-review
+
 Interval polling for queries, with optional `defineQuery` defaults, `injectQuery` overrides (shortest active interval wins), non-trailing in-flight coalescing, and automatic pause/resume when the tab is hidden.
 
 ## Decisions
