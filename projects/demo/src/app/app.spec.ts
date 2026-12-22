@@ -3,7 +3,7 @@ import { TestBed } from '@angular/core/testing';
 import { provideRouter, Router, withComponentInputBinding } from '@angular/router';
 import { RouterTestingHarness } from '@angular/router/testing';
 import { tasks } from '@gyro/mocks';
-import { NG_GYRO_TESTING } from 'ng-gyro/testing';
+import { provideGyroTesting } from 'ng-gyro/testing';
 import { App } from './app';
 import { appConfig } from './app.config';
 import { routes } from './app.routes';
@@ -125,6 +125,6 @@ describe('App routes', () => {
   });
 
   it('resolves the ng-gyro/testing secondary entry point by package name', () => {
-    expect(NG_GYRO_TESTING).toBe('ng-gyro/testing');
+    expect(provideGyroTesting).toBeTypeOf('function');
   });
 });

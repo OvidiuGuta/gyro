@@ -10,6 +10,7 @@ import {
 } from '@angular/core';
 import type { ActionDefinition } from './action';
 import { GYRO_CONFIG } from './config';
+import { ɵGYRO_HANDLER_INTERCEPTOR } from './interceptor';
 import type { MutationDefinition } from './mutation';
 import type { QueryContext, QueryDefinition, QueryStatus, ResolvedQuery } from './query';
 import type { Tag } from './tag';
@@ -62,6 +63,7 @@ interface DefinitionCache {
 export class QueryEngine {
   private readonly injector = inject(EnvironmentInjector);
   private readonly maxIdleEntries = inject(GYRO_CONFIG).maxIdleEntries;
+  private readonly interceptor = inject(ɵGYRO_HANDLER_INTERCEPTOR, { optional: true });
   readonly isServer = isPlatformServer(inject(PLATFORM_ID));
   private readonly _epoch = signal(0);
   /** Monotonic generation bumped on `reset()`, so refs detach and pre-reset work can be distinguished. */
@@ -102,11 +104,12 @@ export class QueryEngine {
       return existing;
     }
 
-    const entry = new CacheEntry(
-      (ctx) => query.handler(args, ctx),
-      query.tags(args),
-      () => cache.entries.delete(key),
-    );
+    const interceptor = this.interceptor;
+    const run = interceptor
+      ? // Safe: the interceptor returns `TData` for `def`, bypassing the real handler and schema.
+        (ctx: QueryContext) => interceptor.execute(def, args, ctx) as Promise<TData>
+      : (ctx: QueryContext) => query.handler(args, ctx);
+    const entry = new CacheEntry(run, query.tags(args), () => cache.entries.delete(key));
     cache.entries.set(key, entry);
     for (const tag of entry.tags) {
       const tagged = this.tagIndex.get(tag) ?? new Set();
@@ -182,7 +185,10 @@ export class QueryEngine {
     const controller = new AbortController();
     this.activeWrites.add(controller);
     try {
-      const result = await mutation.handler(args, { signal: controller.signal });
+      const result = this.interceptor
+        ? // Safe: the interceptor returns `TData` for `def`, bypassing the real handler and schema.
+          ((await this.interceptor.execute(def, args, { signal: controller.signal })) as TData)
+        : await mutation.handler(args, { signal: controller.signal });
       if (untracked(this.epoch) === startEpoch) {
         this.invalidateTags(mutation.invalidates(args, result));
       }
@@ -201,7 +207,10 @@ export class QueryEngine {
     const controller = new AbortController();
     this.activeWrites.add(controller);
     try {
-      return await action.handler(args, { signal: controller.signal });
+      return this.interceptor
+        ? // Safe: the interceptor returns `TData` for `def`, bypassing the real handler and schema.
+          ((await this.interceptor.execute(def, args, { signal: controller.signal })) as TData)
+        : await action.handler(args, { signal: controller.signal });
     } finally {
       this.activeWrites.delete(controller);
     }
