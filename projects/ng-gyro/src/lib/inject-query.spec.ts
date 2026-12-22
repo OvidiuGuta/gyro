@@ -11,9 +11,11 @@ import {
 import { TestBed } from '@angular/core/testing';
 import { type } from 'arktype';
 import { provideGyro } from './config';
+import { injectGyro } from './inject-gyro';
 import { injectQuery, SKIP } from './inject-query';
 import { defineQuery, type QueryDefinition, type QueryRef, type QueryStatus } from './query';
 import { SchemaValidationError } from './schema-validation';
+import { controlledSubscribable, syncSubscribable } from './spec-helpers';
 import type { StandardSchemaV1 } from './standard-schema';
 import { defineTag, type Tag } from './tag';
 
@@ -911,5 +913,157 @@ describe('QueryRef.invalidate', () => {
     second.ref.invalidate();
     expect(handler).toHaveBeenCalledTimes(3);
     expect(second.ref.isFetching()).toBe(true);
+  });
+});
+
+describe('injectQuery — Subscribable handlers', () => {
+  it('infers query args, data, and schema output type from a Subscribable handler identically to Promise', () => {
+    const TaskSchema = type({ id: 'string', title: 'string' });
+    const byIdTag = defineTag((id: string) => `task:${id}`);
+    const listSub = controlledSubscribable<Task[]>().subscribable;
+    const itemSub = controlledSubscribable<Task>().subscribable;
+    const unknownSub = controlledSubscribable<unknown>().subscribable;
+
+    const list = defineQuery({ handler: () => listSub });
+    const byId = defineQuery({
+      handler: (_id: string) => itemSub,
+      tags: (id) => [byIdTag(id)],
+    });
+    const validated = defineQuery({
+      handler: () => unknownSub,
+      schema: TaskSchema,
+    });
+
+    expectTypeOf(list).toEqualTypeOf<QueryDefinition<void, Task[]>>();
+    expectTypeOf(byId).toEqualTypeOf<QueryDefinition<string, Task>>();
+    expectTypeOf(validated).toEqualTypeOf<QueryDefinition<void, typeof TaskSchema.infer>>();
+  });
+
+  it('resolves on the first next emission and immediately unsubscribes, ignoring later emissions', async () => {
+    const ctrl = controlledSubscribable<Task[]>();
+    const list = defineQuery({ handler: () => ctrl.subscribable });
+    const { ref } = mount(list);
+
+    expect(ctrl.subscribe).toHaveBeenCalledTimes(1);
+    expect(ref.isLoading()).toBe(true);
+
+    ctrl.next(seed);
+    await vi.waitFor(() => expect(ref.status()).toBe('success'));
+    expect(ref.data()).toEqual(seed);
+    expect(ctrl.unsubscribe).toHaveBeenCalledTimes(1);
+
+    // A second emission on a multi-emission source must not overwrite the settled data.
+    ctrl.next([{ id: '99', title: 'Late emission' }]);
+    await Promise.resolve();
+    expect(ref.data()).toEqual(seed);
+  });
+
+  it('resolves cleanly and still unsubscribes when a Subscribable emits synchronously inside subscribe()', async () => {
+    const sync = syncSubscribable(seed);
+    const list = defineQuery({ handler: () => sync.subscribable });
+
+    const { ref } = mount(list);
+
+    await vi.waitFor(() => expect(ref.status()).toBe('success'));
+    expect(ref.data()).toEqual(seed);
+    expect(sync.unsubscribe).toHaveBeenCalledTimes(1);
+  });
+
+  it('rejects with an Error when a Subscribable completes without emitting', async () => {
+    const ctrl = controlledSubscribable<Task[]>();
+    const list = defineQuery({ handler: () => ctrl.subscribable });
+    const { ref } = mount(list);
+
+    ctrl.complete();
+
+    await vi.waitFor(() => expect(ref.status()).toBe('error'));
+    expect(ref.error()).toBeInstanceOf(Error);
+  });
+
+  it('propagates the exact untouched error value emitted by a Subscribable', async () => {
+    const ctrl = controlledSubscribable<Task[]>();
+    const list = defineQuery({ handler: () => ctrl.subscribable });
+    const { ref } = mount(list);
+    const httpError = { status: 503, message: 'Service Unavailable' };
+
+    ctrl.error(httpError);
+
+    await vi.waitFor(() => expect(ref.status()).toBe('error'));
+    expect(ref.error()).toBe(httpError);
+  });
+
+  it('validates emitted values through an optional Standard Schema and surfaces SchemaValidationError on failure', async () => {
+    const TaskSchema = type({ id: 'string', title: 'string' });
+    const good = controlledSubscribable<unknown>();
+    const goodQuery = defineQuery({ handler: () => good.subscribable, schema: TaskSchema });
+    const { ref: goodRef } = mountWithArgs(
+      defineQuery({
+        handler: (_id: string) => good.subscribable,
+        schema: TaskSchema,
+      }),
+      '1',
+    );
+    expectTypeOf(goodQuery).toEqualTypeOf<QueryDefinition<void, typeof TaskSchema.infer>>();
+
+    good.next(seed[0]);
+    await vi.waitFor(() => expect(goodRef.status()).toBe('success'));
+    expect(goodRef.data()).toEqual(seed[0]);
+
+    const bad = controlledSubscribable<unknown>();
+    const badQuery = defineQuery({ handler: () => bad.subscribable, schema: TaskSchema });
+    @Component({ selector: 'lib-bad-schema-host', template: '' })
+    class BadHost {
+      readonly item = injectQuery(badQuery);
+    }
+    const fixture = TestBed.createComponent(BadHost);
+    fixture.detectChanges();
+
+    bad.next({ id: 123 });
+    await vi.waitFor(() => expect(fixture.componentInstance.item.status()).toBe('error'));
+    expect(fixture.componentInstance.item.error()).toBeInstanceOf(SchemaValidationError);
+  });
+
+  it('immediately unsubscribes an in-flight Subscribable when ctx.signal aborts on query cancellation', async () => {
+    const ctrl = controlledSubscribable<Task>();
+    const byId = defineQuery({ handler: (_id: string) => ctrl.subscribable });
+    const controller = new AbortController();
+
+    const pending = byId.setup().handler('1', { signal: controller.signal });
+    expect(ctrl.subscribe).toHaveBeenCalledTimes(1);
+    expect(ctrl.unsubscribe).not.toHaveBeenCalled();
+
+    controller.abort();
+    expect(ctrl.unsubscribe).toHaveBeenCalledTimes(1);
+    await expect(pending).rejects.toThrow();
+  });
+
+  it('immediately unsubscribes an in-flight Subscribable when injectGyro().reset() runs', () => {
+    const ctrl = controlledSubscribable<Task[]>();
+    const list = defineQuery({ handler: () => ctrl.subscribable });
+    mount(list);
+    const gyro = TestBed.runInInjectionContext(() => injectGyro());
+
+    expect(ctrl.subscribe).toHaveBeenCalledTimes(1);
+    expect(ctrl.unsubscribe).not.toHaveBeenCalled();
+
+    gyro.reset();
+    expect(ctrl.unsubscribe).toHaveBeenCalledTimes(1);
+  });
+
+  it('rejects without calling subscribe() when ctx.signal is already aborted', async () => {
+    const gyro = TestBed.runInInjectionContext(() => injectGyro());
+    const ctrl = controlledSubscribable<Task[]>();
+    const list = defineQuery({
+      handler: () => {
+        gyro.reset();
+        return ctrl.subscribable;
+      },
+    });
+
+    const { ref } = mount(list);
+    await Promise.resolve();
+
+    expect(ctrl.subscribe).not.toHaveBeenCalled();
+    expect(ref.status()).toBe('idle');
   });
 });

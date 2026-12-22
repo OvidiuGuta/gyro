@@ -39,3 +39,47 @@ export function mountQuery<TData>(def: QueryDefinition<void, TData>) {
   fixture.detectChanges();
   return { fixture, ref: fixture.componentInstance.query };
 }
+
+/** A hand-crafted structural Subscribable the test drives by hand (no RxJS). */
+export function controlledSubscribable<T>() {
+  let activeObserver:
+    | { next: (value: T) => void; error: (err: unknown) => void; complete: () => void }
+    | undefined;
+  const unsubscribe = vi.fn();
+  const subscribe = vi.fn(
+    (observer: {
+      next: (value: T) => void;
+      error: (err: unknown) => void;
+      complete: () => void;
+    }) => {
+      activeObserver = observer;
+      return { unsubscribe };
+    },
+  );
+  return {
+    subscribable: { subscribe },
+    subscribe,
+    unsubscribe,
+    next: (value: T) => activeObserver?.next(value),
+    error: (err: unknown) => activeObserver?.error(err),
+    complete: () => activeObserver?.complete(),
+  };
+}
+
+/** A hand-crafted structural Subscribable that emits `value` synchronously inside `subscribe()`. */
+export function syncSubscribable<T>(value: T) {
+  const unsubscribe = vi.fn();
+  return {
+    subscribable: {
+      subscribe(observer: {
+        next: (value: T) => void;
+        error: (err: unknown) => void;
+        complete: () => void;
+      }) {
+        observer.next(value);
+        return { unsubscribe };
+      },
+    },
+    unsubscribe,
+  };
+}

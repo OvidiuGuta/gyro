@@ -1,6 +1,6 @@
 import type { Signal } from '@angular/core';
-import { validate } from './schema-validation';
 import type { StandardSchemaV1 } from './standard-schema';
+import { type HandlerResult, type InferHandlerResult, wrapHandler } from './subscribable';
 import type { Tag } from './tag';
 
 /** What the engine hands a handler beside its args. */
@@ -9,17 +9,21 @@ export interface QueryContext {
 }
 
 /** What a Setup Factory returns, and what `defineQuery` takes directly when nothing needs injecting. */
-interface QueryConfig<TArgs, TResult, TSchema extends StandardSchemaV1 | undefined> {
-  readonly handler: (args: TArgs, ctx: QueryContext) => Promise<TResult>;
+interface QueryConfig<
+  TArgs,
+  TReturn extends HandlerResult<unknown>,
+  TSchema extends StandardSchemaV1 | undefined,
+> {
+  readonly handler: (args: TArgs, ctx: QueryContext) => TReturn;
   readonly tags?: readonly Tag[] | ((args: NoInfer<TArgs>) => readonly Tag[]);
   /** Validates the handler's result before it reaches the cache; its output becomes `data`. */
   readonly schema?: TSchema;
 }
 
 /** A query's data: the schema's output when it has one, otherwise what the handler resolves to. */
-type QueryData<TResult, TSchema> = TSchema extends StandardSchemaV1
+type QueryData<TReturn, TSchema> = TSchema extends StandardSchemaV1
   ? StandardSchemaV1.InferOutput<TSchema>
-  : TResult;
+  : InferHandlerResult<TReturn>;
 
 /** A definition's config with its tags resolved to a function of the args. */
 export interface ResolvedQuery<TArgs, TData> {
@@ -57,8 +61,9 @@ export interface QueryRef<TData> {
 type InferredArgs<TArgs> = unknown extends TArgs ? void : TArgs;
 
 /**
- * Declares a query around any async `handler(args, ctx)`, with the tags it belongs to: a list, or
- * a resolver from the args, `tags: (id) => [taskTags.byId(id)]`.
+ * Declares a query around any `handler(args, ctx)` returning a `Promise` or structural
+ * `Subscribable` (such as an Angular `HttpClient` `Observable`), with the tags it belongs to: a
+ * list, or a resolver from the args, `tags: (id) => [taskTags.byId(id)]`.
  * Takes the config, or a Setup Factory returning it, `defineQuery(() => { const api = inject(Api);
  * return { handler: ... } })`, which may `inject()` services. The factory runs lazily, once per
  * root injector, the first time a component reads the query.
@@ -73,23 +78,21 @@ type InferredArgs<TArgs> = unknown extends TArgs ? void : TArgs;
  */
 export function defineQuery<
   TArgs,
-  TResult,
+  TReturn extends HandlerResult<unknown>,
   TSchema extends StandardSchemaV1 | undefined = undefined,
 >(
-  config: QueryConfig<TArgs, TResult, TSchema> | (() => QueryConfig<TArgs, TResult, TSchema>),
-): QueryDefinition<InferredArgs<TArgs>, QueryData<TResult, TSchema>> {
+  config: QueryConfig<TArgs, TReturn, TSchema> | (() => QueryConfig<TArgs, TReturn, TSchema>),
+): QueryDefinition<InferredArgs<TArgs>, QueryData<TReturn, TSchema>> {
   return {
     setup: () => {
       const { handler, tags = [], schema } = typeof config === 'function' ? config() : config;
       // Safe: functions typed for `unknown` args accept the `undefined` a zero-arg query passes,
-      // and the handler resolves `QueryData`: the schema's output when there is a schema, the
-      // handler's own result otherwise.
+      // and the wrapped handler resolves `QueryData`: the schema's output when there is a schema,
+      // the handler's own result otherwise.
       return {
-        handler: schema
-          ? async (args: TArgs, ctx: QueryContext) => validate(schema, await handler(args, ctx))
-          : handler,
+        handler: wrapHandler(handler, schema),
         tags: typeof tags === 'function' ? tags : () => tags,
-      } as ResolvedQuery<InferredArgs<TArgs>, QueryData<TResult, TSchema>>;
+      } as ResolvedQuery<InferredArgs<TArgs>, QueryData<TReturn, TSchema>>;
     },
   };
 }

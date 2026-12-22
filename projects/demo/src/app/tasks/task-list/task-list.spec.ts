@@ -1,13 +1,15 @@
+import { provideHttpClient, withFetch } from '@angular/common/http';
+import { HttpTestingController, provideHttpClientTesting } from '@angular/common/http/testing';
 import { TestBed } from '@angular/core/testing';
 import { provideRouter } from '@angular/router';
 import { tasks } from '@gyro/mocks';
-import { ApiClient } from '../../api-client';
 import { TaskList } from './task-list';
 
 describe('TaskList', () => {
-  beforeEach(() => TestBed.configureTestingModule({ providers: [provideRouter([])] }));
-
   it('shows a loading state, then the titles of the tasks GET /api/tasks serves', async () => {
+    TestBed.configureTestingModule({
+      providers: [provideRouter([]), provideHttpClient(withFetch())],
+    });
     const fixture = TestBed.createComponent(TaskList);
     fixture.detectChanges();
     expect(fixture.nativeElement.textContent).toContain('Loading tasks');
@@ -22,6 +24,9 @@ describe('TaskList', () => {
   });
 
   it('links each task to its page', async () => {
+    TestBed.configureTestingModule({
+      providers: [provideRouter([]), provideHttpClient(withFetch())],
+    });
     const fixture = TestBed.createComponent(TaskList);
 
     await vi.waitFor(async () => {
@@ -35,16 +40,21 @@ describe('TaskList', () => {
 
   it('shows an error instead of the tasks when GET /api/tasks fails', async () => {
     TestBed.configureTestingModule({
-      providers: [
-        { provide: ApiClient, useValue: { get: async () => Promise.reject(new Error('500')) } },
-      ],
+      providers: [provideRouter([]), provideHttpClient(), provideHttpClientTesting()],
     });
+    const httpTesting = TestBed.inject(HttpTestingController);
     const fixture = TestBed.createComponent(TaskList);
+    fixture.detectChanges();
+
+    httpTesting
+      .expectOne('/api/tasks')
+      .flush('Server error', { status: 500, statusText: 'Internal Server Error' });
 
     await vi.waitFor(async () => {
       await fixture.whenStable();
       expect(fixture.nativeElement.textContent).toContain('Could not load tasks');
     });
     expect(fixture.nativeElement.querySelector('ul')).toBeNull();
+    httpTesting.verify();
   });
 });

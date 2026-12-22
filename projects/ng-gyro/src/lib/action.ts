@@ -1,7 +1,7 @@
 import type { Signal } from '@angular/core';
 import type { CallArgs, CallStatus } from './call-ref';
-import { validate } from './schema-validation';
 import type { StandardSchemaV1 } from './standard-schema';
+import { type HandlerResult, type InferHandlerResult, wrapHandler } from './subscribable';
 
 /** What the engine hands an action handler beside its args. */
 export interface ActionContext {
@@ -13,13 +13,17 @@ export interface ActionContext {
 type InferredArgs<TArgs> = unknown extends TArgs ? void : TArgs;
 
 /** An action's result: the schema's output when it has one, otherwise what the handler resolves to. */
-type ActionData<TResult, TSchema> = TSchema extends StandardSchemaV1
+type ActionData<TReturn, TSchema> = TSchema extends StandardSchemaV1
   ? StandardSchemaV1.InferOutput<TSchema>
-  : TResult;
+  : InferHandlerResult<TReturn>;
 
 /** What a Setup Factory returns, and what `defineAction` takes directly when nothing needs injecting. */
-interface ActionConfig<TArgs, TResult, TSchema extends StandardSchemaV1 | undefined> {
-  readonly handler: (args: TArgs, ctx: ActionContext) => Promise<TResult>;
+interface ActionConfig<
+  TArgs,
+  TReturn extends HandlerResult<unknown>,
+  TSchema extends StandardSchemaV1 | undefined,
+> {
+  readonly handler: (args: TArgs, ctx: ActionContext) => TReturn;
   /** Validates the handler's result before it resolves; its output becomes `lastResult`. */
   readonly schema?: TSchema;
   /** Actions never interact with the cache; use `defineMutation` for tag invalidation. */
@@ -61,7 +65,8 @@ export interface ActionRef<TArgs, TData> {
 }
 
 /**
- * Declares a cache-free one-off action around any async `handler(args, ctx)`.
+ * Declares a cache-free one-off action around any `handler(args, ctx)` returning a `Promise` or
+ * structural `Subscribable` (such as an Angular `HttpClient` `Observable`).
  * Takes the config, or a Setup Factory returning it, `defineAction(() => { const api =
  * inject(Api); return { handler: ... } })`, which may `inject()` services. The factory runs
  * lazily, once per root injector, the first time an action is invoked.
@@ -73,22 +78,20 @@ export interface ActionRef<TArgs, TData> {
  */
 export function defineAction<
   TArgs,
-  TResult,
+  TReturn extends HandlerResult<unknown>,
   TSchema extends StandardSchemaV1 | undefined = undefined,
 >(
-  config: ActionConfig<TArgs, TResult, TSchema> | (() => ActionConfig<TArgs, TResult, TSchema>),
-): ActionDefinition<InferredArgs<TArgs>, ActionData<TResult, TSchema>> {
+  config: ActionConfig<TArgs, TReturn, TSchema> | (() => ActionConfig<TArgs, TReturn, TSchema>),
+): ActionDefinition<InferredArgs<TArgs>, ActionData<TReturn, TSchema>> {
   return {
     setup: () => {
       const { handler, schema } = typeof config === 'function' ? config() : config;
       // Safe: functions typed for `unknown` args accept the `undefined` a zero-arg action passes,
-      // and the handler resolves `ActionData`: the schema's output when there is a schema, the
-      // handler's own result otherwise.
+      // and the wrapped handler resolves `ActionData`: the schema's output when there is a schema,
+      // the handler's own result otherwise.
       return {
-        handler: schema
-          ? async (args: TArgs, ctx: ActionContext) => validate(schema, await handler(args, ctx))
-          : handler,
-      } as ResolvedAction<InferredArgs<TArgs>, ActionData<TResult, TSchema>>;
+        handler: wrapHandler(handler, schema),
+      } as ResolvedAction<InferredArgs<TArgs>, ActionData<TReturn, TSchema>>;
     },
   };
 }

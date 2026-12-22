@@ -10,7 +10,13 @@ import {
   type MutationStatus,
 } from './mutation';
 import { SchemaValidationError } from './schema-validation';
-import { deferred, mountQuery, queuedQuery } from './spec-helpers';
+import {
+  controlledSubscribable,
+  deferred,
+  mountQuery,
+  queuedQuery,
+  syncSubscribable,
+} from './spec-helpers';
 import type { StandardSchemaV1 } from './standard-schema';
 import { defineTag } from './tag';
 
@@ -703,5 +709,113 @@ describe('injectMutation — isolation and SSR', () => {
       error: undefined,
       status: 'idle',
     });
+  });
+});
+
+describe('injectMutation — Subscribable handlers', () => {
+  const tasksTag = defineTag('tasks');
+  const taskByIdTag = defineTag((id: string) => `task:${id}`);
+
+  it('infers args, result, invalidates, and schema output type from a Subscribable handler', () => {
+    const TaskSchema = type({ id: 'string', title: 'string', status: "'open' | 'done'" });
+    const taskSub = controlledSubscribable<Task>().subscribable;
+    const unknownSub = controlledSubscribable<unknown>().subscribable;
+
+    const update = defineMutation({
+      handler: (_input: UpdateTaskInput) => taskSub,
+      invalidates: (input, result) => [tasksTag(), taskByIdTag(input.id), taskByIdTag(result.id)],
+    });
+    const validated = defineMutation({
+      handler: (_input: UpdateTaskInput) => unknownSub,
+      invalidates: (_input, result) => [taskByIdTag(result.id)],
+      schema: TaskSchema,
+    });
+
+    expectTypeOf(update).toEqualTypeOf<MutationDefinition<UpdateTaskInput, Task>>();
+    expectTypeOf(validated).toEqualTypeOf<
+      MutationDefinition<UpdateTaskInput, typeof TaskSchema.infer>
+    >();
+  });
+
+  it('resolves on first next, unsubscribes immediately (async and sync), validates schema, and invalidates tags', async () => {
+    const TaskSchema = type({ id: 'string', title: 'string', status: "'open' | 'done'" });
+    const list = queuedQuery<Task[]>([tasksTag()]);
+    const listHost = mountQuery(list.query);
+    list.calls[0].resolve([]);
+    await vi.waitFor(() => expect(listHost.ref.status()).toBe('success'));
+
+    const ctrl = controlledSubscribable<unknown>();
+    const update = defineMutation({
+      handler: (_input: UpdateTaskInput) => ctrl.subscribable,
+      invalidates: [tasksTag()],
+      schema: TaskSchema,
+    });
+    const { ref } = mountMutation(update);
+
+    const promise = ref.mutateAsync({ id: '1', title: 'Renamed' });
+    expect(ref.isPending()).toBe(true);
+
+    const saved: Task = { id: '1', title: 'Renamed', status: 'done' };
+    ctrl.next(saved);
+    const result = await promise;
+    expect(result).toEqual(saved);
+    expect(ctrl.unsubscribe).toHaveBeenCalledTimes(1);
+    expect(list.handler).toHaveBeenCalledTimes(2);
+
+    // Synchronous emission inside subscribe() also resolves and unsubscribes cleanly.
+    const sync = syncSubscribable(saved);
+    const syncSave = defineMutation({ handler: () => sync.subscribable });
+    const syncHost = mountMutation(syncSave);
+    await expect(syncHost.ref.mutateAsync()).resolves.toEqual(saved);
+    expect(sync.unsubscribe).toHaveBeenCalledTimes(1);
+  });
+
+  it('rejects with Error on empty completion, propagates exact error on error emission, and skips invalidation', async () => {
+    const invalidates = vi.fn(() => [tasksTag()]);
+    const emptyCtrl = controlledSubscribable<Task>();
+    const emptyMut = defineMutation({ handler: () => emptyCtrl.subscribable, invalidates });
+    const { ref: emptyRef } = mountMutation(emptyMut);
+
+    const emptyPromise = emptyRef.mutateAsync();
+    emptyCtrl.complete();
+    await expect(emptyPromise).rejects.toBeInstanceOf(Error);
+    expect(invalidates).not.toHaveBeenCalled();
+
+    const errCtrl = controlledSubscribable<Task>();
+    const errMut = defineMutation({ handler: () => errCtrl.subscribable, invalidates });
+    const { ref: errRef } = mountMutation(errMut);
+    const httpError = { status: 422, detail: 'Invalid' };
+
+    const errPromise = errRef.mutateAsync();
+    errCtrl.error(httpError);
+    await expect(errPromise).rejects.toBe(httpError);
+    expect(errRef.error()).toBe(httpError);
+    expect(invalidates).not.toHaveBeenCalled();
+  });
+
+  it('unsubscribes an in-flight Subscribable on reset() and skips subscribe() when already aborted', async () => {
+    const gyro = TestBed.runInInjectionContext(() => injectGyro());
+
+    const inFlight = controlledSubscribable<Task>();
+    const save = defineMutation({ handler: () => inFlight.subscribable });
+    const { ref } = mountMutation(save);
+
+    const pending = ref.mutateAsync();
+    expect(inFlight.subscribe).toHaveBeenCalledTimes(1);
+
+    gyro.reset();
+    expect(inFlight.unsubscribe).toHaveBeenCalledTimes(1);
+    await expect(pending).rejects.toThrow();
+
+    const abortedCtrl = controlledSubscribable<Task>();
+    const abortedSave = defineMutation({
+      handler: () => {
+        gyro.reset();
+        return abortedCtrl.subscribable;
+      },
+    });
+    const abortedHost = mountMutation(abortedSave);
+    await expect(abortedHost.ref.mutateAsync()).rejects.toThrow();
+    expect(abortedCtrl.subscribe).not.toHaveBeenCalled();
   });
 });

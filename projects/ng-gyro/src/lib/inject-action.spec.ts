@@ -10,7 +10,13 @@ import {
 import { injectAction } from './inject-action';
 import { injectGyro } from './inject-gyro';
 import { SchemaValidationError } from './schema-validation';
-import { deferred, mountQuery, queuedQuery } from './spec-helpers';
+import {
+  controlledSubscribable,
+  deferred,
+  mountQuery,
+  queuedQuery,
+  syncSubscribable,
+} from './spec-helpers';
 import type { StandardSchemaV1 } from './standard-schema';
 import { defineTag } from './tag';
 
@@ -532,5 +538,96 @@ describe('injectAction — isolation and SSR', () => {
       error: undefined,
       status: 'idle',
     });
+  });
+});
+
+describe('injectAction — Subscribable handlers', () => {
+  it('infers args, result, and schema output type from a Subscribable handler', () => {
+    const ExportSchema = type({ url: 'string', bytes: 'number' });
+    const exportSub = controlledSubscribable<ExportResult>().subscribable;
+    const unknownSub = controlledSubscribable<unknown>().subscribable;
+
+    const exportReport = defineAction({
+      handler: (_input: ExportInput) => exportSub,
+    });
+    const validated = defineAction({
+      handler: (_input: ExportInput) => unknownSub,
+      schema: ExportSchema,
+    });
+
+    expectTypeOf(exportReport).toEqualTypeOf<ActionDefinition<ExportInput, ExportResult>>();
+    expectTypeOf(validated).toEqualTypeOf<
+      ActionDefinition<ExportInput, typeof ExportSchema.infer>
+    >();
+  });
+
+  it('resolves on first next, unsubscribes immediately (async and sync), and validates through schema', async () => {
+    const ExportSchema = type({ url: 'string', bytes: 'number' });
+    const ctrl = controlledSubscribable<unknown>();
+    const exportReport = defineAction({
+      handler: (_input: ExportInput) => ctrl.subscribable,
+      schema: ExportSchema,
+    });
+    const { ref } = mountAction(exportReport);
+
+    const promise = ref.runAsync({ format: 'csv' });
+    const payload: ExportResult = { url: '/downloads/report.csv', bytes: 512 };
+    ctrl.next(payload);
+
+    await expect(promise).resolves.toEqual(payload);
+    expect(ctrl.unsubscribe).toHaveBeenCalledTimes(1);
+    expect(ref.lastResult()).toEqual(payload);
+
+    const sync = syncSubscribable(payload);
+    const syncAction = defineAction({ handler: () => sync.subscribable });
+    const syncHost = mountAction(syncAction);
+    await expect(syncHost.ref.runAsync()).resolves.toEqual(payload);
+    expect(sync.unsubscribe).toHaveBeenCalledTimes(1);
+  });
+
+  it('rejects with Error on empty completion and propagates exact error on error emission', async () => {
+    const emptyCtrl = controlledSubscribable<ExportResult>();
+    const emptyAction = defineAction({ handler: () => emptyCtrl.subscribable });
+    const { ref: emptyRef } = mountAction(emptyAction);
+
+    const emptyPromise = emptyRef.runAsync();
+    emptyCtrl.complete();
+    await expect(emptyPromise).rejects.toBeInstanceOf(Error);
+
+    const errCtrl = controlledSubscribable<ExportResult>();
+    const errAction = defineAction({ handler: () => errCtrl.subscribable });
+    const { ref: errRef } = mountAction(errAction);
+    const httpError = { status: 500, detail: 'Export failed' };
+
+    const errPromise = errRef.runAsync();
+    errCtrl.error(httpError);
+    await expect(errPromise).rejects.toBe(httpError);
+    expect(errRef.error()).toBe(httpError);
+  });
+
+  it('unsubscribes an in-flight Subscribable on reset() and skips subscribe() when already aborted', async () => {
+    const gyro = TestBed.runInInjectionContext(() => injectGyro());
+
+    const inFlight = controlledSubscribable<ExportResult>();
+    const runExport = defineAction({ handler: () => inFlight.subscribable });
+    const { ref } = mountAction(runExport);
+
+    const pending = ref.runAsync();
+    expect(inFlight.subscribe).toHaveBeenCalledTimes(1);
+
+    gyro.reset();
+    expect(inFlight.unsubscribe).toHaveBeenCalledTimes(1);
+    await expect(pending).rejects.toThrow();
+
+    const abortedCtrl = controlledSubscribable<ExportResult>();
+    const abortedAction = defineAction({
+      handler: () => {
+        gyro.reset();
+        return abortedCtrl.subscribable;
+      },
+    });
+    const abortedHost = mountAction(abortedAction);
+    await expect(abortedHost.ref.runAsync()).rejects.toThrow();
+    expect(abortedCtrl.subscribe).not.toHaveBeenCalled();
   });
 });
