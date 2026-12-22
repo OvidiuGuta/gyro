@@ -13,7 +13,13 @@ import type { ActionDefinition } from './action';
 import { GYRO_CONFIG } from './config';
 import { ɵGYRO_HANDLER_INTERCEPTOR } from './interceptor';
 import type { MutationDefinition } from './mutation';
-import type { QueryContext, QueryDefinition, QueryStatus, ResolvedQuery } from './query';
+import {
+  normalizePollInterval,
+  type QueryContext,
+  type QueryDefinition,
+  type QueryStatus,
+  type ResolvedQuery,
+} from './query';
 import type { Tag } from './tag';
 
 /** The shared record behind every ref to one definition and args, holding the server's data. */
@@ -27,7 +33,8 @@ export class CacheEntry<TData> {
   readonly isFetching = signal(false);
   /** Set once the entry leaves the cache, so a ref still holding it looks its args up afresh. */
   readonly evicted = signal(false);
-  subscribers = 0;
+  /** Active subscribers mapped to their effective positive finite poll interval, or `undefined` when not polling. */
+  readonly subscribers = new Map<object, number | undefined>();
   /** Set when invalidated while unsubscribed; cleared when the next fetch starts. */
   stale = false;
   /** Collapses invalidations arriving mid-fetch into at most one Trailing Refetch on settlement. */
@@ -138,13 +145,21 @@ export class QueryEngine {
   }
 
   /**
-   * Subscribes to the entry. Fetches unless it already holds fresh data or a fetch is running, so
-   * concurrent subscribers share one request. Never fetches on the server platform.
+   * Subscribes to the entry with an optional per-subscriber `pollIntervalMs` override.
+   * Fetches unless it already holds fresh data or a fetch is running, so concurrent subscribers
+   * share one request. Never fetches on the server platform.
    */
-  subscribe(entry: CacheEntry<unknown>): void {
+  subscribe(
+    entry: CacheEntry<unknown>,
+    subscriber: object,
+    pollIntervalMs?: number | false | undefined,
+  ): void {
     // Untracked: subscribing reads and writes entry signals, and must not leak into a caller's reactive context.
     untracked(() => {
-      entry.subscribers++;
+      entry.subscribers.set(
+        subscriber,
+        resolveSubscriberPollInterval(entry.pollIntervalMs, pollIntervalMs),
+      );
       this.idle.delete(entry);
       if (this.isServer || entry.isFetching()) return;
       if (entry.status() === 'success' && !entry.stale) {
@@ -152,6 +167,25 @@ export class QueryEngine {
         return;
       }
       void this.fetch(entry);
+    });
+  }
+
+  /**
+   * Updates an active subscriber's `pollIntervalMs` override and immediately reschedules polling
+   * using the entry's new shortest active interval.
+   */
+  updatePollInterval(
+    entry: CacheEntry<unknown>,
+    subscriber: object,
+    pollIntervalMs: number | false | undefined,
+  ): void {
+    // Untracked: rescheduling reads entry signals and must not leak into a caller's reactive context.
+    untracked(() => {
+      if (!entry.subscribers.has(subscriber)) return;
+      const next = resolveSubscriberPollInterval(entry.pollIntervalMs, pollIntervalMs);
+      if (entry.subscribers.get(subscriber) === next) return;
+      entry.subscribers.set(subscriber, next);
+      this.schedulePoll(entry);
     });
   }
 
@@ -168,7 +202,7 @@ export class QueryEngine {
         entry.pendingRefetch = true;
         return;
       }
-      if (entry.subscribers > 0) {
+      if (entry.subscribers.size > 0) {
         void this.fetch(entry);
       } else {
         entry.stale = true;
@@ -266,15 +300,21 @@ export class QueryEngine {
   }
 
   /**
-   * Releases one subscription taken by `subscribe`. The last one leaving idles the entry, as
-   * `release` does. A running fetch carries on either way: an evicted entry is out of every
-   * lookup, so its late result lands where nothing reads it.
+   * Releases one subscription taken by `subscribe`. If other subscribers remain, immediately
+   * recalculates the entry's shortest poll interval; the last one leaving stops polling and idles
+   * the entry, as `release` does. A running fetch carries on either way: an evicted entry is out
+   * of every lookup, so its late result lands where nothing reads it.
    */
-  unsubscribe(entry: CacheEntry<unknown>): void {
-    entry.subscribers--;
-    if (entry.subscribers === 0) {
-      this.clearPollTimer(entry);
-    }
+  unsubscribe(entry: CacheEntry<unknown>, subscriber: object): void {
+    // Untracked: rescheduling reads entry signals and must not leak into a caller's reactive context.
+    untracked(() => {
+      if (!entry.subscribers.delete(subscriber)) return;
+      if (entry.subscribers.size === 0) {
+        this.clearPollTimer(entry);
+      } else {
+        this.schedulePoll(entry);
+      }
+    });
     this.release(entry);
   }
 
@@ -286,7 +326,7 @@ export class QueryEngine {
   release(entry: CacheEntry<unknown>): void {
     // Untracked: a caller's effect must not track `evicted`, nor the writes an eviction makes.
     untracked(() => {
-      if (entry.subscribers > 0 || entry.evicted()) return;
+      if (entry.subscribers.size > 0 || entry.evicted()) return;
       this.idle.add(entry);
       for (const oldest of this.idle) {
         if (this.idle.size <= this.maxIdleEntries) break;
@@ -363,7 +403,7 @@ export class QueryEngine {
       if (!entry.evicted()) entry.lastSettledAt = Date.now();
       if (entry.pendingRefetch) {
         entry.pendingRefetch = false;
-        if (entry.subscribers > 0 && !entry.evicted() && !this.isServer) {
+        if (entry.subscribers.size > 0 && !entry.evicted() && !this.isServer) {
           void this.fetch(entry);
         } else {
           entry.stale = true;
@@ -374,6 +414,17 @@ export class QueryEngine {
         this.schedulePoll(entry);
       }
     }
+  }
+
+  /** Returns the shortest active poll interval across all subscribers of `entry`, or `undefined`. */
+  private effectivePollInterval(entry: CacheEntry<unknown>): number | undefined {
+    let shortest: number | undefined;
+    for (const interval of entry.subscribers.values()) {
+      if (interval !== undefined && (shortest === undefined || interval < shortest)) {
+        shortest = interval;
+      }
+    }
+    return shortest;
   }
 
   /** Clears any pending poll timer on `entry`. */
@@ -390,11 +441,11 @@ export class QueryEngine {
    */
   private schedulePoll(entry: CacheEntry<unknown>) {
     this.clearPollTimer(entry);
-    const interval = entry.pollIntervalMs;
+    const interval = this.effectivePollInterval(entry);
     if (
       interval === undefined ||
       this.isServer ||
-      entry.subscribers === 0 ||
+      entry.subscribers.size === 0 ||
       entry.evicted() ||
       entry.isFetching()
     ) {
@@ -414,11 +465,19 @@ export class QueryEngine {
 
   /** Executes a scheduled poll tick, coalescing non-trailing if a fetch is already in flight. */
   private onPollTick(entry: CacheEntry<unknown>) {
-    if (this.isServer || entry.evicted() || entry.subscribers === 0 || entry.isFetching()) {
+    if (this.isServer || entry.evicted() || entry.subscribers.size === 0 || entry.isFetching()) {
       return;
     }
     void this.fetch(entry);
   }
+}
+
+/** Resolves a subscriber's effective poll interval: `undefined` inherits the definition default; `false` or invalid numbers disable. */
+function resolveSubscriberPollInterval(
+  entryDefault: number | undefined,
+  override: number | false | undefined,
+): number | undefined {
+  return override === undefined ? entryDefault : normalizePollInterval(override);
 }
 
 /**

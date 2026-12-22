@@ -1,12 +1,13 @@
-import { Component, PLATFORM_ID } from '@angular/core';
+import { Component, PLATFORM_ID, signal, type Signal } from '@angular/core';
 import { TestBed } from '@angular/core/testing';
 import { type } from 'arktype';
+import { type QueryOptions } from '../public-api';
 import { provideGyro } from './config';
 import { injectGyro } from './inject-gyro';
 import { injectMutation } from './inject-mutation';
-import { injectQuery } from './inject-query';
+import { injectQuery, SKIP } from './inject-query';
 import { defineMutation } from './mutation';
-import { defineQuery } from './query';
+import { defineQuery, type QueryDefinition } from './query';
 import { SchemaValidationError } from './schema-validation';
 import { deferred, mountQuery } from './spec-helpers';
 import { defineTag, type Tag } from './tag';
@@ -389,5 +390,408 @@ describe('defineQuery polling and core fixed-delay lifecycle', () => {
     await vi.advanceTimersByTimeAsync(5000);
     expect(handler).not.toHaveBeenCalled();
     expect(ref.status()).toBe('pending');
+  });
+});
+
+function polledQueuedQueryByArgs<TArgs, TData>(options: { pollIntervalMs?: number } = {}) {
+  const calls: { args: TArgs; call: ReturnType<typeof deferred<TData>> }[] = [];
+  const handler = vi.fn((args: TArgs) => {
+    const call = deferred<TData>();
+    calls.push({ args, call });
+    return call.promise;
+  });
+  const query = defineQuery({
+    handler,
+    pollIntervalMs: options.pollIntervalMs,
+  });
+  return { query, handler, calls };
+}
+
+function mountQueryWithOptions<TData>(def: QueryDefinition<void, TData>, options?: QueryOptions) {
+  @Component({ selector: 'lib-poll-options-host', template: '' })
+  class Host {
+    readonly query = injectQuery(def, options);
+  }
+  const fixture = TestBed.createComponent(Host);
+  fixture.detectChanges();
+  return { fixture, ref: fixture.componentInstance.query };
+}
+
+function mountQueryWithArgsAndOptions<TArgs, TData>(
+  def: QueryDefinition<TArgs, TData>,
+  initial: NoInfer<TArgs> | typeof SKIP,
+  options?: QueryOptions,
+) {
+  const args = signal<TArgs | typeof SKIP>(initial);
+  @Component({ selector: 'lib-poll-args-options-host', template: '' })
+  class Host {
+    readonly query = injectQuery(def, args, options);
+  }
+  const fixture = TestBed.createComponent(Host);
+  fixture.detectChanges();
+  const setArgs = (next: NoInfer<TArgs> | typeof SKIP) => {
+    args.set(next);
+    fixture.detectChanges();
+  };
+  return { fixture, ref: fixture.componentInstance.query, setArgs, args };
+}
+
+describe('injectQuery polling overrides, reactive intervals, and shortest-interval sharing', () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it('exports QueryOptions and infers types for zero-arg, zero-arg with SKIP, and parameterized injectQuery calls with options', async () => {
+    expectTypeOf<QueryOptions['pollIntervalMs']>().toEqualTypeOf<
+      number | false | undefined | (() => number | false | undefined)
+    >();
+
+    const { query: list, calls: listCalls } = polledQueuedQuery<Task[]>({});
+    const { query: byId, calls: byIdCalls } = polledQueuedQueryByArgs<string, Task>({});
+
+    const zeroArgEnabled = signal(false);
+    const taskId = signal<string | typeof SKIP>('1');
+    const interval = signal<number | false | undefined>(500);
+
+    @Component({ selector: 'lib-poll-types-host', template: '' })
+    class Host {
+      readonly all = injectQuery(list, { pollIntervalMs: 1000 });
+      readonly skippedZeroArg = injectQuery(list, () => (zeroArgEnabled() ? undefined : SKIP), {
+        pollIntervalMs: 400,
+      });
+      readonly detail = injectQuery(byId, taskId, { pollIntervalMs: interval });
+    }
+
+    const fixture = TestBed.createComponent(Host);
+    fixture.detectChanges();
+    const host = fixture.componentInstance;
+
+    expectTypeOf(host.all.data).toEqualTypeOf<Signal<Task[] | undefined>>();
+    expectTypeOf(host.skippedZeroArg.data).toEqualTypeOf<Signal<Task[] | undefined>>();
+    expectTypeOf(host.detail.data).toEqualTypeOf<Signal<Task | undefined>>();
+    void (() => {
+      // @ts-expect-error parameterized query requires args before options
+      injectQuery(byId, { pollIntervalMs: 1000 });
+    });
+
+    expect(host.skippedZeroArg.status()).toBe('idle');
+    listCalls[0].resolve([{ id: '1', title: 'v1' }]);
+    byIdCalls[0].call.resolve({ id: '1', title: 't1' });
+    await flushMicrotasks();
+
+    // Enabling the zero-arg SKIP query attaches it with its 400ms interval (shorter than 1000ms).
+    zeroArgEnabled.set(true);
+    fixture.detectChanges();
+    await vi.advanceTimersByTimeAsync(399);
+    expect(listCalls).toHaveLength(1);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(listCalls).toHaveLength(2);
+
+    // Parameterized query polls at 500ms.
+    await vi.advanceTimersByTimeAsync(99);
+    expect(byIdCalls).toHaveLength(1);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(byIdCalls).toHaveLength(2);
+    expect(byIdCalls[1].args).toBe('1');
+  });
+
+  it('enables polling via injectQuery options on both zero-arg and parameterized queries without a defineQuery default', async () => {
+    const zero = polledQueuedQuery<Task[]>({});
+    const param = polledQueuedQueryByArgs<string, Task>({});
+
+    mountQueryWithOptions(zero.query, { pollIntervalMs: 600 });
+    mountQueryWithArgsAndOptions(param.query, 'a', { pollIntervalMs: 800 });
+
+    zero.calls[0].resolve([{ id: '1', title: 'z1' }]);
+    param.calls[0].call.resolve({ id: 'a', title: 'p1' });
+    await flushMicrotasks();
+
+    await vi.advanceTimersByTimeAsync(599);
+    expect(zero.handler).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(zero.handler).toHaveBeenCalledTimes(2);
+
+    await vi.advanceTimersByTimeAsync(199);
+    expect(param.handler).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(param.handler).toHaveBeenCalledTimes(2);
+  });
+
+  it('disables polling with pollIntervalMs: false even when defineQuery sets a default', async () => {
+    const { query, handler, calls } = polledQueuedQuery<Task[]>({ pollIntervalMs: 1000 });
+    const { ref } = mountQueryWithOptions(query, { pollIntervalMs: false });
+
+    expect(handler).toHaveBeenCalledTimes(1);
+    calls[0].resolve([{ id: '1', title: 'v1' }]);
+    await flushMicrotasks();
+    expect(ref.status()).toBe('success');
+
+    expect(vi.getTimerCount()).toBe(0);
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(handler).toHaveBeenCalledTimes(1);
+  });
+
+  it('inherits defineQuery pollIntervalMs when injectQuery passes pollIntervalMs: undefined', async () => {
+    const { query, handler, calls } = polledQueuedQuery<Task[]>({ pollIntervalMs: 1000 });
+    mountQueryWithOptions(query, { pollIntervalMs: undefined });
+
+    calls[0].resolve([{ id: '1', title: 'v1' }]);
+    await flushMicrotasks();
+
+    await vi.advanceTimersByTimeAsync(999);
+    expect(handler).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(handler).toHaveBeenCalledTimes(2);
+  });
+
+  it.each([0, -1, -100, Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY])(
+    'treats non-positive or non-finite pollIntervalMs (%s) at injectQuery as disabled even when defineQuery sets a default',
+    async (invalidInterval) => {
+      const { query, handler, calls } = polledQueuedQuery<Task[]>({ pollIntervalMs: 1000 });
+      mountQueryWithOptions(query, { pollIntervalMs: invalidInterval });
+
+      calls[0].resolve([{ id: '1', title: 'v1' }]);
+      await flushMicrotasks();
+
+      expect(vi.getTimerCount()).toBe(0);
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(handler).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it('reacts live to a signal or getter pollIntervalMs to enable, disable, and change cadence without recreating the component', async () => {
+    const { query, handler, calls } = polledQueuedQuery<Task[]>({ pollIntervalMs: 2000 });
+    const interval = signal<number | false | undefined>(false);
+
+    const { fixture } = mountQueryWithOptions(query, { pollIntervalMs: () => interval() });
+
+    calls[0].resolve([{ id: '1', title: 'v1' }]);
+    await flushMicrotasks();
+    expect(vi.getTimerCount()).toBe(0);
+
+    // Enable at 1000ms after 100ms elapsed -> waits remaining 900ms.
+    await vi.advanceTimersByTimeAsync(100);
+    interval.set(1000);
+    fixture.detectChanges();
+    await vi.advanceTimersByTimeAsync(899);
+    expect(handler).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(handler).toHaveBeenCalledTimes(2);
+    calls[1].resolve([{ id: '1', title: 'v2' }]);
+    await flushMicrotasks();
+
+    // Update to faster 300ms cadence -> polls in 300ms.
+    interval.set(300);
+    fixture.detectChanges();
+    await vi.advanceTimersByTimeAsync(299);
+    expect(handler).toHaveBeenCalledTimes(2);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(handler).toHaveBeenCalledTimes(3);
+    calls[2].resolve([{ id: '1', title: 'v3' }]);
+    await flushMicrotasks();
+
+    // Switch to undefined -> inherits defineQuery default (2000ms).
+    interval.set(undefined);
+    fixture.detectChanges();
+    await vi.advanceTimersByTimeAsync(1999);
+    expect(handler).toHaveBeenCalledTimes(3);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(handler).toHaveBeenCalledTimes(4);
+    calls[3].resolve([{ id: '1', title: 'v4' }]);
+    await flushMicrotasks();
+
+    // Disable with false -> clears timer immediately.
+    interval.set(false);
+    fixture.detectChanges();
+    expect(vi.getTimerCount()).toBe(0);
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(handler).toHaveBeenCalledTimes(4);
+  });
+
+  it('uses the shortest active interval across multiple subscribers sharing a Cache Entry', async () => {
+    const { query, handler, calls } = polledQueuedQuery<Task[]>({ pollIntervalMs: 3000 });
+
+    mountQueryWithOptions(query, { pollIntervalMs: false });
+    mountQueryWithOptions(query, { pollIntervalMs: 1500 });
+    mountQueryWithOptions(query, { pollIntervalMs: 500 });
+
+    expect(handler).toHaveBeenCalledTimes(1);
+    calls[0].resolve([{ id: '1', title: 'v1' }]);
+    await flushMicrotasks();
+
+    await vi.advanceTimersByTimeAsync(499);
+    expect(handler).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(handler).toHaveBeenCalledTimes(2);
+  });
+
+  it('immediately recalculates to the next shortest active interval (or stops polling) when the fastest subscriber unmounts', async () => {
+    const { query, handler, calls } = polledQueuedQuery<Task[]>({});
+
+    const slow = mountQueryWithOptions(query, { pollIntervalMs: 2000 });
+    const fast = mountQueryWithOptions(query, { pollIntervalMs: 500 });
+
+    calls[0].resolve([{ id: '1', title: 'v1' }]);
+    await flushMicrotasks();
+
+    // At t=300, fast subscriber unmounts -> recalculates to slow (2000ms, remaining 1700ms).
+    await vi.advanceTimersByTimeAsync(300);
+    fast.fixture.destroy();
+
+    await vi.advanceTimersByTimeAsync(1699);
+    expect(handler).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(handler).toHaveBeenCalledTimes(2);
+    calls[1].resolve([{ id: '1', title: 'v2' }]);
+    await flushMicrotasks();
+
+    // Mount a non-polling subscriber and destroy slow -> polling stops immediately.
+    mountQueryWithOptions(query, { pollIntervalMs: false });
+    slow.fixture.destroy();
+    expect(vi.getTimerCount()).toBe(0);
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(handler).toHaveBeenCalledTimes(2);
+  });
+
+  it('immediately recalculates the entry interval when the fastest subscriber switches args or moves to SKIP', async () => {
+    const { query, calls } = polledQueuedQueryByArgs<string, Task>({});
+
+    mountQueryWithArgsAndOptions(query, '1', { pollIntervalMs: 2000 });
+    const fast = mountQueryWithArgsAndOptions(query, '1', { pollIntervalMs: 500 });
+
+    expect(calls).toHaveLength(1);
+    calls[0].call.resolve({ id: '1', title: 'v1' });
+    await flushMicrotasks();
+
+    // At t=300, fast switches from '1' to '2' -> entry '1' falls back to 2000ms (remaining 1700ms).
+    await vi.advanceTimersByTimeAsync(300);
+    fast.setArgs('2');
+    expect(calls).toHaveLength(2);
+    expect(calls[1].args).toBe('2');
+    calls[1].call.resolve({ id: '2', title: 't2' });
+    await flushMicrotasks();
+
+    // Entry '2' polls at 500ms (at t=800); entry '1' does NOT poll at t=500.
+    await vi.advanceTimersByTimeAsync(500);
+    expect(calls.filter((c) => c.args === '1')).toHaveLength(1);
+    expect(calls.filter((c) => c.args === '2')).toHaveLength(2);
+    calls[2].call.resolve({ id: '2', title: 't2-v2' });
+    await flushMicrotasks();
+
+    // Fast moves to SKIP -> entry '2' has no subscribers and stops polling; entry '1' still polls at t=2000.
+    fast.setArgs(SKIP);
+    await vi.advanceTimersByTimeAsync(1199);
+    expect(calls.filter((c) => c.args === '1')).toHaveLength(1);
+    expect(calls.filter((c) => c.args === '2')).toHaveLength(2);
+
+    await vi.advanceTimersByTimeAsync(1);
+    expect(calls.filter((c) => c.args === '1')).toHaveLength(2);
+    expect(calls.filter((c) => c.args === '2')).toHaveLength(2);
+  });
+
+  it('immediately recalculates the entry interval when the fastest subscriber slows or disables its reactive pollIntervalMs', async () => {
+    const { query, handler, calls } = polledQueuedQuery<Task[]>({});
+    const fastInterval = signal<number | false>(500);
+
+    mountQueryWithOptions(query, { pollIntervalMs: 2000 });
+    const fast = mountQueryWithOptions(query, { pollIntervalMs: fastInterval });
+
+    calls[0].resolve([{ id: '1', title: 'v1' }]);
+    await flushMicrotasks();
+
+    // At t=300, fast slows to 3000ms -> 2000ms becomes shortest (remaining 1700ms).
+    await vi.advanceTimersByTimeAsync(300);
+    fastInterval.set(3000);
+    fast.fixture.detectChanges();
+
+    await vi.advanceTimersByTimeAsync(1699);
+    expect(handler).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(handler).toHaveBeenCalledTimes(2);
+    calls[1].resolve([{ id: '1', title: 'v2' }]);
+    await flushMicrotasks();
+
+    // Fast sets to 400ms then disables at t=200 -> 2000ms remains active (remaining 1800ms).
+    fastInterval.set(400);
+    fast.fixture.detectChanges();
+    await vi.advanceTimersByTimeAsync(200);
+    fastInterval.set(false);
+    fast.fixture.detectChanges();
+
+    await vi.advanceTimersByTimeAsync(1799);
+    expect(handler).toHaveBeenCalledTimes(2);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(handler).toHaveBeenCalledTimes(3);
+  });
+
+  it('schedules a remaining-time tick when joining a warm entry with polling enabled and not yet overdue', async () => {
+    const { query, handler, calls } = polledQueuedQuery<Task[]>({});
+
+    // Non-polling subscriber warms the entry at t=0.
+    mountQuery(query);
+    calls[0].resolve([{ id: '1', title: 'v1' }]);
+    await flushMicrotasks();
+
+    // At t=600, a subscriber with 1000ms polling joins -> remaining = 400ms.
+    await vi.advanceTimersByTimeAsync(600);
+    mountQueryWithOptions(query, { pollIntervalMs: 1000 });
+    expect(handler).toHaveBeenCalledTimes(1);
+
+    await vi.advanceTimersByTimeAsync(399);
+    expect(handler).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(handler).toHaveBeenCalledTimes(2);
+  });
+
+  it('refetches immediately when joining a warm entry with polling enabled and already overdue', async () => {
+    const { query, handler, calls } = polledQueuedQuery<Task[]>({});
+
+    // Non-polling subscriber warms the entry at t=0.
+    mountQuery(query);
+    calls[0].resolve([{ id: '1', title: 'v1' }]);
+    await flushMicrotasks();
+
+    // At t=1200, a subscriber with 1000ms polling joins -> remaining = -200 <= 0 -> immediate refetch.
+    await vi.advanceTimersByTimeAsync(1200);
+    mountQueryWithOptions(query, { pollIntervalMs: 1000 });
+    expect(handler).toHaveBeenCalledTimes(2);
+  });
+
+  it('waits only the remaining time when shortening the active interval before overdue, and refetches immediately when shortening makes it overdue', async () => {
+    const { query, handler, calls } = polledQueuedQuery<Task[]>({});
+    const interval = signal<number>(2000);
+
+    const { fixture } = mountQueryWithOptions(query, { pollIntervalMs: interval });
+
+    calls[0].resolve([{ id: '1', title: 'v1' }]);
+    await flushMicrotasks();
+
+    // At t=600, shorten 2000ms -> 1000ms -> remaining = 400ms.
+    await vi.advanceTimersByTimeAsync(600);
+    interval.set(1000);
+    fixture.detectChanges();
+    expect(handler).toHaveBeenCalledTimes(1);
+
+    await vi.advanceTimersByTimeAsync(399);
+    expect(handler).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(handler).toHaveBeenCalledTimes(2);
+
+    calls[1].resolve([{ id: '1', title: 'v2' }]);
+    await flushMicrotasks();
+
+    // Reset interval to 2000ms, wait 1200ms, then shorten to 1000ms -> remaining = -200 <= 0 -> immediate refetch.
+    interval.set(2000);
+    fixture.detectChanges();
+    await vi.advanceTimersByTimeAsync(1200);
+    expect(handler).toHaveBeenCalledTimes(2);
+
+    interval.set(1000);
+    fixture.detectChanges();
+    expect(handler).toHaveBeenCalledTimes(3);
   });
 });
