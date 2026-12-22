@@ -1,5 +1,7 @@
 # Change channels
 
+**Status:** ready-for-review
+
 Transport-agnostic, root-registered Change Channels in core `ng-gyro` with subscriber-gated lifecycle, fixed-window coalesced tag invalidation, built-in reconnect catch-up, race-safe direct cache writes (`setQueryData`), strict `ng-gyro/testing` channel faking, and real SSE/WS proof in the demo and Playwright against MSW.
 
 ## Decisions
