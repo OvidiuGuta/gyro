@@ -24,17 +24,109 @@ type AnyDefinition<TArgs, TData> =
   | MutationDefinition<TArgs, TData>
   | ActionDefinition<TArgs, TData>;
 
+/** Context handed to fake stub handlers and error factories. */
+interface StubContext {
+  readonly signal: AbortSignal;
+}
+
+/** Excludes function types so mismatched error factories cannot fall back to the static-value overload. */
+type NonFunction<T> = T extends (...args: never[]) => unknown ? never : T;
+
+/** Internal executor invoked by `TestingInterceptor` for a declaratively stubbed definition. */
+type StubExecutor = (args: unknown, ctx: StubContext) => Promise<unknown>;
+
+/** A declarative stub entry created by `stub()` or `stubError()` for `provideGyroTesting()`. */
+export interface GyroStub {
+  readonly def: object;
+  readonly execute: StubExecutor;
+}
+
 interface PendingEntry {
   readonly def: object;
   readonly call: TestCall<unknown, unknown>;
 }
 
-/** Internal `ɵGyroHandlerInterceptor` capturing every unstubbed call as a pending `TestCall`. */
-@Injectable()
+function createValueExecutor(valueOrHandler: unknown): StubExecutor {
+  return (args, ctx) => {
+    if (typeof valueOrHandler !== 'function') {
+      return Promise.resolve(valueOrHandler);
+    }
+    try {
+      // Safe: callers pass a fake handler typed to match `def`'s `(args, ctx)` signature.
+      return Promise.resolve(
+        (valueOrHandler as (args: unknown, ctx: StubContext) => unknown)(args, ctx),
+      );
+    } catch (err) {
+      return Promise.reject(err);
+    }
+  };
+}
+
+function createErrorExecutor(error: unknown): StubExecutor {
+  return (args, ctx) => {
+    if (typeof error !== 'function') {
+      return Promise.reject(error);
+    }
+    try {
+      // Safe: callers pass an error factory typed to match `def`'s `(args, ctx)` signature.
+      return Promise.reject((error as (args: unknown, ctx: StubContext) => unknown)(args, ctx));
+    } catch (err) {
+      return Promise.reject(err);
+    }
+  };
+}
+
+/**
+ * Creates a declarative stub for `def` resolving with a static value or fake handler result.
+ * Pass to `provideGyroTesting(...stubs)`.
+ */
+export function stub<TData>(
+  def: AnyDefinition<void, TData>,
+  valueOrHandler: NoInfer<TData> | (() => NoInfer<TData> | Promise<NoInfer<TData>>),
+): GyroStub;
+export function stub<TArgs, TData>(
+  def: AnyDefinition<TArgs, TData>,
+  valueOrHandler:
+    | NoInfer<TData>
+    | ((args: NoInfer<TArgs>, ctx: StubContext) => NoInfer<TData> | Promise<NoInfer<TData>>),
+): GyroStub;
+export function stub(def: object, valueOrHandler: unknown): GyroStub {
+  return { def, execute: createValueExecutor(valueOrHandler) };
+}
+
+/**
+ * Creates a declarative error stub for `def` rejecting with `error` or the value returned by an error factory.
+ * Pass to `provideGyroTesting(...stubs)`.
+ */
+export function stubError<TData>(def: AnyDefinition<void, TData>, error: () => unknown): GyroStub;
+export function stubError<TArgs, TData>(
+  def: AnyDefinition<TArgs, TData>,
+  error: (args: NoInfer<TArgs>, ctx: StubContext) => unknown,
+): GyroStub;
+export function stubError<TArgs, TData, TError>(
+  def: AnyDefinition<TArgs, TData>,
+  error: NonFunction<TError>,
+): GyroStub;
+export function stubError(def: object, error: unknown): GyroStub {
+  return { def, execute: createErrorExecutor(error) };
+}
+
+/** Internal `ɵGyroHandlerInterceptor` serving declarative stubs and capturing unstubbed calls as pending. */
 class TestingInterceptor implements ɵGyroHandlerInterceptor {
+  readonly stubs = new Map<object, StubExecutor>();
   readonly pending: PendingEntry[] = [];
 
-  execute(def: object, args: unknown, ctx: { readonly signal: AbortSignal }): Promise<unknown> {
+  constructor(initialStubs: readonly GyroStub[] = []) {
+    for (const entry of initialStubs) {
+      this.stubs.set(entry.def, entry.execute);
+    }
+  }
+
+  execute(def: object, args: unknown, ctx: StubContext): Promise<unknown> {
+    const stubExecute = this.stubs.get(def);
+    if (stubExecute !== undefined) {
+      return stubExecute(args, ctx);
+    }
     const { call, promise } = createTestCall<unknown, unknown>(args, ctx.signal);
     this.pending.push({ def, call });
     return promise;
@@ -60,6 +152,40 @@ function matchesEntry<TArgs>(
 @Injectable()
 export class GyroTestingController {
   private readonly interceptor = inject(TestingInterceptor);
+
+  /** Registers or replaces a declarative stub for `def` at runtime. */
+  stub<TData>(
+    def: AnyDefinition<void, TData>,
+    valueOrHandler: NoInfer<TData> | (() => NoInfer<TData> | Promise<NoInfer<TData>>),
+  ): void;
+  stub<TArgs, TData>(
+    def: AnyDefinition<TArgs, TData>,
+    valueOrHandler:
+      | NoInfer<TData>
+      | ((args: NoInfer<TArgs>, ctx: StubContext) => NoInfer<TData> | Promise<NoInfer<TData>>),
+  ): void;
+  stub(def: object, valueOrHandler: unknown): void {
+    this.interceptor.stubs.set(def, createValueExecutor(valueOrHandler));
+  }
+
+  /** Registers or replaces a declarative error stub for `def` at runtime. */
+  stubError<TData>(def: AnyDefinition<void, TData>, error: () => unknown): void;
+  stubError<TArgs, TData>(
+    def: AnyDefinition<TArgs, TData>,
+    error: (args: NoInfer<TArgs>, ctx: StubContext) => unknown,
+  ): void;
+  stubError<TArgs, TData, TError>(
+    def: AnyDefinition<TArgs, TData>,
+    error: NonFunction<TError>,
+  ): void;
+  stubError(def: object, error: unknown): void {
+    this.interceptor.stubs.set(def, createErrorExecutor(error));
+  }
+
+  /** Removes any declarative stub for `def` so subsequent calls are captured as pending. */
+  clearStub<TArgs, TData>(def: AnyDefinition<TArgs, TData>): void {
+    this.interceptor.stubs.delete(def);
+  }
 
   /**
    * Drains and returns the single pending call matching `def` (and optional `match`).
@@ -133,10 +259,10 @@ export class GyroTestingController {
   }
 }
 
-/** Enables Gyro handler interception for the active `TestBed` root injector. */
-export function provideGyroTesting(): EnvironmentProviders {
+/** Enables Gyro handler interception for the active `TestBed` root injector, with optional initial stubs. */
+export function provideGyroTesting(...stubs: readonly GyroStub[]): EnvironmentProviders {
   return makeEnvironmentProviders([
-    TestingInterceptor,
+    { provide: TestingInterceptor, useFactory: () => new TestingInterceptor(stubs) },
     { provide: ɵGYRO_HANDLER_INTERCEPTOR, useExisting: TestingInterceptor },
     GyroTestingController,
   ]);

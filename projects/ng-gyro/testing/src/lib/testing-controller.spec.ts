@@ -15,6 +15,9 @@ import {
 import {
   GyroTestingController,
   provideGyroTesting,
+  stub,
+  stubError,
+  type GyroStub,
   type MatchPredicate,
   type TestCall,
 } from '../public-api';
@@ -492,6 +495,386 @@ describe('provideGyroTesting & GyroTestingController', () => {
       expect(fixture.componentInstance.q.isLoading()).toBe(true);
       controller.expectOne(sharedQuery);
       controller.verify();
+    });
+  });
+
+  describe('declarative stubs', () => {
+    it('serves initial stub() and stubError() entries from provideGyroTesting() across queries, mutations, and actions', async () => {
+      const realHandler = vi.fn(() => Promise.reject(new Error('real handler must not run')));
+
+      const list = defineQuery({ handler: (): Promise<Item[]> => realHandler() });
+      const rename = defineMutation({
+        handler: (_args: { id: string; name: string }): Promise<Item> => realHandler(),
+      });
+      const exportAll = defineAction({ handler: (): Promise<number> => realHandler() });
+      const failingQuery = defineQuery({ handler: (): Promise<string> => realHandler() });
+      const failingMutation = defineMutation({
+        handler: (_id: string): Promise<void> => realHandler(),
+      });
+      const failingAction = defineAction({ handler: (): Promise<void> => realHandler() });
+
+      const queryErr = new Error('query failed');
+      const mutationErr = { status: 409, reason: 'conflict' };
+      const actionErr = new Error('action failed');
+
+      const initialStubs: readonly GyroStub[] = [
+        stub(list, [{ id: '1', name: 'Alpha' }]),
+        stub(rename, ({ id, name }) => ({ id, name })),
+        stub(exportAll, 3),
+        stubError(failingQuery, queryErr),
+        stubError(failingMutation, mutationErr),
+        stubError(failingAction, actionErr),
+      ];
+
+      TestBed.configureTestingModule({ providers: [provideGyroTesting(...initialStubs)] });
+      const controller = TestBed.inject(GyroTestingController);
+
+      @Component({ selector: 'lib-initial-stubs-host', template: '' })
+      class Host {
+        readonly items = injectQuery(list);
+        readonly failing = injectQuery(failingQuery);
+        readonly rename = injectMutation(rename);
+        readonly failingMut = injectMutation(failingMutation);
+        readonly exportAll = injectAction(exportAll);
+        readonly failingAct = injectAction(failingAction);
+      }
+
+      const fixture = TestBed.createComponent(Host);
+      fixture.detectChanges();
+      const host = fixture.componentInstance;
+
+      await vi.waitFor(() => expect(host.items.data()).toEqual([{ id: '1', name: 'Alpha' }]));
+      await vi.waitFor(() => expect(host.failing.error()).toBe(queryErr));
+
+      await expect(host.rename.mutateAsync({ id: '1', name: 'Beta' })).resolves.toEqual({
+        id: '1',
+        name: 'Beta',
+      });
+      await expect(host.failingMut.mutateAsync('1')).rejects.toBe(mutationErr);
+
+      await expect(host.exportAll.runAsync()).resolves.toBe(3);
+      await expect(host.failingAct.runAsync()).rejects.toBe(actionErr);
+
+      expect(realHandler).not.toHaveBeenCalled();
+      controller.expectNone(list);
+      controller.expectNone(rename);
+      controller.expectNone(exportAll);
+      controller.verify();
+    });
+
+    it('infers TArgs and TData in stub() for static values, sync/async handlers, and zero-arg overloads', async () => {
+      const list = defineQuery({ handler: (): Promise<Item[]> => Promise.resolve([]) });
+      const byId = defineQuery({
+        handler: (_id: string): Promise<Item> => Promise.resolve({ id: '', name: '' }),
+      });
+      const rename = defineMutation({
+        handler: (_args: { id: string; name: string }): Promise<Item> =>
+          Promise.resolve({ id: '', name: '' }),
+      });
+      const ping = defineAction({ handler: (): Promise<boolean> => Promise.resolve(false) });
+
+      const seenSignals: AbortSignal[] = [];
+
+      const listStub = stub(list, () => [{ id: '1', name: 'FromZeroArgFn' }]);
+      const byIdStub = stub(byId, async (id, ctx) => {
+        expectTypeOf(id).toEqualTypeOf<string>();
+        expectTypeOf(ctx).toEqualTypeOf<{ readonly signal: AbortSignal }>();
+        seenSignals.push(ctx.signal);
+        return { id, name: `Item ${id}` };
+      });
+      const renameStub = stub(rename, (args, ctx) => {
+        expectTypeOf(args).toEqualTypeOf<{ id: string; name: string }>();
+        expectTypeOf(ctx).toEqualTypeOf<{ readonly signal: AbortSignal }>();
+        seenSignals.push(ctx.signal);
+        return Promise.resolve({ id: args.id, name: args.name.toUpperCase() });
+      });
+      const pingStub = stub(ping, async () => true);
+
+      // Type-level negative checks: mismatched static values, return types, or arg types fail tsc.
+      if (false as boolean) {
+        // @ts-expect-error static value must match Item[]
+        stub(list, 'not-an-array');
+        // @ts-expect-error zero-arg handler return must match Item[] | Promise<Item[]>
+        stub(list, () => 123);
+        // @ts-expect-error handler arg type must match string
+        stub(byId, (id: number) => ({ id: String(id), name: '' }));
+        // @ts-expect-error handler return must match Item | Promise<Item>
+        stub(byId, (id) => id);
+      }
+
+      TestBed.configureTestingModule({
+        providers: [provideGyroTesting(listStub, byIdStub, renameStub, pingStub)],
+      });
+      const controller = TestBed.inject(GyroTestingController);
+
+      @Component({ selector: 'lib-stub-inference-host', template: '' })
+      class Host {
+        readonly list = injectQuery(list);
+        readonly detail = injectQuery(byId, () => '42');
+        readonly rename = injectMutation(rename);
+        readonly ping = injectAction(ping);
+      }
+
+      const fixture = TestBed.createComponent(Host);
+      fixture.detectChanges();
+      const host = fixture.componentInstance;
+
+      await vi.waitFor(() =>
+        expect(host.list.data()).toEqual([{ id: '1', name: 'FromZeroArgFn' }]),
+      );
+      await vi.waitFor(() => expect(host.detail.data()).toEqual({ id: '42', name: 'Item 42' }));
+      await expect(host.rename.mutateAsync({ id: '42', name: 'updated' })).resolves.toEqual({
+        id: '42',
+        name: 'UPDATED',
+      });
+      await expect(host.ping.runAsync()).resolves.toBe(true);
+
+      expect(seenSignals).toHaveLength(2);
+      expect(seenSignals.every((s) => s instanceof AbortSignal)).toBe(true);
+      controller.verify();
+    });
+
+    it('turns a synchronous throw inside a stub() handler into a rejected call', async () => {
+      const boom = new Error('sync boom');
+      const list = defineQuery({ handler: (): Promise<Item[]> => Promise.resolve([]) });
+
+      TestBed.configureTestingModule({
+        providers: [
+          provideGyroTesting(
+            stub(list, () => {
+              throw boom;
+            }),
+          ),
+        ],
+      });
+      const controller = TestBed.inject(GyroTestingController);
+
+      @Component({ selector: 'lib-stub-sync-throw-host', template: '' })
+      class Host {
+        readonly list = injectQuery(list);
+      }
+
+      const fixture = TestBed.createComponent(Host);
+      fixture.detectChanges();
+
+      await vi.waitFor(() => expect(fixture.componentInstance.list.error()).toBe(boom));
+      expect(fixture.componentInstance.list.status()).toBe('error');
+      controller.verify();
+    });
+
+    it('supports error factory functions in stubError() with inferred args and ctx', async () => {
+      const list = defineQuery({ handler: (): Promise<Item[]> => Promise.resolve([]) });
+      const byId = defineQuery({
+        handler: (_id: string): Promise<Item> => Promise.resolve({ id: '', name: '' }),
+      });
+
+      const seenSignals: AbortSignal[] = [];
+
+      if (false as boolean) {
+        // @ts-expect-error error factory arg type must match string
+        stubError(byId, (id: number) => new Error(String(id)));
+      }
+
+      TestBed.configureTestingModule({
+        providers: [
+          provideGyroTesting(
+            stubError(list, () => new Error('zero-arg factory error')),
+            stubError(byId, (id, ctx) => {
+              expectTypeOf(id).toEqualTypeOf<string>();
+              expectTypeOf(ctx).toEqualTypeOf<{ readonly signal: AbortSignal }>();
+              seenSignals.push(ctx.signal);
+              return new Error(`missing:${id}`);
+            }),
+          ),
+        ],
+      });
+      const controller = TestBed.inject(GyroTestingController);
+
+      @Component({ selector: 'lib-stub-error-factory-host', template: '' })
+      class Host {
+        readonly list = injectQuery(list);
+        readonly detail = injectQuery(byId, () => '99');
+      }
+
+      const fixture = TestBed.createComponent(Host);
+      fixture.detectChanges();
+      const host = fixture.componentInstance;
+
+      await vi.waitFor(() =>
+        expect(host.list.error()).toEqual(new Error('zero-arg factory error')),
+      );
+      await vi.waitFor(() => expect(host.detail.error()).toEqual(new Error('missing:99')));
+      expect(seenSignals).toHaveLength(1);
+      expect(seenSignals[0]).toBeInstanceOf(AbortSignal);
+      controller.verify();
+    });
+
+    it('bypasses Standard Schema validation and triggers real invalidates tag refetches for stubbed calls', async () => {
+      const StringToNumber = type('string.numeric.parse');
+
+      let serverCount = 10;
+      const countQuery = defineQuery({
+        handler: (): Promise<unknown> => Promise.reject(new Error('real handler must not run')),
+        tags: [itemTags.all()],
+        schema: StringToNumber,
+      });
+      const bump = defineMutation({
+        handler: (_delta: number): Promise<unknown> =>
+          Promise.reject(new Error('real handler must not run')),
+        invalidates: [itemTags.all()],
+        schema: StringToNumber,
+      });
+
+      TestBed.configureTestingModule({
+        providers: [
+          provideGyroTesting(
+            stub(countQuery, () => serverCount),
+            stub(bump, (delta) => {
+              serverCount += delta;
+              return serverCount;
+            }),
+          ),
+        ],
+      });
+      const controller = TestBed.inject(GyroTestingController);
+
+      @Component({ selector: 'lib-stub-schema-inv-host', template: '' })
+      class Host {
+        readonly count = injectQuery(countQuery);
+        readonly bump = injectMutation(bump);
+      }
+
+      const fixture = TestBed.createComponent(Host);
+      fixture.detectChanges();
+      const host = fixture.componentInstance;
+
+      // Passing `number` (TData output) bypasses StringToNumber schema validation.
+      await vi.waitFor(() => expect(host.count.data()).toBe(10));
+
+      // Stubbed mutation resolves without queuing and invalidates `countQuery` via real `invalidates`.
+      await expect(host.bump.mutateAsync(5)).resolves.toBe(15);
+      await vi.waitFor(() => expect(host.count.data()).toBe(15));
+
+      controller.expectNone(countQuery);
+      controller.expectNone(bump);
+      controller.verify();
+    });
+
+    it('adds and replaces stubs at runtime via controller.stub() and controller.stubError()', async () => {
+      const list = defineQuery({
+        handler: (): Promise<Item[]> => Promise.reject(new Error('real handler must not run')),
+        tags: [itemTags.all()],
+      });
+      const update = defineMutation({
+        handler: (_args: { id: string; name: string }): Promise<Item> =>
+          Promise.reject(new Error('real handler must not run')),
+        invalidates: [itemTags.all()],
+      });
+
+      TestBed.configureTestingModule({
+        providers: [
+          provideGyroTesting(
+            stub(list, [{ id: '1', name: 'Initial' }]),
+            stub(update, ({ id, name }) => ({ id, name })),
+          ),
+        ],
+      });
+      const controller = TestBed.inject(GyroTestingController);
+
+      @Component({ selector: 'lib-runtime-stub-host', template: '' })
+      class Host {
+        readonly list = injectQuery(list);
+        readonly update = injectMutation(update);
+      }
+
+      const fixture = TestBed.createComponent(Host);
+      fixture.detectChanges();
+      const host = fixture.componentInstance;
+
+      await vi.waitFor(() => expect(host.list.data()).toEqual([{ id: '1', name: 'Initial' }]));
+
+      // Replace stub before mutation so the post-mutation refetch returns updated data.
+      controller.stub(list, [{ id: '1', name: 'Updated' }]);
+      await host.update.mutateAsync({ id: '1', name: 'Updated' });
+      await vi.waitFor(() => expect(host.list.data()).toEqual([{ id: '1', name: 'Updated' }]));
+
+      // Replace with an error stub at runtime.
+      const offline = new Error('offline');
+      controller.stubError(list, offline);
+      host.list.invalidate();
+      await vi.waitFor(() => expect(host.list.error()).toBe(offline));
+      expect(host.list.status()).toBe('error');
+
+      // Replace error stub with a fake handler returning recovered data.
+      controller.stub(list, () => [{ id: '1', name: 'Recovered' }]);
+      host.list.invalidate();
+      await vi.waitFor(() => expect(host.list.data()).toEqual([{ id: '1', name: 'Recovered' }]));
+      expect(host.list.status()).toBe('success');
+
+      controller.verify();
+    });
+
+    it('removes a declarative stub via controller.clearStub() so subsequent calls are captured as pending', async () => {
+      const list = defineQuery({
+        handler: (): Promise<Item[]> => Promise.reject(new Error('real handler must not run')),
+      });
+
+      TestBed.configureTestingModule({
+        providers: [provideGyroTesting(stub(list, [{ id: '1', name: 'Stubbed' }]))],
+      });
+      const controller = TestBed.inject(GyroTestingController);
+
+      @Component({ selector: 'lib-clear-stub-host', template: '' })
+      class Host {
+        readonly list = injectQuery(list);
+      }
+
+      const fixture = TestBed.createComponent(Host);
+      fixture.detectChanges();
+      const host = fixture.componentInstance;
+
+      await vi.waitFor(() => expect(host.list.data()).toEqual([{ id: '1', name: 'Stubbed' }]));
+      controller.verify();
+
+      // Clear the stub and trigger a refetch — it must now queue as a pending call.
+      controller.clearStub(list);
+      host.list.invalidate();
+
+      expect(host.list.isFetching()).toBe(true);
+      const pendingCall = controller.expectOne(list);
+      pendingCall.flush([{ id: '1', name: 'Flushed' }]);
+      await vi.waitFor(() => expect(host.list.data()).toEqual([{ id: '1', name: 'Flushed' }]));
+
+      // Clearing an already-unstubbed definition is a safe no-op.
+      expect(() => controller.clearStub(list)).not.toThrow();
+      controller.verify();
+    });
+
+    it('isolates runtime stub mutations when provideGyroTesting(...stubs) is reused across TestBeds', async () => {
+      const sharedQuery = defineQuery({
+        handler: (): Promise<string> => Promise.reject(new Error('real handler must not run')),
+      });
+      const sharedProviders = [provideGyroTesting(stub(sharedQuery, 'initial'))];
+
+      @Component({ selector: 'lib-stub-iso-host', template: '' })
+      class StubIsoHost {
+        readonly q = injectQuery(sharedQuery);
+      }
+
+      // First TestBed overrides the stub
+      TestBed.configureTestingModule({ providers: sharedProviders });
+      const controller1 = TestBed.inject(GyroTestingController);
+      controller1.stub(sharedQuery, 'mutated');
+      const fixture1 = TestBed.createComponent(StubIsoHost);
+      fixture1.detectChanges();
+      await vi.waitFor(() => expect(fixture1.componentInstance.q.data()).toBe('mutated'));
+
+      // Reset TestBed and reuse the same providers array
+      TestBed.resetTestingModule();
+      TestBed.configureTestingModule({ providers: sharedProviders });
+      const fixture2 = TestBed.createComponent(StubIsoHost);
+      fixture2.detectChanges();
+      await vi.waitFor(() => expect(fixture2.componentInstance.q.data()).toBe('initial'));
     });
   });
 });
