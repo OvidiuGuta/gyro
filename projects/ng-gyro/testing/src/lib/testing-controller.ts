@@ -6,13 +6,16 @@ import {
 } from '@angular/core';
 import {
   ɵcanonicalArgsKey,
+  ɵGYRO_CHANNEL_INTERCEPTOR,
   ɵGYRO_HANDLER_INTERCEPTOR,
   type ActionDefinition,
+  type ChannelDefinition,
   type MutationDefinition,
   type QueryDefinition,
   type ɵGyroHandlerInterceptor,
 } from 'ng-gyro';
 import { createTestCall, type MatchPredicate, type TestCall } from './test-call';
+import { TestingChannelInterceptor, type TestChannel } from './test-channel';
 
 /** Any Gyro query, mutation, or action definition. */
 type AnyDefinition<TArgs, TData> =
@@ -144,10 +147,11 @@ function matchesEntry<TArgs>(
   return ɵcanonicalArgsKey(entry.call.args) === ɵcanonicalArgsKey(matcher);
 }
 
-/** Controls intercepted Gyro calls in `TestBed` tests. */
+/** Controls intercepted Gyro calls and Change Channels in `TestBed` tests. */
 @Injectable()
 export class GyroTestingController {
   private readonly interceptor = inject(TestingInterceptor);
+  private readonly channelInterceptor = inject(TestingChannelInterceptor);
 
   /** Registers or replaces a declarative stub for `def` at runtime. */
   stub<TData>(
@@ -228,6 +232,14 @@ export class GyroTestingController {
     }
   }
 
+  /**
+   * Returns strict test controls for a Change Channel registered via `provideGyro({ channels })`.
+   * Throws immediately if `def` is not registered.
+   */
+  channel<TEvent>(def: ChannelDefinition<TEvent>): TestChannel<TEvent> {
+    return this.channelInterceptor.channel(def);
+  }
+
   /** Throws if any unmatched pending call remains in the queue. */
   verify(): void {
     const remaining = this.interceptor.pending.length;
@@ -255,11 +267,13 @@ export class GyroTestingController {
   }
 }
 
-/** Enables Gyro handler interception for the active `TestBed` root injector, with optional initial stubs. */
+/** Enables Gyro handler and Change Channel interception for the active `TestBed` root injector, with optional initial stubs. */
 export function provideGyroTesting(...stubs: readonly GyroStub[]): EnvironmentProviders {
   return makeEnvironmentProviders([
     { provide: TestingInterceptor, useFactory: () => new TestingInterceptor(stubs) },
     { provide: ɵGYRO_HANDLER_INTERCEPTOR, useExisting: TestingInterceptor },
+    TestingChannelInterceptor,
+    { provide: ɵGYRO_CHANNEL_INTERCEPTOR, useExisting: TestingChannelInterceptor },
     GyroTestingController,
   ]);
 }
