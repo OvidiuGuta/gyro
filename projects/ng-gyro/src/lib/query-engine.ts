@@ -16,6 +16,7 @@ import { ɵGYRO_HANDLER_INTERCEPTOR } from './interceptor';
 import type { MutationDefinition } from './mutation';
 import {
   normalizePollInterval,
+  type PollIntervalInput,
   type QueryContext,
   type QueryDefinition,
   type QueryStatus,
@@ -162,7 +163,7 @@ export class QueryEngine {
   subscribe(
     entry: CacheEntry<unknown>,
     subscriber: object,
-    pollIntervalMs?: number | false | undefined,
+    pollIntervalMs?: PollIntervalInput,
   ): void {
     // Untracked: subscribing reads and writes entry signals, and must not leak into a caller's reactive context.
     untracked(() => {
@@ -187,7 +188,7 @@ export class QueryEngine {
   updatePollInterval(
     entry: CacheEntry<unknown>,
     subscriber: object,
-    pollIntervalMs: number | false | undefined,
+    pollIntervalMs: PollIntervalInput,
   ): void {
     // Untracked: rescheduling reads entry signals and must not leak into a caller's reactive context.
     untracked(() => {
@@ -519,7 +520,7 @@ export class QueryEngine {
 /** Resolves a subscriber's effective poll interval: `undefined` inherits the definition default; `false` or invalid numbers disable. */
 function resolveSubscriberPollInterval(
   entryDefault: number | undefined,
-  override: number | false | undefined,
+  override: PollIntervalInput,
 ): number | undefined {
   return override === undefined ? entryDefault : normalizePollInterval(override);
 }

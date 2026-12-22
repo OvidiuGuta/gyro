@@ -1,5 +1,5 @@
 import { computed, DestroyRef, effect, inject, signal, untracked } from '@angular/core';
-import type { QueryDefinition, QueryOptions, QueryRef } from './query';
+import type { PollIntervalInput, QueryDefinition, QueryOptions, QueryRef } from './query';
 import { type CacheEntry, QueryEngine } from './query-engine';
 
 /** Passed as args to hold a query back until its args exist; its ref reports `status` `idle`. */
@@ -37,7 +37,7 @@ export function injectQuery<TArgs, TData>(
   const engine = inject(QueryEngine);
   const subscriber = {};
   const pollOption = options?.pollIntervalMs;
-  const readPollOption = (): number | false | undefined =>
+  const readPollOption = (): PollIntervalInput =>
     typeof pollOption === 'function' ? pollOption() : pollOption;
   // Every entry looked up since the effect last ran. The args can move on before it runs, and an
   // entry left unsubscribed is handed back so it still counts toward the idle bound.
@@ -77,7 +77,7 @@ export function injectQuery<TArgs, TData>(
   let subscribed: CacheEntry<TData> | undefined;
   const syncSubscription = (
     current: CacheEntry<TData> | undefined,
-    pollIntervalMs: number | false | undefined,
+    pollIntervalMs: PollIntervalInput,
   ) => {
     if (current !== subscribed) {
       if (current) engine.subscribe(current, subscriber, pollIntervalMs);

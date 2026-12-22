@@ -45,6 +45,9 @@ export interface QueryDefinition<TArgs, TData> {
   readonly setup: () => ResolvedQuery<TArgs, TData>;
 }
 
+/** Raw per-subscriber poll interval value before normalization. */
+export type PollIntervalInput = number | false | undefined;
+
 /** Options passed to `injectQuery` to configure per-subscriber behavior such as polling. */
 export interface QueryOptions {
   /**
@@ -52,7 +55,7 @@ export interface QueryOptions {
    * `false` disables polling even when `defineQuery` sets a default; `undefined` inherits the
    * definition default; non-positive (`<= 0`) or non-finite values disable polling.
    */
-  readonly pollIntervalMs?: number | false | undefined | (() => number | false | undefined);
+  readonly pollIntervalMs?: PollIntervalInput | (() => PollIntervalInput);
 }
 
 /** `pending` until the first fetch settles; `idle` when args are `SKIP`ped or detached by `reset()`. */
@@ -75,7 +78,7 @@ export interface QueryRef<TData> {
 type InferredArgs<TArgs> = unknown extends TArgs ? void : TArgs;
 
 /** Normalizes a poll interval to a positive finite number of milliseconds, or `undefined` when disabled. */
-export function normalizePollInterval(interval: number | false | undefined): number | undefined {
+export function normalizePollInterval(interval: PollIntervalInput): number | undefined {
   return typeof interval === 'number' && Number.isFinite(interval) && interval > 0
     ? interval
     : undefined;
