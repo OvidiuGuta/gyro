@@ -6,6 +6,7 @@ describe('ng-gyro/testing entry point', () => {
     expect(testingApi.GyroTestingController).toBeTypeOf('function');
     expect(testingApi.stub).toBeTypeOf('function');
     expect(testingApi.stubError).toBeTypeOf('function');
+    expect(testingApi.testDefinition).toBeTypeOf('function');
     expect('NG_GYRO_TESTING' in testingApi).toBe(false);
   });
 });
