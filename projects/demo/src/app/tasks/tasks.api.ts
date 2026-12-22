@@ -5,12 +5,21 @@
 import { HttpClient } from '@angular/common/http';
 import { inject } from '@angular/core';
 import type { Task, TaskPatch } from '@gyro/mocks';
-import { defineMutation, defineQuery } from 'ng-gyro';
+import { defineAction, defineMutation, defineQuery } from 'ng-gyro';
 import { taskTags } from './task-tags';
 import { TaskSchema } from './task.schema';
 
 /** Arguments to `tasks.update`: the target task id plus the fields to patch. */
 export type UpdateTaskArgs = { readonly id: string } & TaskPatch;
+
+/** Realtime simulation actions exposed by the demo's mock server (`/api/sim/*`). */
+export type RealtimeSimulationKind = 'sse-update' | 'sse-burst' | 'sse-drop' | 'ws-push';
+
+/** Arguments to `tasks.simulateRealtime`: the simulation endpoint and optional target task id. */
+export interface SimulateRealtimeArgs {
+  readonly kind: RealtimeSimulationKind;
+  readonly id?: string;
+}
 
 /** Every task, from `GET /api/tasks`. */
 export const list = defineQuery(() => {
@@ -39,5 +48,14 @@ export const update = defineMutation(() => {
       http.patch(`/api/tasks/${encodeURIComponent(id)}`, patch),
     invalidates: ({ id }) => [taskTags.all(), taskTags.byId(id)],
     schema: TaskSchema,
+  };
+});
+
+/** Triggers one mock server realtime simulation (`POST /api/sim/*`) without touching the cache. */
+export const simulateRealtime = defineAction(() => {
+  const http = inject(HttpClient);
+  return {
+    handler: ({ kind, id }: SimulateRealtimeArgs) =>
+      http.post<Task>(`/api/sim/${kind}`, id ? { id } : {}),
   };
 });

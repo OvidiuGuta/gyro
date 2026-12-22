@@ -2,7 +2,14 @@
  * Gyro's private fake API, shared by library tests, the demo and e2e tests.
  * Workspace-only: imported through the `@gyro/mocks` path alias, never by the library's source.
  */
-import { http, HttpResponse } from 'msw';
+import { http, HttpResponse, type AnyHandler } from 'msw';
+import {
+  buildRealtimeHandlers,
+  type SseTaskChangedEvent,
+  type WsTaskPushEvent,
+} from './realtime';
+
+export type { SseTaskChangedEvent, WsTaskPushEvent };
 
 /** A task on the spike's domain model. */
 export interface Task {
@@ -51,27 +58,49 @@ export function resetTaskStore(): void {
 /** Fields `PATCH /api/tasks/:id` accepts to update an existing task. */
 export type TaskPatch = Partial<Pick<Task, 'title' | 'status'>>;
 
-/** Every request handler of the fake API. */
+function findTaskById(id: string): Task | undefined {
+  return taskStore.find((task) => task.id === id);
+}
+
+function patchTask(id: string, patch: TaskPatch): Task | undefined {
+  const index = taskStore.findIndex((task) => task.id === id);
+  if (index === -1) return undefined;
+
+  const current = taskStore[index];
+  const updated: Task = {
+    ...current,
+    ...(patch.title !== undefined ? { title: patch.title } : {}),
+    ...(patch.status !== undefined ? { status: patch.status } : {}),
+    updatedAt: new Date().toISOString(),
+    version: current.version + 1,
+  };
+  taskStore[index] = updated;
+  return updated;
+}
+
+/** HTTP-only request handlers of the fake API, safe for Node Vitest (`msw/node`). */
 export const handlers = [
   http.get('/api/tasks', () => HttpResponse.json(taskStore)),
   http.get<{ id: string }>('/api/tasks/:id', ({ params }) => {
-    const task = taskStore.find(({ id }) => id === params.id);
+    const task = findTaskById(params.id);
     return task ? HttpResponse.json(task) : new HttpResponse(null, { status: 404 });
   }),
   http.patch<{ id: string }, TaskPatch>('/api/tasks/:id', async ({ params, request }) => {
-    const index = taskStore.findIndex(({ id }) => id === params.id);
-    if (index === -1) return new HttpResponse(null, { status: 404 });
-
     const patch = await request.json();
-    const current = taskStore[index];
-    const updated: Task = {
-      ...current,
-      ...(patch.title !== undefined ? { title: patch.title } : {}),
-      ...(patch.status !== undefined ? { status: patch.status } : {}),
-      updatedAt: new Date().toISOString(),
-      version: current.version + 1,
-    };
-    taskStore[index] = updated;
-    return HttpResponse.json(updated);
+    const updated = patchTask(params.id, patch);
+    return updated ? HttpResponse.json(updated) : new HttpResponse(null, { status: 404 });
   }),
 ];
+
+/** Builds browser-only realtime MSW handlers against the shared in-memory `taskStore`. */
+export function createRealtimeHandlers(): readonly AnyHandler[] {
+  return buildRealtimeHandlers({ findById: findTaskById, patch: patchTask });
+}
+
+/**
+ * Browser-only MSW handlers serving SSE (`GET /api/events`), WebSocket (`/ws/updates`), and the
+ * realtime simulation endpoints against the shared `taskStore`. Empty in Node where `EventSource`
+ * does not exist (ADR-0002).
+ */
+export const realtimeHandlers: readonly AnyHandler[] =
+  typeof EventSource === 'undefined' ? [] : createRealtimeHandlers();

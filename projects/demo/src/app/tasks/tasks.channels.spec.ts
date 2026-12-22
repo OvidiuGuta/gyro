@@ -1,0 +1,269 @@
+import { provideHttpClient } from '@angular/common/http';
+import { HttpTestingController, provideHttpClientTesting } from '@angular/common/http/testing';
+import { Component, input } from '@angular/core';
+import { TestBed } from '@angular/core/testing';
+import { tasks as seed, type Task } from '@gyro/mocks';
+import { injectGyro, injectQuery, provideGyro } from 'ng-gyro';
+import { GyroTestingController, provideGyroTesting } from 'ng-gyro/testing';
+import * as tasks from './tasks.api';
+import { tasksSseChannel, tasksWsChannel } from './tasks.channels';
+
+async function flushMicrotasks(): Promise<void> {
+  await Promise.resolve();
+  await Promise.resolve();
+  await Promise.resolve();
+}
+
+@Component({
+  template: '',
+})
+class TaskViewHost {
+  readonly id = input('2');
+  readonly list = injectQuery(tasks.list);
+  readonly detail = injectQuery(tasks.byId, this.id);
+}
+
+class FakeEventSource extends EventTarget {
+  static instances: FakeEventSource[] = [];
+  closed = false;
+
+  constructor(readonly url: string) {
+    super();
+    FakeEventSource.instances.push(this);
+  }
+
+  close(): void {
+    this.closed = true;
+  }
+}
+
+class FakeWebSocket extends EventTarget {
+  static instances: FakeWebSocket[] = [];
+  closed = false;
+
+  constructor(readonly url: string | URL) {
+    super();
+    FakeWebSocket.instances.push(this);
+  }
+
+  close(): void {
+    this.closed = true;
+  }
+}
+
+describe('tasksSseChannel', () => {
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+    FakeEventSource.instances = [];
+  });
+
+  it('maps emitted task change events to tag invalidation for list and detail queries via GyroTestingController', async () => {
+    vi.useFakeTimers();
+    TestBed.configureTestingModule({
+      providers: [provideGyro({ channels: [tasksSseChannel] }), provideGyroTesting()],
+    });
+    const gyro = TestBed.inject(GyroTestingController);
+    const fixture = TestBed.createComponent(TaskViewHost);
+    fixture.detectChanges();
+
+    gyro.expectOne(tasks.list).flush([...seed]);
+    gyro.expectOne(tasks.byId, '2').flush(seed[1]);
+    await Promise.resolve();
+
+    const sse = gyro.channel(tasksSseChannel);
+    expect(sse.connected).toBe(true);
+    sse.emit({ taskId: '2' });
+
+    await vi.advanceTimersByTimeAsync(50);
+
+    const updated: Task = { ...seed[1], title: 'SSE refreshed', status: 'done', version: 2 };
+    gyro.expectOne(tasks.list).flush(seed.map((t) => (t.id === updated.id ? updated : t)));
+    gyro.expectOne(tasks.byId, '2').flush(updated);
+    await Promise.resolve();
+
+    expect(fixture.componentInstance.detail.data()).toEqual(updated);
+    expect(fixture.componentInstance.list.data()?.[1]).toEqual(updated);
+    gyro.verify();
+  });
+
+  it('connects EventSource to /api/events, ignores initial open, reconnects on subsequent open, and cleans up on reset', async () => {
+    vi.useFakeTimers();
+    vi.stubGlobal('EventSource', FakeEventSource);
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+
+    TestBed.configureTestingModule({
+      providers: [
+        provideHttpClient(),
+        provideHttpClientTesting(),
+        provideGyro({ channels: [tasksSseChannel] }),
+      ],
+    });
+    const httpTesting = TestBed.inject(HttpTestingController);
+
+    const fixture = TestBed.createComponent(TaskViewHost);
+    fixture.detectChanges();
+
+    expect(FakeEventSource.instances).toHaveLength(1);
+    const source = FakeEventSource.instances[0];
+    expect(source.url).toBe('/api/events');
+
+    httpTesting.expectOne('/api/tasks').flush([...seed]);
+    httpTesting.expectOne('/api/tasks/2').flush(seed[1]);
+    await flushMicrotasks();
+
+    // First open does not trigger a catch-up refetch.
+    source.dispatchEvent(new Event('open'));
+    await vi.advanceTimersByTimeAsync(100);
+    httpTesting.verify();
+
+    // Malformed payload is logged and ignored.
+    source.dispatchEvent(new MessageEvent('task:changed', { data: 'not-json' }));
+    expect(errorSpy).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(100);
+    httpTesting.verify();
+
+    // Valid SSE event triggers coalesced invalidation.
+    const sseUpdated: Task = { ...seed[1], title: 'From SSE', version: 2 };
+    source.dispatchEvent(
+      new MessageEvent('task:changed', { data: JSON.stringify({ taskId: '2' }) }),
+    );
+    await vi.advanceTimersByTimeAsync(50);
+    httpTesting.expectOne('/api/tasks').flush([seed[0], sseUpdated, seed[2]]);
+    httpTesting.expectOne('/api/tasks/2').flush(sseUpdated);
+    await flushMicrotasks();
+    expect(fixture.componentInstance.detail.data()).toEqual(sseUpdated);
+
+    // Subsequent open after drop signals reconnect() and refreshes active queries.
+    const recovered: Task = { ...seed[1], title: 'Recovered', version: 3 };
+    source.dispatchEvent(new Event('open'));
+    await vi.advanceTimersByTimeAsync(50);
+    httpTesting.expectOne('/api/tasks').flush([seed[0], recovered, seed[2]]);
+    httpTesting.expectOne('/api/tasks/2').flush(recovered);
+    await flushMicrotasks();
+    expect(fixture.componentInstance.detail.data()).toEqual(recovered);
+
+    // Reset disconnects and closes EventSource.
+    const handle = TestBed.runInInjectionContext(() => injectGyro());
+    handle.reset();
+    expect(source.closed).toBe(true);
+    httpTesting.verify();
+    errorSpy.mockRestore();
+  });
+});
+
+describe('tasksWsChannel', () => {
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+    FakeWebSocket.instances = [];
+  });
+
+  it('pushes task updates directly into detail and list caches via setQueryData with zero extra GET refetches', async () => {
+    TestBed.configureTestingModule({
+      providers: [provideGyro({ channels: [tasksWsChannel] }), provideGyroTesting()],
+    });
+    const gyro = TestBed.inject(GyroTestingController);
+
+    const fixture = TestBed.createComponent(TaskViewHost);
+    fixture.detectChanges();
+    gyro.expectOne(tasks.list).flush([...seed]);
+    gyro.expectOne(tasks.byId, '2').flush(seed[1]);
+    await Promise.resolve();
+
+    const pushed: Task = {
+      ...seed[1],
+      title: 'Pushed over WS',
+      status: 'done',
+      version: 2,
+    };
+    const ws = gyro.channel(tasksWsChannel);
+    ws.emit({ type: 'task:updated', task: pushed });
+
+    expect(fixture.componentInstance.detail.data()).toEqual(pushed);
+    expect(fixture.componentInstance.list.data()?.[1]).toEqual(pushed);
+    gyro.verify();
+  });
+
+  it('seeds detail cache without polluting an uncached list cache when tasks.list has not loaded', async () => {
+    @Component({ selector: 'app-detail-only-host', template: '' })
+    class DetailOnlyHost {
+      readonly detail = injectQuery(tasks.byId, () => '2');
+    }
+
+    TestBed.configureTestingModule({
+      providers: [provideGyro({ channels: [tasksWsChannel] }), provideGyroTesting()],
+    });
+    const gyro = TestBed.inject(GyroTestingController);
+    const fixture = TestBed.createComponent(DetailOnlyHost);
+    fixture.detectChanges();
+    gyro.expectOne(tasks.byId, '2').flush(seed[1]);
+    await flushMicrotasks();
+
+    const pushed: Task = { ...seed[1], title: 'Detail only push', status: 'done', version: 2 };
+    gyro.channel(tasksWsChannel).emit({ type: 'task:updated', task: pushed });
+
+    expect(fixture.componentInstance.detail.data()).toEqual(pushed);
+
+    // Mounting tasks.list now must still fetch because the cold list entry was left unseeded.
+    @Component({ selector: 'app-list-only-host', template: '' })
+    class ListOnlyHost {
+      readonly list = injectQuery(tasks.list);
+    }
+    const listFixture = TestBed.createComponent(ListOnlyHost);
+    listFixture.detectChanges();
+    gyro.expectOne(tasks.list).flush([...seed]);
+    gyro.verify();
+  });
+
+  it('connects WebSocket to /ws/updates, applies pushed tasks synchronously, logs invalid payloads, and closes on reset', async () => {
+    vi.stubGlobal('WebSocket', FakeWebSocket);
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+
+    TestBed.configureTestingModule({
+      providers: [
+        provideHttpClient(),
+        provideHttpClientTesting(),
+        provideGyro({ channels: [tasksWsChannel] }),
+      ],
+    });
+    const httpTesting = TestBed.inject(HttpTestingController);
+
+    const fixture = TestBed.createComponent(TaskViewHost);
+    fixture.detectChanges();
+
+    expect(FakeWebSocket.instances).toHaveLength(1);
+    const socket = FakeWebSocket.instances[0];
+    expect(String(socket.url)).toMatch(/^wss?:\/\/.*\/ws\/updates$/);
+
+    httpTesting.expectOne('/api/tasks').flush([...seed]);
+    httpTesting.expectOne('/api/tasks/2').flush(seed[1]);
+    await flushMicrotasks();
+
+    // Malformed payload is logged and ignored.
+    socket.dispatchEvent(new MessageEvent('message', { data: '{bad' }));
+    expect(errorSpy).toHaveBeenCalledTimes(1);
+
+    // Valid push updates both queries synchronously with zero HTTP requests.
+    const pushed: Task = {
+      ...seed[1],
+      title: 'Direct WS push',
+      status: 'done',
+      version: 2,
+    };
+    socket.dispatchEvent(
+      new MessageEvent('message', {
+        data: JSON.stringify({ type: 'task:updated', task: pushed }),
+      }),
+    );
+
+    expect(fixture.componentInstance.detail.data()).toEqual(pushed);
+    expect(fixture.componentInstance.list.data()?.[1]).toEqual(pushed);
+    httpTesting.verify();
+
+    const handle = TestBed.runInInjectionContext(() => injectGyro());
+    handle.reset();
+    expect(socket.closed).toBe(true);
+    errorSpy.mockRestore();
+  });
+});

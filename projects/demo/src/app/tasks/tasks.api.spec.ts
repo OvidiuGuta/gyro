@@ -178,3 +178,22 @@ describe('tasks.update', () => {
     httpTesting.verify();
   });
 });
+
+describe('tasks.simulateRealtime', () => {
+  it('posts to /api/sim/:kind with an optional task id through Angular HttpClient', async () => {
+    TestBed.configureTestingModule({
+      providers: [provideHttpClient(), provideHttpClientTesting()],
+    });
+    const httpTesting = TestBed.inject(HttpTestingController);
+    const simulate = testDefinition(tasks.simulateRealtime);
+
+    const pending = simulate.run({ kind: 'ws-push', id: '2' });
+    const req = httpTesting.expectOne('/api/sim/ws-push');
+    expect(req.request.method).toBe('POST');
+    expect(req.request.body).toEqual({ id: '2' });
+    req.flush(seed[1]);
+
+    await expect(pending).resolves.toEqual(seed[1]);
+    httpTesting.verify();
+  });
+});
