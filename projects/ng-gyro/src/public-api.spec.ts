@@ -7,13 +7,21 @@ import {
   withInterceptors,
 } from '@angular/common/http';
 import { HttpTestingController, provideHttpClientTesting } from '@angular/common/http/testing';
-import { Component, inject, Injectable, signal, type Signal } from '@angular/core';
+import {
+  Component,
+  inject,
+  Injectable,
+  PLATFORM_ID,
+  signal,
+  type Signal,
+} from '@angular/core';
 import { TestBed } from '@angular/core/testing';
 import { tasks as seed, type Task, type TaskPatch } from '@gyro/mocks';
 import { type } from 'arktype';
-import { controlledSubscribable, syncSubscribable } from './lib/spec-helpers';
+import { controlledSubscribable, deferred, syncSubscribable } from './lib/spec-helpers';
 import {
   defineAction,
+  defineChannel,
   defineMutation,
   defineQuery,
   defineTag,
@@ -21,8 +29,14 @@ import {
   injectGyro,
   injectMutation,
   injectQuery,
+  provideGyro,
   SchemaValidationError,
   SKIP,
+  type ChannelControls,
+  type ChannelDefinition,
+  type ChannelEventContext,
+  type GyroHandle,
+  type QueryDataUpdater,
 } from './public-api';
 
 // The leaf's seam: definitions written as an app writes them, read and mutated through the
@@ -718,5 +732,486 @@ describe('Angular HttpClient handlers at the public API', () => {
       '/api/tasks',
     ]);
     httpTesting.verify();
+  });
+});
+
+describe('setQueryData and Change Channels at the public API', () => {
+  const flushMicrotasks = () => vi.advanceTimersByTimeAsync(0);
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it('proves injectGyro().setQueryData inference, cold seeding + LRU, undefined no-op, schema bypass, in-flight superseding, and poll timer reset', async () => {
+    vi.useFakeTimers();
+
+    const validate = vi.fn((value: unknown) => TaskSchema['~standard'].validate(value));
+    const spySchema = {
+      '~standard': {
+        version: 1 as const,
+        vendor: 'seam-test',
+        validate,
+        types: TaskSchema['~standard'].types,
+      },
+    };
+
+    const listCalls: ReturnType<typeof deferred<Task[]>>[] = [];
+    const listSignals: AbortSignal[] = [];
+    const seamList = defineQuery({
+      handler: (_args, { signal }) => {
+        const call = deferred<Task[]>();
+        listCalls.push(call);
+        listSignals.push(signal);
+        return call.promise;
+      },
+      tags: [taskTags.all()],
+      pollIntervalMs: 1_000,
+    });
+
+    const detailCalls: ReturnType<typeof deferred<unknown>>[] = [];
+    const seamById = defineQuery({
+      handler: (_id: string) => {
+        const call = deferred<unknown>();
+        detailCalls.push(call);
+        return call.promise;
+      },
+      tags: (id) => [taskTags.byId(id)],
+      schema: spySchema,
+    });
+
+    TestBed.configureTestingModule({ providers: [provideGyro({ maxIdleEntries: 2 })] });
+    const gyro = TestBed.runInInjectionContext(() => injectGyro());
+
+    // Compile-time inference checks for zero-arg and parameterized setQueryData (value & updater).
+    expectTypeOf<QueryDataUpdater<Task[]>>().toEqualTypeOf<
+      Task[] | ((prev: Task[] | undefined) => Task[] | undefined)
+    >();
+    void (() => {
+      gyro.setQueryData(seamList, [...seed]);
+      gyro.setQueryData(seamList, (prev) => {
+        expectTypeOf(prev).toEqualTypeOf<Task[] | undefined>();
+        return prev;
+      });
+      gyro.setQueryData(seamById, '1', seed[0]);
+      gyro.setQueryData(seamById, '1', (prev) => {
+        expectTypeOf(prev).toEqualTypeOf<typeof TaskSchema.infer | undefined>();
+        return prev;
+      });
+      // @ts-expect-error zero-arg query rejects wrong data type
+      gyro.setQueryData(seamList, 'invalid');
+      // @ts-expect-error parameterized query requires args
+      gyro.setQueryData(seamById, seed[0]);
+      // @ts-expect-error parameterized query rejects wrong args type
+      gyro.setQueryData(seamById, 123, seed[0]);
+    });
+
+    // Cold seeding subject to maxIdleEntries: 2 (evicts '1', keeps '2' and '3').
+    gyro.setQueryData(seamById, '1', seed[0]);
+    gyro.setQueryData(seamById, '2', () => seed[1]);
+    gyro.setQueryData(seamById, '3', seed[2]);
+    // Returning undefined for a cold entry is a no-op and does not evict '2' or '3'.
+    gyro.setQueryData(seamById, '4', () => undefined);
+    expect(validate).not.toHaveBeenCalled();
+
+    const selectedId = signal('2');
+    @Component({ selector: 'lib-seam-set-query-data-host', template: '' })
+    class Host {
+      readonly list = injectQuery(seamList);
+      readonly detail = injectQuery(seamById, selectedId);
+    }
+
+    const fixture = TestBed.createComponent(Host);
+    fixture.detectChanges();
+    const { list: listRef, detail: detailRef } = fixture.componentInstance;
+
+    // Seeded '2' reads synchronously with 0 fetches and 0 schema validations.
+    expect(detailRef.data()).toEqual(seed[1]);
+    expect(detailRef.status()).toBe('success');
+    expect(detailCalls).toHaveLength(0);
+    expect(validate).not.toHaveBeenCalled();
+
+    // Evicted '1' must fetch; let it fail, then overwrite error synchronously via setQueryData.
+    selectedId.set('1');
+    fixture.detectChanges();
+    expect(detailCalls).toHaveLength(1);
+    detailCalls[0].reject(new Error('500'));
+    await flushMicrotasks();
+    expect(detailRef.status()).toBe('error');
+
+    gyro.setQueryData(seamById, '1', seed[0]);
+    expect(detailRef.status()).toBe('success');
+    expect(detailRef.error()).toBeUndefined();
+    expect(detailRef.data()).toEqual(seed[0]);
+    expect(validate).not.toHaveBeenCalled();
+
+    // Queue Trailing Refetch while list initial fetch is in flight, then supersede via setQueryData.
+    expect(listCalls).toHaveLength(1);
+    gyro.invalidate(taskTags.all());
+    const pushedList = [{ ...seed[0], title: 'Pushed list' }];
+    gyro.setQueryData(seamList, pushedList);
+
+    expect(listSignals[0].aborted).toBe(true);
+    expect(listRef.isFetching()).toBe(false);
+    expect(listRef.status()).toBe('success');
+    expect(listRef.data()).toEqual(pushedList);
+
+    // Late resolution of superseded fetch is ignored and triggers no spurious Trailing Refetch.
+    listCalls[0].resolve([...seed]);
+    await flushMicrotasks();
+    expect(listRef.data()).toEqual(pushedList);
+    expect(listCalls).toHaveLength(1);
+
+    // Poll timer resets from the setQueryData write timestamp (t=600 -> next poll at t=1600).
+    await vi.advanceTimersByTimeAsync(600);
+    const updatedList = [{ ...seed[0], title: 'Pushed at 600' }];
+    gyro.setQueryData(seamList, () => updatedList);
+    // Undefined updater on existing entry leaves data and poll timer untouched.
+    gyro.setQueryData(seamList, () => undefined);
+    expect(listRef.data()).toEqual(updatedList);
+
+    await vi.advanceTimersByTimeAsync(999);
+    expect(listCalls).toHaveLength(1);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(listCalls).toHaveLength(2);
+
+    // Subsequent invalidation after direct write fetches normally.
+    listCalls[1].resolve([...seed]);
+    await flushMicrotasks();
+    gyro.invalidate(taskTags.all());
+    expect(listCalls).toHaveLength(3);
+  });
+
+  it('proves defineChannel (direct & Setup Factory), provideGyro({ channels }), subscriber-gated lifecycle, reset, destroy, and SSR no-op', async () => {
+    vi.useFakeTimers();
+
+    @Injectable({ providedIn: 'root' })
+    class StreamEndpoint {
+      readonly path = '/api/events';
+    }
+
+    const setupSpy = vi.fn();
+    let directControls: ChannelControls<{ id: string }> | undefined;
+    let factoryControls: ChannelControls<string> | undefined;
+    const directCleanups: ReturnType<typeof vi.fn<() => void>>[] = [];
+    const factoryCleanups: ReturnType<typeof vi.fn<() => void>>[] = [];
+
+    const directChannel = defineChannel({
+      connect: (controls: ChannelControls<{ id: string }>) => {
+        directControls = controls;
+        const cleanup = vi.fn();
+        directCleanups.push(cleanup);
+        return cleanup;
+      },
+      onEvent: (event, ctx) => {
+        expectTypeOf(event).toEqualTypeOf<{ id: string }>();
+        expectTypeOf(ctx).toEqualTypeOf<ChannelEventContext>();
+        ctx.invalidate(taskTags.byId(event.id));
+      },
+      coalesceMs: 50,
+    });
+
+    const factoryChannel = defineChannel(() => {
+      const endpoint = inject(StreamEndpoint);
+      setupSpy(endpoint.path);
+      return {
+        connect: (controls: ChannelControls<string>) => {
+          factoryControls = controls;
+          const cleanup = vi.fn();
+          factoryCleanups.push(cleanup);
+          return cleanup;
+        },
+        onEvent: (event, ctx) => {
+          expectTypeOf(event).toEqualTypeOf<string>();
+          ctx.invalidate(taskTags.all());
+        },
+        coalesceMs: 50,
+      };
+    });
+
+    expectTypeOf(directChannel).toEqualTypeOf<ChannelDefinition<{ id: string }>>();
+    expectTypeOf(factoryChannel).toEqualTypeOf<ChannelDefinition<string>>();
+
+    const calls: ReturnType<typeof deferred<Task[]>>[] = [];
+    const polledList = defineQuery({
+      handler: () => {
+        const call = deferred<Task[]>();
+        calls.push(call);
+        return call.promise;
+      },
+      tags: [taskTags.all()],
+    });
+    const detailCalls: ReturnType<typeof deferred<Task>>[] = [];
+    const detailQuery = defineQuery({
+      handler: (_id: string) => {
+        const call = deferred<Task>();
+        detailCalls.push(call);
+        return call.promise;
+      },
+      tags: (id) => [taskTags.byId(id)],
+    });
+
+    // Zero channels is valid.
+    TestBed.configureTestingModule({ providers: [provideGyro({ channels: [] })] });
+    TestBed.resetTestingModule();
+
+    // Multiple heterogeneous channels registered at root.
+    TestBed.configureTestingModule({
+      providers: [provideGyro({ channels: [directChannel, factoryChannel] })],
+    });
+
+    // Neither Setup Factory nor connect runs before first active subscriber (even with SKIP).
+    const detailId = signal<string | typeof SKIP>(SKIP);
+    @Component({ selector: 'lib-seam-ch-skip', template: '' })
+    class SkipHost {
+      readonly detail = injectQuery(detailQuery, detailId);
+    }
+    const skipFixture = TestBed.createComponent(SkipHost);
+    skipFixture.detectChanges();
+    expect(setupSpy).not.toHaveBeenCalled();
+    expect(directControls).toBeUndefined();
+    expect(factoryControls).toBeUndefined();
+
+    // First active subscriber (0 -> 1) connects both channels once.
+    @Component({ selector: 'lib-seam-ch-list', template: '' })
+    class ListHost {
+      readonly tasks = injectQuery(polledList);
+    }
+    const listFixture1 = TestBed.createComponent(ListHost);
+    listFixture1.detectChanges();
+    calls[0].resolve([...seed]);
+    await flushMicrotasks();
+
+    expect(setupSpy).toHaveBeenCalledTimes(1);
+    expect(setupSpy).toHaveBeenCalledWith('/api/events');
+    expect(directCleanups).toHaveLength(1);
+    expect(factoryCleanups).toHaveLength(1);
+
+    // Unmounting all active subscribers (route swap) keeps channels connected.
+    listFixture1.destroy();
+    skipFixture.destroy();
+    expect(directCleanups[0]).not.toHaveBeenCalled();
+    expect(factoryCleanups[0]).not.toHaveBeenCalled();
+
+    // Mounting again reuses the existing connection.
+    const listFixture2 = TestBed.createComponent(ListHost);
+    listFixture2.detectChanges();
+    expect(directCleanups).toHaveLength(1);
+    expect(factoryCleanups).toHaveLength(1);
+
+    // Queue a pending coalesced burst, then reset(): disconnects, cancels timer, reconnects on next mount.
+    factoryControls?.emit('pre-reset');
+    expect(vi.getTimerCount()).toBe(1);
+    TestBed.runInInjectionContext(() => injectGyro().reset());
+    expect(directCleanups[0]).toHaveBeenCalledTimes(1);
+    expect(factoryCleanups[0]).toHaveBeenCalledTimes(1);
+    await flushMicrotasks();
+    expect(vi.getTimerCount()).toBe(0);
+
+    listFixture2.destroy();
+    const listFixture3 = TestBed.createComponent(ListHost);
+    listFixture3.detectChanges();
+    expect(directCleanups).toHaveLength(2);
+    expect(factoryCleanups).toHaveLength(2);
+    expect(setupSpy).toHaveBeenCalledTimes(1);
+    calls[1].resolve([...seed]);
+    await flushMicrotasks();
+
+    // Pre-reset burst must never fire after reconnect.
+    await vi.advanceTimersByTimeAsync(200);
+    expect(calls).toHaveLength(2);
+
+    // Root destroy disconnects and cancels pending coalescing timers.
+    factoryControls?.emit('before-destroy');
+    expect(vi.getTimerCount()).toBe(1);
+    TestBed.resetTestingModule();
+    expect(directCleanups[1]).toHaveBeenCalledTimes(1);
+    expect(factoryCleanups[1]).toHaveBeenCalledTimes(1);
+    await flushMicrotasks();
+    expect(vi.getTimerCount()).toBe(0);
+
+    // SSR (PLATFORM_ID: 'server') is a complete no-op.
+    const ssrConnect = vi.fn();
+    const ssrSetup = vi.fn();
+    const ssrChannel = defineChannel(() => {
+      ssrSetup();
+      return { connect: ssrConnect, onEvent: () => undefined, coalesceMs: 50 };
+    });
+    TestBed.configureTestingModule({
+      providers: [
+        { provide: PLATFORM_ID, useValue: 'server' },
+        provideGyro({ channels: [ssrChannel] }),
+      ],
+    });
+    const ssrFixture = TestBed.createComponent(ListHost);
+    ssrFixture.detectChanges();
+    expect(ssrSetup).not.toHaveBeenCalled();
+    expect(ssrConnect).not.toHaveBeenCalled();
+    expect(vi.getTimerCount()).toBe(0);
+    expect(() => TestBed.runInInjectionContext(() => injectGyro().reset())).not.toThrow();
+  });
+
+  it('proves fixed-window coalesceMs (default 50ms, custom, 0 immediate, 10x burst, bounded latency, Trailing Refetch), immediate ctx.setQueryData, and reconnect()', async () => {
+    vi.useFakeTimers();
+
+    const summaryTag = defineTag('seam-summary');
+    let defaultControls: ChannelControls<{ id: string }> | undefined;
+    let boundedControls: ChannelControls<string> | undefined;
+    let immediateControls: ChannelControls<Task> | undefined;
+
+    const listCalls: ReturnType<typeof deferred<Task[]>>[] = [];
+    const listDef = defineQuery({
+      handler: () => {
+        const call = deferred<Task[]>();
+        listCalls.push(call);
+        return call.promise;
+      },
+      tags: [taskTags.all()],
+    });
+    const detailCalls: ReturnType<typeof deferred<Task>>[] = [];
+    const detailSignals: AbortSignal[] = [];
+    const detailDef = defineQuery({
+      handler: (_id: string, { signal }) => {
+        const call = deferred<Task>();
+        detailCalls.push(call);
+        detailSignals.push(signal);
+        return call.promise;
+      },
+      tags: (id) => [taskTags.byId(id)],
+    });
+    const summaryCalls: ReturnType<typeof deferred<number>>[] = [];
+    const summaryDef = defineQuery({
+      handler: () => {
+        const call = deferred<number>();
+        summaryCalls.push(call);
+        return call.promise;
+      },
+      tags: [summaryTag()],
+    });
+
+    const defaultChannel = defineChannel({
+      connect: (controls: ChannelControls<{ id: string }>) => {
+        defaultControls = controls;
+      },
+      onEvent: (event, ctx) => {
+        ctx.invalidate(taskTags.all(), taskTags.byId(event.id));
+      },
+      reconnectTags: [taskTags.all()],
+    });
+
+    const boundedChannel = defineChannel({
+      connect: (controls: ChannelControls<string>) => {
+        boundedControls = controls;
+      },
+      onEvent: (_event, ctx) => {
+        ctx.invalidate(summaryTag());
+      },
+      coalesceMs: 100,
+    });
+
+    const immediateChannel = defineChannel({
+      connect: (controls: ChannelControls<Task>) => {
+        immediateControls = controls;
+      },
+      onEvent: (task, ctx) => {
+        expectTypeOf(ctx.setQueryData).toEqualTypeOf<GyroHandle['setQueryData']>();
+        ctx.setQueryData(detailDef, task.id, task);
+      },
+      coalesceMs: 0,
+    });
+
+    TestBed.configureTestingModule({
+      providers: [provideGyro({ channels: [defaultChannel, boundedChannel, immediateChannel] })],
+    });
+
+    @Component({ selector: 'lib-seam-coalesce-host', template: '' })
+    class Host {
+      readonly list = injectQuery(listDef);
+      readonly detail = injectQuery(detailDef, () => '1');
+      readonly summary = injectQuery(summaryDef);
+    }
+
+    @Component({ selector: 'lib-seam-idle-detail', template: '' })
+    class IdleDetailHost {
+      readonly detail = injectQuery(detailDef, () => '2');
+    }
+
+    const fixture = TestBed.createComponent(Host);
+    const idleFixture = TestBed.createComponent(IdleDetailHost);
+    fixture.detectChanges();
+    idleFixture.detectChanges();
+
+    listCalls[0].resolve([...seed]);
+    detailCalls[0].resolve(seed[0]);
+    detailCalls[1].resolve(seed[1]);
+    summaryCalls[0].resolve(1);
+    await flushMicrotasks();
+
+    // Unsubscribe detail('2') so it remains warm in cache with zero subscribers.
+    idleFixture.destroy();
+
+    // 1. Default 50ms window collapses 10 rapid burst events into 1 refetch.
+    for (let i = 0; i < 10; i++) {
+      defaultControls?.emit({ id: '1' });
+    }
+    await vi.advanceTimersByTimeAsync(49);
+    expect(listCalls).toHaveLength(1);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(listCalls).toHaveLength(2);
+    expect(detailCalls).toHaveLength(3);
+
+    // 2. Trailing Refetch: invalidation flushing while listCalls[1] is in flight queues 1 trailing refetch.
+    defaultControls?.emit({ id: '1' });
+    await vi.advanceTimersByTimeAsync(50);
+    expect(listCalls).toHaveLength(2);
+    listCalls[1].resolve([...seed]);
+    detailCalls[2].resolve(seed[0]);
+    await flushMicrotasks();
+    expect(listCalls).toHaveLength(3);
+    listCalls[2].resolve([...seed]);
+    detailCalls[3].resolve(seed[0]);
+    await flushMicrotasks();
+
+    // 3. Custom 100ms fixed window maintains bounded latency under continuous events.
+    boundedControls?.emit('t0');
+    await vi.advanceTimersByTimeAsync(40);
+    boundedControls?.emit('t40');
+    await vi.advanceTimersByTimeAsync(40);
+    boundedControls?.emit('t80');
+    expect(summaryCalls).toHaveLength(1);
+    await vi.advanceTimersByTimeAsync(20); // t=100 -> flushes!
+    expect(summaryCalls).toHaveLength(2);
+    summaryCalls[1].resolve(2);
+    await flushMicrotasks();
+
+    // 4. reconnect() with reconnectTags invalidates only tagged entries (coalesced).
+    defaultControls?.reconnect();
+    defaultControls?.reconnect();
+    await vi.advanceTimersByTimeAsync(50);
+    expect(listCalls).toHaveLength(4);
+    expect(summaryCalls).toHaveLength(2);
+    listCalls[3].resolve([...seed]);
+    await flushMicrotasks();
+
+    // 5. reconnect() without reconnectTags on coalesceMs: 0 channel flushes synchronously:
+    // refetches all active entries and marks idle detail('2') stale with zero background fetches.
+    immediateControls?.reconnect();
+    expect(vi.getTimerCount()).toBe(0);
+    expect(listCalls).toHaveLength(5);
+    expect(detailCalls).toHaveLength(5); // only active detail('1') refetched, not idle detail('2')
+    expect(summaryCalls).toHaveLength(3);
+
+    // 6. ctx.setQueryData applies synchronously and supersedes in-flight detail('1') fetch.
+    const pushed: Task = { ...seed[0], title: 'Immediate WS push' };
+    immediateControls?.emit(pushed);
+    expect(detailSignals[4].aborted).toBe(true);
+    expect(fixture.componentInstance.detail.data()).toEqual(pushed);
+    expect(fixture.componentInstance.detail.isFetching()).toBe(false);
+
+    // Remounting idle detail('2') refetches because reconnect() marked it stale.
+    const remountedIdle = TestBed.createComponent(IdleDetailHost);
+    remountedIdle.detectChanges();
+    expect(remountedIdle.componentInstance.detail.data()).toEqual(seed[1]);
+    expect(remountedIdle.componentInstance.detail.isFetching()).toBe(true);
+    expect(detailCalls).toHaveLength(6);
   });
 });

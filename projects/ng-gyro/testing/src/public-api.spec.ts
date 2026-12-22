@@ -1,7 +1,8 @@
-import { Component, DOCUMENT, signal } from '@angular/core';
+import { Component, DOCUMENT, inject, Injectable, PLATFORM_ID, signal } from '@angular/core';
 import { TestBed } from '@angular/core/testing';
 import {
   defineAction,
+  defineChannel,
   defineMutation,
   defineQuery,
   defineTag,
@@ -9,6 +10,11 @@ import {
   injectGyro,
   injectMutation,
   injectQuery,
+  provideGyro,
+  SKIP,
+  type ChannelControls,
+  type ChannelDefinition,
+  type QueryDataUpdater,
   type QueryOptions,
 } from 'ng-gyro';
 import * as testingApi from './public-api';
@@ -17,6 +23,7 @@ import {
   provideGyroTesting,
   stub,
   testDefinition,
+  type TestChannel,
 } from './public-api';
 
 interface Item {
@@ -481,5 +488,176 @@ describe('polling with provideGyroTesting and GyroTestingController under fake t
     await vi.advanceTimersByTimeAsync(0);
     expect(items.data()).toEqual([{ id: '1', name: 'v3' }]);
     controller.verify();
+  });
+});
+
+describe('change channels and setQueryData with provideGyroTesting and GyroTestingController', () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it('intercepts channels strictly, proves expectTypeOf inference, live connected transitions, and error cases', async () => {
+    @Injectable({ providedIn: 'root' })
+    class StreamTagPrefix {
+      readonly prefix = 'live';
+    }
+
+    const realSseConnect = vi.fn((_controls: ChannelControls<{ id: string }>) => vi.fn());
+    const realWsConnect = vi.fn((_controls: ChannelControls<Item>) => vi.fn());
+    const setupSpy = vi.fn();
+
+    const list = defineQuery({
+      handler: (): Promise<Item[]> => Promise.reject(new Error('real handler must not run')),
+      tags: [itemTags.all()],
+    });
+    const byId = defineQuery({
+      handler: (_id: string): Promise<Item> =>
+        Promise.reject(new Error('real handler must not run')),
+      tags: (id) => [itemTags.byId(id)],
+    });
+
+    const sseChannel = defineChannel(() => {
+      const prefix = inject(StreamTagPrefix).prefix;
+      setupSpy(prefix);
+      return {
+        connect: realSseConnect,
+        onEvent: (event: { id: string }, ctx) => {
+          ctx.invalidate(itemTags.all(), itemTags.byId(event.id));
+        },
+        coalesceMs: 50,
+        reconnectTags: [itemTags.all()],
+      };
+    });
+
+    const wsChannel = defineChannel({
+      connect: realWsConnect,
+      onEvent: (item: Item, ctx) => {
+        ctx.setQueryData(byId, item.id, item);
+        ctx.setQueryData(list, (prev) =>
+          prev ? prev.map((entry) => (entry.id === item.id ? item : entry)) : [item],
+        );
+      },
+      coalesceMs: 50,
+    });
+
+    const unregistered = defineChannel({
+      connect: (_controls: ChannelControls<string>) => undefined,
+      onEvent: () => undefined,
+    });
+
+    expectTypeOf(sseChannel).toEqualTypeOf<ChannelDefinition<{ id: string }>>();
+    expectTypeOf(wsChannel).toEqualTypeOf<ChannelDefinition<Item>>();
+    expectTypeOf<QueryDataUpdater<Item>>().toEqualTypeOf<
+      Item | ((prev: Item | undefined) => Item | undefined)
+    >();
+
+    TestBed.configureTestingModule({
+      providers: [provideGyro({ channels: [sseChannel, wsChannel] }), provideGyroTesting()],
+    });
+    const controller = TestBed.inject(GyroTestingController);
+    const sse = controller.channel(sseChannel);
+    const ws = controller.channel(wsChannel);
+
+    expectTypeOf(sse).toEqualTypeOf<TestChannel<{ id: string }>>();
+    expectTypeOf(ws).toEqualTypeOf<TestChannel<Item>>();
+    void (() => {
+      // @ts-expect-error wrong event type for sse channel
+      sse.emit({ id: 42 });
+      // @ts-expect-error wrong event type for ws channel
+      ws.emit('bad');
+    });
+
+    // Unregistered channel throws immediately; disconnected emit/reconnect throw before subscribe.
+    expect(() => controller.channel(unregistered)).toThrow(/not registered/i);
+    expect(sse.connected).toBe(false);
+    expect(ws.connected).toBe(false);
+    expect(() => sse.emit({ id: '1' })).toThrow(/disconnected/i);
+    expect(() => ws.reconnect()).toThrow(/disconnected/i);
+    expect(setupSpy).not.toHaveBeenCalled();
+
+    const selectedId = signal<string | typeof SKIP>(SKIP);
+    @Component({ selector: 'lib-seam-ch-host', template: '' })
+    class Host {
+      readonly items = injectQuery(list);
+      readonly detail = injectQuery(byId, selectedId);
+      readonly gyro = injectGyro();
+    }
+
+    const fixture = TestBed.createComponent(Host);
+    fixture.detectChanges();
+    const { items, detail, gyro } = fixture.componentInstance;
+
+    expect(sse.connected).toBe(true);
+    expect(ws.connected).toBe(true);
+    expect(setupSpy).toHaveBeenCalledTimes(1);
+    expect(setupSpy).toHaveBeenCalledWith('live');
+    expect(realSseConnect).not.toHaveBeenCalled();
+    expect(realWsConnect).not.toHaveBeenCalled();
+
+    controller.expectOne(list).flush([{ id: '1', name: 'v1' }]);
+    await vi.advanceTimersByTimeAsync(0);
+
+    selectedId.set('1');
+    fixture.detectChanges();
+    controller.expectOne(byId, '1').flush({ id: '1', name: 'v1' });
+    await vi.advanceTimersByTimeAsync(0);
+
+    // 10x SSE burst collapses into 1 refetch at 50ms.
+    for (let i = 0; i < 10; i++) {
+      sse.emit({ id: '1' });
+    }
+    await vi.advanceTimersByTimeAsync(49);
+    controller.expectNone(list);
+    await vi.advanceTimersByTimeAsync(1);
+    const listCall = controller.expectOne(list);
+    const detailCall = controller.expectOne(byId, '1');
+
+    // WS direct push applies immediately (0ms), aborting and superseding the in-flight fetches.
+    ws.emit({ id: '1', name: 'ws-live' });
+    expect(listCall.aborted).toBe(true);
+    expect(detailCall.aborted).toBe(true);
+    expect(items.data()).toEqual([{ id: '1', name: 'ws-live' }]);
+    expect(detail.data()).toEqual({ id: '1', name: 'ws-live' });
+    controller.expectNone(list);
+    controller.expectNone(byId);
+
+    // reset() disconnects channels; remounting reconnects without re-running Setup Factory.
+    gyro.reset();
+    expect(sse.connected).toBe(false);
+    expect(ws.connected).toBe(false);
+    expect(() => sse.emit({ id: '1' })).toThrow(/disconnected/i);
+
+    fixture.destroy();
+    const remount = TestBed.createComponent(Host);
+    remount.detectChanges();
+    expect(sse.connected).toBe(true);
+    expect(ws.connected).toBe(true);
+    expect(setupSpy).toHaveBeenCalledTimes(1);
+    controller.expectOne(list).flush([{ id: '1', name: 'after-reset' }]);
+    controller.expectOne(byId, '1').flush({ id: '1', name: 'after-reset' });
+    await vi.advanceTimersByTimeAsync(0);
+
+    // Root destroy disconnects; SSR keeps channels disconnected.
+    TestBed.resetTestingModule();
+    expect(sse.connected).toBe(false);
+    expect(realSseConnect).not.toHaveBeenCalled();
+    expect(realWsConnect).not.toHaveBeenCalled();
+
+    TestBed.configureTestingModule({
+      providers: [
+        { provide: PLATFORM_ID, useValue: 'server' },
+        provideGyro({ channels: [sseChannel] }),
+        provideGyroTesting(),
+      ],
+    });
+    const ssrController = TestBed.inject(GyroTestingController);
+    const ssrFixture = TestBed.createComponent(Host);
+    ssrFixture.detectChanges();
+    expect(ssrController.channel(sseChannel).connected).toBe(false);
+    expect(() => ssrController.channel(sseChannel).emit({ id: '1' })).toThrow(/disconnected/i);
   });
 });
