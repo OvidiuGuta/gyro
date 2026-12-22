@@ -1,31 +1,40 @@
-import { provideHttpClient, withFetch } from '@angular/common/http';
-import { HttpTestingController, provideHttpClientTesting } from '@angular/common/http/testing';
+import { provideHttpClient } from '@angular/common/http';
 import { TestBed } from '@angular/core/testing';
 import { provideRouter } from '@angular/router';
-import { tasks } from '@gyro/mocks';
+import { tasks as seed } from '@gyro/mocks';
+import { GyroTestingController, provideGyroTesting, stub } from 'ng-gyro/testing';
+import * as tasks from '../tasks.api';
 import { TaskList } from './task-list';
 
 describe('TaskList', () => {
-  it('shows a loading state, then the titles of the tasks GET /api/tasks serves', async () => {
+  it('shows a loading state while pending, then the rendered task titles when flushed', async () => {
     TestBed.configureTestingModule({
-      providers: [provideRouter([]), provideHttpClient(withFetch())],
+      providers: [provideRouter([]), provideHttpClient(), provideGyroTesting()],
     });
+    const gyro = TestBed.inject(GyroTestingController);
     const fixture = TestBed.createComponent(TaskList);
     fixture.detectChanges();
     expect(fixture.nativeElement.textContent).toContain('Loading tasks');
+
+    gyro.expectOne(tasks.list).flush([...seed]);
 
     await vi.waitFor(async () => {
       await fixture.whenStable();
       const items = fixture.nativeElement.querySelectorAll('li');
       expect([...items].map((li: HTMLElement) => li.textContent?.trim())).toEqual(
-        tasks.map((task) => task.title),
+        seed.map((task) => task.title),
       );
     });
+    gyro.verify();
   });
 
   it('links each task to its page', async () => {
     TestBed.configureTestingModule({
-      providers: [provideRouter([]), provideHttpClient(withFetch())],
+      providers: [
+        provideRouter([]),
+        provideHttpClient(),
+        provideGyroTesting(stub(tasks.list, [...seed])),
+      ],
     });
     const fixture = TestBed.createComponent(TaskList);
 
@@ -33,28 +42,26 @@ describe('TaskList', () => {
       await fixture.whenStable();
       const links = fixture.nativeElement.querySelectorAll('li a');
       expect([...links].map((a: HTMLAnchorElement) => a.getAttribute('href'))).toEqual(
-        tasks.map((task) => `/tasks/${task.id}`),
+        seed.map((task) => `/tasks/${task.id}`),
       );
     });
   });
 
-  it('shows an error instead of the tasks when GET /api/tasks fails', async () => {
+  it('shows an error instead of the tasks when loading fails', async () => {
     TestBed.configureTestingModule({
-      providers: [provideRouter([]), provideHttpClient(), provideHttpClientTesting()],
+      providers: [provideRouter([]), provideHttpClient(), provideGyroTesting()],
     });
-    const httpTesting = TestBed.inject(HttpTestingController);
+    const gyro = TestBed.inject(GyroTestingController);
     const fixture = TestBed.createComponent(TaskList);
     fixture.detectChanges();
 
-    httpTesting
-      .expectOne('/api/tasks')
-      .flush('Server error', { status: 500, statusText: 'Internal Server Error' });
+    gyro.expectOne(tasks.list).error(new Error('Server error'));
 
     await vi.waitFor(async () => {
       await fixture.whenStable();
       expect(fixture.nativeElement.textContent).toContain('Could not load tasks');
     });
     expect(fixture.nativeElement.querySelector('ul')).toBeNull();
-    httpTesting.verify();
+    gyro.verify();
   });
 });
