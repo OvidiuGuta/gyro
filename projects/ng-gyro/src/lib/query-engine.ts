@@ -10,6 +10,7 @@ import {
 } from '@angular/core';
 import type { ActionDefinition } from './action';
 import { GYRO_CONFIG } from './config';
+import { ɵGYRO_HANDLER_INTERCEPTOR } from './interceptor';
 import type { MutationDefinition } from './mutation';
 import type { QueryContext, QueryDefinition, QueryStatus, ResolvedQuery } from './query';
 import type { Tag } from './tag';
@@ -62,6 +63,7 @@ interface DefinitionCache {
 export class QueryEngine {
   private readonly injector = inject(EnvironmentInjector);
   private readonly maxIdleEntries = inject(GYRO_CONFIG).maxIdleEntries;
+  private readonly interceptor = inject(ɵGYRO_HANDLER_INTERCEPTOR, { optional: true });
   readonly isServer = isPlatformServer(inject(PLATFORM_ID));
   private readonly _epoch = signal(0);
   /** Monotonic generation bumped on `reset()`, so refs detach and pre-reset work can be distinguished. */
@@ -95,18 +97,19 @@ export class QueryEngine {
     // Safe, both casts: `cache` was created by `setUp` from `def`, so its query and every entry
     // under it carry `def`'s args and data types.
     const query = cache.query as ResolvedQuery<TArgs, TData>;
-    const key = argsKey(args);
+    const key = ɵcanonicalArgsKey(args);
     const existing = cache.entries.get(key) as CacheEntry<TData> | undefined;
     if (existing) {
       this.idle.delete(existing);
       return existing;
     }
 
-    const entry = new CacheEntry(
-      (ctx) => query.handler(args, ctx),
-      query.tags(args),
-      () => cache.entries.delete(key),
-    );
+    const interceptor = this.interceptor;
+    const run = interceptor
+      ? // Safe: the interceptor returns `TData` for `def`, bypassing the real handler and schema.
+        (ctx: QueryContext) => interceptor.execute(def, args, ctx) as Promise<TData>
+      : (ctx: QueryContext) => query.handler(args, ctx);
+    const entry = new CacheEntry(run, query.tags(args), () => cache.entries.delete(key));
     cache.entries.set(key, entry);
     for (const tag of entry.tags) {
       const tagged = this.tagIndex.get(tag) ?? new Set();
@@ -182,7 +185,10 @@ export class QueryEngine {
     const controller = new AbortController();
     this.activeWrites.add(controller);
     try {
-      const result = await mutation.handler(args, { signal: controller.signal });
+      const result = this.interceptor
+        ? // Safe: the interceptor returns `TData` for `def`, bypassing the real handler and schema.
+          ((await this.interceptor.execute(def, args, { signal: controller.signal })) as TData)
+        : await mutation.handler(args, { signal: controller.signal });
       if (untracked(this.epoch) === startEpoch) {
         this.invalidateTags(mutation.invalidates(args, result));
       }
@@ -201,7 +207,10 @@ export class QueryEngine {
     const controller = new AbortController();
     this.activeWrites.add(controller);
     try {
-      return await action.handler(args, { signal: controller.signal });
+      return this.interceptor
+        ? // Safe: the interceptor returns `TData` for `def`, bypassing the real handler and schema.
+          ((await this.interceptor.execute(def, args, { signal: controller.signal })) as TData)
+        : await action.handler(args, { signal: controller.signal });
     } finally {
       this.activeWrites.delete(controller);
     }
@@ -342,8 +351,9 @@ export class QueryEngine {
 /**
  * Serializes JSON-like args to a stable key: object keys sorted, `undefined` fields dropped.
  * A zero-arg query's `undefined` args give the empty key.
+ * Internal: shared with `ng-gyro/testing` for args matching.
  */
-function argsKey(args: unknown): string {
+export function ɵcanonicalArgsKey(args: unknown): string {
   return (
     JSON.stringify(args, (_key, value: unknown) =>
       typeof value === 'object' && value !== null && !Array.isArray(value)

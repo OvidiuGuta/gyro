@@ -1,7 +1,346 @@
-import { NG_GYRO_TESTING } from './public-api';
+import { Component, signal } from '@angular/core';
+import { TestBed } from '@angular/core/testing';
+import {
+  defineAction,
+  defineMutation,
+  defineQuery,
+  defineTag,
+  injectAction,
+  injectGyro,
+  injectMutation,
+  injectQuery,
+} from 'ng-gyro';
+import * as testingApi from './public-api';
+import {
+  GyroTestingController,
+  provideGyroTesting,
+  testDefinition,
+} from './public-api';
+
+interface Item {
+  readonly id: string;
+  readonly name: string;
+}
+
+const itemTags = {
+  all: defineTag('seam-items'),
+  byId: defineTag((id: string) => `seam-item:${id}`),
+};
 
 describe('ng-gyro/testing entry point', () => {
-  it('exposes its placeholder export', () => {
-    expect(NG_GYRO_TESTING).toBe('ng-gyro/testing');
+  it('exports the testing harness API and removes the NG_GYRO_TESTING placeholder', () => {
+    expect(testingApi.provideGyroTesting).toBeTypeOf('function');
+    expect(testingApi.GyroTestingController).toBeTypeOf('function');
+    expect(testingApi.stub).toBeTypeOf('function');
+    expect(testingApi.stubError).toBeTypeOf('function');
+    expect(testingApi.testDefinition).toBeTypeOf('function');
+    expect('NG_GYRO_TESTING' in testingApi).toBe(false);
+  });
+});
+
+describe('ng-gyro/testing seam integration', () => {
+  it('deterministically drives Trailing Refetch races on both flush and error', async () => {
+    const list = defineQuery({
+      handler: (): Promise<Item[]> => Promise.reject(new Error('real handler must not run')),
+      tags: [itemTags.all()],
+    });
+
+    TestBed.configureTestingModule({ providers: [provideGyroTesting()] });
+    const controller = TestBed.inject(GyroTestingController);
+
+    @Component({ selector: 'lib-seam-trailing-host', template: '' })
+    class Host {
+      readonly items = injectQuery(list);
+      readonly gyro = injectGyro();
+    }
+
+    const fixture = TestBed.createComponent(Host);
+    fixture.detectChanges();
+    const { items, gyro } = fixture.componentInstance;
+
+    // 1. Invalidate while initial fetch is in-flight -> queued as Trailing Refetch, no duplicate call yet.
+    const firstCall = controller.expectOne(list);
+    gyro.invalidate(itemTags.all());
+    controller.expectNone(list);
+
+    // Flushing the first call delivers v1 and immediately triggers the Trailing Refetch (v2).
+    firstCall.flush([{ id: '1', name: 'v1' }]);
+    await vi.waitFor(() => expect(items.data()).toEqual([{ id: '1', name: 'v1' }]));
+    expect(items.isLoading()).toBe(false);
+    expect(items.isFetching()).toBe(true);
+
+    const trailingCall = controller.expectOne(list);
+    trailingCall.flush([{ id: '1', name: 'v2' }]);
+    await vi.waitFor(() => expect(items.data()).toEqual([{ id: '1', name: 'v2' }]));
+    expect(items.isFetching()).toBe(false);
+
+    // 2. Invalidate while a refetch is in-flight and fail the first -> Trailing Refetch still fires and recovers.
+    items.invalidate();
+    const failingCall = controller.expectOne(list);
+    gyro.invalidate(itemTags.all());
+    controller.expectNone(list);
+
+    failingCall.error(new Error('transient'));
+
+    let recoveryCall: testingApi.TestCall<void, Item[]> | undefined;
+    await vi.waitFor(() => {
+      recoveryCall = controller.expectOne(list);
+    });
+    recoveryCall?.flush([{ id: '1', name: 'v3' }]);
+    await vi.waitFor(() => expect(items.data()).toEqual([{ id: '1', name: 'v3' }]));
+    expect(items.status()).toBe('success');
+    expect(items.isFetching()).toBe(false);
+    controller.verify();
+  });
+
+  it('handles overlapping out-of-order query args and action calls without stale overwrites', async () => {
+    const byId = defineQuery({
+      handler: (_id: string): Promise<Item> =>
+        Promise.reject(new Error('real handler must not run')),
+    });
+    const runTask = defineAction({
+      handler: (_label: string): Promise<string> =>
+        Promise.reject(new Error('real handler must not run')),
+    });
+
+    TestBed.configureTestingModule({ providers: [provideGyroTesting()] });
+    const controller = TestBed.inject(GyroTestingController);
+
+    const selectedId = signal('1');
+
+    @Component({ selector: 'lib-seam-out-of-order-host', template: '' })
+    class Host {
+      readonly detail = injectQuery(byId, selectedId);
+      readonly runTask = injectAction(runTask);
+    }
+
+    const fixture = TestBed.createComponent(Host);
+    fixture.detectChanges();
+    const { detail, runTask: action } = fixture.componentInstance;
+
+    const call1 = controller.expectOne(byId, '1');
+    selectedId.set('2');
+    fixture.detectChanges();
+    const call2 = controller.expectOne(byId, '2');
+
+    // Flush #2 first, then #1 out of order: active view stays on #2, while #1 is cached.
+    call2.flush({ id: '2', name: 'Two' });
+    await vi.waitFor(() => expect(detail.data()).toEqual({ id: '2', name: 'Two' }));
+
+    call1.flush({ id: '1', name: 'One' });
+    await Promise.resolve();
+    expect(detail.data()).toEqual({ id: '2', name: 'Two' });
+
+    // Switching back to '1' serves cached data with no new pending call.
+    selectedId.set('1');
+    fixture.detectChanges();
+    expect(detail.data()).toEqual({ id: '1', name: 'One' });
+    controller.expectNone(byId);
+
+    // Overlapping action calls settled out of order: latest call wins lastResult and status.
+    const act1Promise = action.runAsync('first');
+    const act2Promise = action.runAsync('second');
+    const [act1, act2] = controller.match(runTask);
+
+    act2.flush('SECOND');
+    await expect(act2Promise).resolves.toBe('SECOND');
+    expect(action.lastResult()).toBe('SECOND');
+    expect(action.isPending()).toBe(true);
+
+    const staleErr = new Error('stale action error');
+    act1.error(staleErr);
+    await expect(act1Promise).rejects.toBe(staleErr);
+    expect(action.lastResult()).toBe('SECOND');
+    expect(action.status()).toBe('success');
+    expect(action.isPending()).toBe(false);
+    controller.verify();
+  });
+
+  it('tracks deterministic loading, refetching, pending, and error states across query and action', async () => {
+    const list = defineQuery({
+      handler: (): Promise<Item[]> => Promise.reject(new Error('real handler must not run')),
+    });
+    const exportAll = defineAction({
+      handler: (): Promise<number> => Promise.reject(new Error('real handler must not run')),
+    });
+
+    TestBed.configureTestingModule({ providers: [provideGyroTesting()] });
+    const controller = TestBed.inject(GyroTestingController);
+
+    @Component({ selector: 'lib-seam-states-host', template: '' })
+    class Host {
+      readonly items = injectQuery(list);
+      readonly exportAll = injectAction(exportAll);
+    }
+
+    const fixture = TestBed.createComponent(Host);
+    fixture.detectChanges();
+    const { items, exportAll: action } = fixture.componentInstance;
+
+    // Initial load: isLoading and isFetching are both true.
+    expect(items.status()).toBe('pending');
+    expect(items.isLoading()).toBe(true);
+    expect(items.isFetching()).toBe(true);
+
+    controller.expectOne(list).flush([{ id: '1', name: 'Alpha' }]);
+    await vi.waitFor(() => expect(items.status()).toBe('success'));
+    expect(items.isLoading()).toBe(false);
+    expect(items.isFetching()).toBe(false);
+
+    // Refetch: isLoading stays false while isFetching is true and prior data remains visible.
+    items.invalidate();
+    expect(items.isLoading()).toBe(false);
+    expect(items.isFetching()).toBe(true);
+    expect(items.data()).toEqual([{ id: '1', name: 'Alpha' }]);
+
+    const refetchErr = new Error('refetch failed');
+    controller.expectOne(list).error(refetchErr);
+    await vi.waitFor(() => expect(items.status()).toBe('error'));
+    expect(items.error()).toBe(refetchErr);
+    expect(items.isFetching()).toBe(false);
+
+    // Action pending -> error -> retry -> success.
+    const failPromise = action.runAsync();
+    expect(action.isPending()).toBe(true);
+    expect(action.status()).toBe('pending');
+    const actErr = new Error('export failed');
+    controller.expectOne(exportAll).error(actErr);
+    await expect(failPromise).rejects.toBe(actErr);
+    expect(action.isPending()).toBe(false);
+    expect(action.status()).toBe('error');
+    expect(action.error()).toBe(actErr);
+
+    const okPromise = action.runAsync();
+    controller.expectOne(exportAll).flush(7);
+    await expect(okPromise).resolves.toBe(7);
+    expect(action.status()).toBe('success');
+    expect(action.lastResult()).toBe(7);
+    controller.verify();
+  });
+
+  it('shares cache and deduplicates fetches and mutation invalidations across separate components', async () => {
+    const list = defineQuery({
+      handler: (): Promise<Item[]> => Promise.reject(new Error('real handler must not run')),
+      tags: [itemTags.all()],
+    });
+    const rename = defineMutation({
+      handler: (_args: { id: string; name: string }): Promise<Item> =>
+        Promise.reject(new Error('real handler must not run')),
+      invalidates: [itemTags.all()],
+    });
+
+    TestBed.configureTestingModule({ providers: [provideGyroTesting()] });
+    const controller = TestBed.inject(GyroTestingController);
+
+    @Component({ selector: 'lib-seam-list-a', template: '' })
+    class ListA {
+      readonly items = injectQuery(list);
+    }
+
+    @Component({ selector: 'lib-seam-list-b', template: '' })
+    class ListB {
+      readonly items = injectQuery(list);
+    }
+
+    @Component({ selector: 'lib-seam-editor', template: '' })
+    class Editor {
+      readonly rename = injectMutation(rename);
+    }
+
+    const fixtureA = TestBed.createComponent(ListA);
+    const fixtureB = TestBed.createComponent(ListB);
+    const fixtureEditor = TestBed.createComponent(Editor);
+    fixtureA.detectChanges();
+    fixtureB.detectChanges();
+    fixtureEditor.detectChanges();
+
+    // Two distinct components share one pending request and one cache entry.
+    controller.expectOne(list).flush([{ id: '1', name: 'Initial' }]);
+    await vi.waitFor(() =>
+      expect(fixtureA.componentInstance.items.data()).toEqual([{ id: '1', name: 'Initial' }]),
+    );
+    expect(fixtureB.componentInstance.items.data()).toEqual([{ id: '1', name: 'Initial' }]);
+
+    // Mutation in a third component invalidates the shared tag and triggers one refetch for both.
+    const mutPromise = fixtureEditor.componentInstance.rename.mutateAsync({
+      id: '1',
+      name: 'Renamed',
+    });
+    controller.expectOne(rename, { id: '1', name: 'Renamed' }).flush({ id: '1', name: 'Renamed' });
+    await mutPromise;
+
+    controller.expectOne(list).flush([{ id: '1', name: 'Renamed' }]);
+    await vi.waitFor(() =>
+      expect(fixtureA.componentInstance.items.data()).toEqual([{ id: '1', name: 'Renamed' }]),
+    );
+    expect(fixtureB.componentInstance.items.data()).toEqual([{ id: '1', name: 'Renamed' }]);
+    controller.verify();
+  });
+
+  it('ignores late settlement of an aborted call after injectGyro().reset()', async () => {
+    const list = defineQuery({
+      handler: (): Promise<Item[]> => Promise.reject(new Error('real handler must not run')),
+    });
+
+    TestBed.configureTestingModule({ providers: [provideGyroTesting()] });
+    const controller = TestBed.inject(GyroTestingController);
+
+    @Component({ selector: 'lib-seam-abort-late-host', template: '' })
+    class Host {
+      readonly items = injectQuery(list);
+      readonly gyro = injectGyro();
+    }
+
+    const fixture = TestBed.createComponent(Host);
+    fixture.detectChanges();
+    const { items, gyro } = fixture.componentInstance;
+
+    const call = controller.expectOne(list);
+    gyro.reset();
+    expect(call.aborted).toBe(true);
+    expect(call.signal.aborted).toBe(true);
+
+    call.flush([{ id: '1', name: 'Stale after reset' }]);
+    await Promise.resolve();
+    expect(items.status()).toBe('idle');
+    expect(items.data()).toBeUndefined();
+    controller.verify();
+  });
+
+  it('handles Subscribable emissions, Subscribable errors, and async rejections in testDefinition()', async () => {
+    const unsubscribe = vi.fn();
+    const streamQuery = defineQuery({
+      handler: () => ({
+        subscribe: (observer: { next: (v: Item) => void }) => {
+          queueMicrotask(() => observer.next({ id: '1', name: 'Streamed' }));
+          return { unsubscribe };
+        },
+      }),
+    });
+
+    const streamErr = new Error('stream failed');
+    const failingStream = defineMutation({
+      handler: () => ({
+        subscribe: (observer: { error: (e: unknown) => void }) => {
+          queueMicrotask(() => observer.error(streamErr));
+          return { unsubscribe: () => undefined };
+        },
+      }),
+    });
+
+    const asyncErr = new Error('async failed');
+    const failingAction = defineAction({
+      handler: async (): Promise<string> => {
+        throw asyncErr;
+      },
+    });
+
+    await expect(testDefinition(streamQuery).run()).resolves.toEqual({
+      id: '1',
+      name: 'Streamed',
+    });
+    expect(unsubscribe).toHaveBeenCalledTimes(1);
+    await expect(testDefinition(failingStream).run()).rejects.toBe(streamErr);
+    await expect(testDefinition(failingAction).run()).rejects.toBe(asyncErr);
   });
 });
