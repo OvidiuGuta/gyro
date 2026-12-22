@@ -1,5 +1,7 @@
 # Testing kit
 
+**Status:** ready-for-review
+
 `ng-gyro/testing`: a component testing harness addressed by definition reference (declarative stubs and imperative pending/flush/error control over the real `QueryEngine`), plus a lightweight direct runner for unit-testing query, mutation, and action definitions without touching internal `.setup`.
 
 ## Decisions
