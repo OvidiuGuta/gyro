@@ -11,8 +11,14 @@ import {
   untracked,
 } from '@angular/core';
 import type { ActionDefinition } from './action';
-import { GYRO_CONFIG } from './config';
-import { ɵGYRO_HANDLER_INTERCEPTOR } from './interceptor';
+import type {
+  ChannelControls,
+  ChannelDefinition,
+  ChannelEventContext,
+  ResolvedChannel,
+} from './channel';
+import { GYRO_CONFIG } from './config-token';
+import { ɵGYRO_CHANNEL_INTERCEPTOR, ɵGYRO_HANDLER_INTERCEPTOR } from './interceptor';
 import type { MutationDefinition } from './mutation';
 import {
   normalizePollInterval,
@@ -69,6 +75,17 @@ interface DefinitionCache {
   readonly entries: Map<string, CacheEntry<unknown>>;
 }
 
+/** Per-channel runtime state owned by `QueryEngine` for one root injector. */
+interface ChannelRuntime {
+  readonly def: ChannelDefinition<never>;
+  /** Unique token identifying the current active connection; `undefined` when disconnected. */
+  session: object | undefined;
+  cleanup: (() => void) | undefined;
+  readonly pendingTags: Set<Tag>;
+  invalidateAll: boolean;
+  coalesceTimer: ReturnType<typeof setTimeout> | undefined;
+}
+
 /**
  * Gyro's cache for one root injector: owns the Setup Factory results, the Cache Entries, the
  * Tag Index and the idle set, and runs fetches.
@@ -79,8 +96,9 @@ interface DefinitionCache {
 @Injectable({ providedIn: 'root' })
 export class QueryEngine {
   private readonly injector = inject(EnvironmentInjector);
-  private readonly maxIdleEntries = inject(GYRO_CONFIG).maxIdleEntries;
+  private readonly maxIdleEntries: number;
   private readonly interceptor = inject(ɵGYRO_HANDLER_INTERCEPTOR, { optional: true });
+  private readonly channelInterceptor = inject(ɵGYRO_CHANNEL_INTERCEPTOR, { optional: true });
   private readonly document = inject(DOCUMENT, { optional: true });
   readonly isServer = isPlatformServer(inject(PLATFORM_ID));
   private readonly _epoch = signal(0);
@@ -89,7 +107,7 @@ export class QueryEngine {
   // Keyed by the definition object itself, a definition's identity being its module export.
   // `never` args admit every definition.
   private readonly definitions = new Map<QueryDefinition<never, unknown>, DefinitionCache>();
-  /** Resolved Setup Factory results for mutations and actions, cached once per root injector. */
+  /** Resolved Setup Factory results for mutations, actions, and channels, cached once per root injector. */
   private readonly setups = new Map<object, unknown>();
   /** Controllers for in-flight mutations and actions, aborted only by `reset()`. */
   private readonly activeWrites = new Set<AbortController>();
@@ -103,8 +121,26 @@ export class QueryEngine {
   private readonly idle = new Set<CacheEntry<unknown>>();
   /** Subscribed entries with an active poll interval, paused/resumed on tab visibility changes. */
   private readonly pollingEntries = new Set<CacheEntry<unknown>>();
+  /** Deduplicated Change Channel runtime records configured via `provideGyro({ channels })`. */
+  private readonly channelRuntimes: ChannelRuntime[];
+  /** Total active query subscriptions across all entries, used for 0->1 lazy channel activation. */
+  private activeSubscriberCount = 0;
+  private destroyed = false;
 
   constructor() {
+    const config = inject(GYRO_CONFIG);
+    this.maxIdleEntries = config.maxIdleEntries;
+    const uniqueChannels = [...new Set(config.channels)];
+    this.channelRuntimes = uniqueChannels.map((def) => ({
+      def,
+      session: undefined,
+      cleanup: undefined,
+      pendingTags: new Set(),
+      invalidateAll: false,
+      coalesceTimer: undefined,
+    }));
+    this.channelInterceptor?.register(uniqueChannels);
+
     const destroyRef = inject(DestroyRef);
     if (!this.isServer && this.document) {
       const doc = this.document;
@@ -113,10 +149,12 @@ export class QueryEngine {
       destroyRef.onDestroy(() => doc.removeEventListener('visibilitychange', onVisibilityChange));
     }
     destroyRef.onDestroy(() => {
+      this.destroyed = true;
       for (const entry of this.pollingEntries) {
         this.clearPollTimer(entry);
       }
       this.pollingEntries.clear();
+      this.disconnectChannels();
     });
   }
 
@@ -168,11 +206,18 @@ export class QueryEngine {
   ): void {
     // Untracked: subscribing reads and writes entry signals, and must not leak into a caller's reactive context.
     untracked(() => {
+      const isNew = !entry.subscribers.has(subscriber);
       entry.subscribers.set(
         subscriber,
         resolveSubscriberPollInterval(entry.pollIntervalMs, pollIntervalMs),
       );
       this.idle.delete(entry);
+      if (isNew) {
+        this.activeSubscriberCount++;
+        if (!this.isServer && !this.destroyed && this.activeSubscriberCount === 1) {
+          this.connectChannels();
+        }
+      }
       if (this.isServer || entry.isFetching()) return;
       if (entry.status() === 'success' && !entry.stale) {
         this.schedulePoll(entry);
@@ -236,6 +281,20 @@ export class QueryEngine {
       }
     }
     for (const entry of matched) this.invalidateEntry(entry);
+  }
+
+  /**
+   * Invalidates every cached entry across all definitions: refetches subscribed entries, queues a
+   * Trailing Refetch for fetching entries, and marks unsubscribed warm entries `stale` with zero
+   * background fetches. No-op on the server platform.
+   */
+  invalidateAllEntries(): void {
+    if (this.isServer) return;
+    for (const cache of this.definitions.values()) {
+      for (const entry of cache.entries.values()) {
+        this.invalidateEntry(entry);
+      }
+    }
   }
 
   /**
@@ -333,7 +392,8 @@ export class QueryEngine {
 
   /**
    * Drops every cached entry, clears the Tag Index and idle set, bumps the monotonic epoch,
-   * and aborts every in-flight query fetch and write. Safe when empty or on the server platform.
+   * disconnects every active Change Channel (cancelling pending coalescing timers), and aborts
+   * every in-flight query fetch and write. Safe when empty or on the server platform.
    */
   reset(): void {
     const controllers: AbortController[] = [...this.activeWrites];
@@ -349,6 +409,7 @@ export class QueryEngine {
             entry.controller = undefined;
           }
           entry.pendingRefetch = false;
+          entry.subscribers.clear();
           entry.evicted.set(true);
         }
         cache.entries.clear();
@@ -356,8 +417,10 @@ export class QueryEngine {
       this.tagIndex.clear();
       this.idle.clear();
       this.pollingEntries.clear();
+      this.activeSubscriberCount = 0;
     });
     for (const controller of controllers) controller.abort();
+    this.disconnectChannels();
   }
 
   /**
@@ -370,6 +433,7 @@ export class QueryEngine {
     // Untracked: rescheduling reads entry signals and must not leak into a caller's reactive context.
     untracked(() => {
       if (!entry.subscribers.delete(subscriber)) return;
+      this.activeSubscriberCount--;
       if (entry.subscribers.size === 0) {
         this.pollingEntries.delete(entry);
         this.clearPollTimer(entry);
@@ -567,6 +631,164 @@ export class QueryEngine {
     }
     void this.fetch(entry);
   }
+
+  /** Lazily resolves and connects every disconnected Change Channel (browser-only). */
+  private connectChannels() {
+    for (const runtime of this.channelRuntimes) {
+      if (runtime.session || this.destroyed || this.isServer) continue;
+      const resolved = this.resolveSetup(runtime.def);
+      const session = {};
+      runtime.session = session;
+      const isActive = () => runtime.session === session && !this.destroyed && !this.isServer;
+      const ctx: ChannelEventContext = {
+        invalidate: (...tags) => {
+          if (!isActive() || tags.length === 0) return;
+          this.enqueueChannelTags(runtime, resolved.coalesceMs, tags);
+        },
+        setQueryData: bindSetQueryData(this, isActive),
+      };
+      const controls: ChannelControls<unknown> = {
+        emit: (event) => {
+          if (!isActive()) return;
+          untracked(() => resolved.onEvent(event, ctx));
+        },
+        reconnect: () => {
+          if (!isActive()) return;
+          this.enqueueChannelReconnect(runtime, resolved);
+        },
+      };
+      let cleanup: void | (() => void);
+      try {
+        cleanup = this.channelInterceptor
+          ? this.channelInterceptor.connect(runtime.def, controls)
+          : resolved.connect(controls);
+      } catch (err) {
+        if (runtime.session === session) {
+          runtime.session = undefined;
+          this.clearChannelCoalesce(runtime);
+        }
+        throw err;
+      }
+      if (runtime.session !== session) {
+        if (typeof cleanup === 'function') cleanup();
+        if (this.activeSubscriberCount === 0) return;
+        continue;
+      }
+      runtime.cleanup = typeof cleanup === 'function' ? cleanup : undefined;
+    }
+  }
+
+  /** Disconnects every active Change Channel, cancels pending coalescing timers, and invokes cleanups. */
+  private disconnectChannels() {
+    const cleanups: (() => void)[] = [];
+    for (const runtime of this.channelRuntimes) {
+      this.clearChannelCoalesce(runtime);
+      runtime.session = undefined;
+      if (runtime.cleanup) {
+        cleanups.push(runtime.cleanup);
+        runtime.cleanup = undefined;
+      }
+    }
+    let firstError: unknown;
+    let hasError = false;
+    for (const cleanup of cleanups) {
+      try {
+        cleanup();
+      } catch (err) {
+        if (!hasError) {
+          hasError = true;
+          firstError = err;
+        }
+      }
+    }
+    if (hasError) throw firstError;
+  }
+
+  private enqueueChannelTags(runtime: ChannelRuntime, coalesceMs: number, tags: readonly Tag[]) {
+    if (coalesceMs === 0) {
+      this.invalidateTags(tags);
+      return;
+    }
+    for (const tag of tags) runtime.pendingTags.add(tag);
+    this.scheduleChannelFlush(runtime, coalesceMs);
+  }
+
+  private enqueueChannelReconnect(runtime: ChannelRuntime, resolved: ResolvedChannel) {
+    const { reconnectTags, coalesceMs } = resolved;
+    if (reconnectTags !== undefined) {
+      if (reconnectTags.length > 0) this.enqueueChannelTags(runtime, coalesceMs, reconnectTags);
+      return;
+    }
+    if (coalesceMs === 0) {
+      this.invalidateAllEntries();
+      return;
+    }
+    runtime.invalidateAll = true;
+    this.scheduleChannelFlush(runtime, coalesceMs);
+  }
+
+  private scheduleChannelFlush(runtime: ChannelRuntime, coalesceMs: number) {
+    if (runtime.coalesceTimer !== undefined) return;
+    const session = runtime.session;
+    runtime.coalesceTimer = setTimeout(() => {
+      runtime.coalesceTimer = undefined;
+      if (runtime.session !== session || this.destroyed || this.isServer) return;
+      this.flushChannel(runtime);
+    }, coalesceMs);
+  }
+
+  private flushChannel(runtime: ChannelRuntime) {
+    const invalidateAll = runtime.invalidateAll;
+    const tags = invalidateAll ? [] : [...runtime.pendingTags];
+    runtime.invalidateAll = false;
+    runtime.pendingTags.clear();
+    if (invalidateAll) {
+      this.invalidateAllEntries();
+    } else if (tags.length > 0) {
+      this.invalidateTags(tags);
+    }
+  }
+
+  private clearChannelCoalesce(runtime: ChannelRuntime) {
+    if (runtime.coalesceTimer !== undefined) {
+      clearTimeout(runtime.coalesceTimer);
+      runtime.coalesceTimer = undefined;
+    }
+    runtime.invalidateAll = false;
+    runtime.pendingTags.clear();
+  }
+}
+
+/**
+ * Creates a typed `setQueryData` dispatcher bound to `engine` (shared by `injectGyro()` and
+ * `ChannelEventContext`), disambiguating 2-arg zero-arg calls from 3-arg parameterized calls.
+ */
+export function bindSetQueryData(
+  engine: QueryEngine,
+  isActive?: () => boolean,
+): ChannelEventContext['setQueryData'] {
+  function setQueryData<TData>(
+    def: QueryDefinition<void, TData>,
+    updater: QueryDataUpdater<NoInfer<TData>>,
+  ): void;
+  function setQueryData<TArgs, TData>(
+    def: QueryDefinition<TArgs, TData>,
+    args: NoInfer<TArgs>,
+    updater: QueryDataUpdater<NoInfer<TData>>,
+  ): void;
+  function setQueryData<TArgs, TData>(
+    def: QueryDefinition<TArgs, TData>,
+    ...rest: [QueryDataUpdater<TData>] | [TArgs, QueryDataUpdater<TData>]
+  ): void {
+    if (isActive && !isActive()) return;
+    if (rest.length === 1) {
+      // Safe: the 2-arg overload is for zero-arg queries (`TArgs = void`), so `rest[0]` is the updater.
+      engine.setQueryData(def, undefined as TArgs, rest[0]);
+    } else {
+      engine.setQueryData(def, rest[0], rest[1]);
+    }
+  }
+  return setQueryData;
 }
 
 /** Resolves a subscriber's effective poll interval: `undefined` inherits the definition default; `false` or invalid numbers disable. */

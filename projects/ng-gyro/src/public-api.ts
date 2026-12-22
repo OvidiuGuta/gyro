@@ -4,6 +4,8 @@
 
 export { defineAction } from './lib/action';
 export type { ActionContext, ActionDefinition, ActionRef, ActionStatus } from './lib/action';
+export { defineChannel } from './lib/channel';
+export type { ChannelControls, ChannelDefinition, ChannelEventContext } from './lib/channel';
 export { provideGyro } from './lib/config';
 export type { GyroConfig } from './lib/config';
 export { injectAction } from './lib/inject-action';
@@ -30,6 +32,6 @@ export type {
 export { SchemaValidationError } from './lib/schema-validation';
 export { defineTag } from './lib/tag';
 export type { Tag } from './lib/tag';
-export { ɵGYRO_HANDLER_INTERCEPTOR } from './lib/interceptor';
-export type { ɵGyroHandlerInterceptor } from './lib/interceptor';
+export { ɵGYRO_CHANNEL_INTERCEPTOR, ɵGYRO_HANDLER_INTERCEPTOR } from './lib/interceptor';
+export type { ɵGyroChannelInterceptor, ɵGyroHandlerInterceptor } from './lib/interceptor';
 export { ɵcanonicalArgsKey } from './lib/query-engine';
