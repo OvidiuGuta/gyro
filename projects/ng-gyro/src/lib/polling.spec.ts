@@ -445,9 +445,23 @@ describe('injectQuery polling overrides, reactive intervals, and shortest-interv
     vi.useRealTimers();
   });
 
-  it('exports QueryOptions and infers types for zero-arg, zero-arg with SKIP, and parameterized injectQuery calls with options', async () => {
+  it('exports QueryOptions and infers types for defineQuery, zero-arg, zero-arg with SKIP, and parameterized injectQuery calls with options', async () => {
     expectTypeOf<QueryOptions['pollIntervalMs']>().toEqualTypeOf<
       number | false | undefined | (() => number | false | undefined)
+    >();
+
+    const directPolled = defineQuery({
+      handler: () => Promise.resolve<Task[]>([]),
+      pollIntervalMs: 1000,
+    });
+    const factoryPolled = defineQuery(() => ({
+      handler: (_id: string) => Promise.resolve<unknown>({}),
+      schema: TaskSchema,
+      pollIntervalMs: 2000,
+    }));
+    expectTypeOf(directPolled).toEqualTypeOf<QueryDefinition<void, Task[]>>();
+    expectTypeOf(factoryPolled).toEqualTypeOf<
+      QueryDefinition<string, typeof TaskSchema.infer>
     >();
 
     const { query: list, calls: listCalls } = polledQueuedQuery<Task[]>({});
@@ -519,6 +533,19 @@ describe('injectQuery polling overrides, reactive intervals, and shortest-interv
     expect(param.handler).toHaveBeenCalledTimes(1);
     await vi.advanceTimersByTimeAsync(1);
     expect(param.handler).toHaveBeenCalledTimes(2);
+  });
+
+  it('overrides a defineQuery default pollIntervalMs with a slower static interval at injectQuery', async () => {
+    const { query, handler, calls } = polledQueuedQuery<Task[]>({ pollIntervalMs: 500 });
+    mountQueryWithOptions(query, { pollIntervalMs: 1500 });
+
+    calls[0].resolve([{ id: '1', title: 'v1' }]);
+    await flushMicrotasks();
+
+    await vi.advanceTimersByTimeAsync(1499);
+    expect(handler).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(handler).toHaveBeenCalledTimes(2);
   });
 
   it('disables polling with pollIntervalMs: false even when defineQuery sets a default', async () => {
