@@ -1,4 +1,4 @@
-import { Component, PLATFORM_ID, signal, type Signal } from '@angular/core';
+import { Component, DOCUMENT, PLATFORM_ID, signal, type Signal } from '@angular/core';
 import { TestBed } from '@angular/core/testing';
 import { type } from 'arktype';
 import { type QueryOptions } from '../public-api';
@@ -793,5 +793,187 @@ describe('injectQuery polling overrides, reactive intervals, and shortest-interv
     interval.set(1000);
     fixture.detectChanges();
     expect(handler).toHaveBeenCalledTimes(3);
+  });
+});
+
+describe('hidden-tab pause and visible-tab catch-up', () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.useRealTimers();
+  });
+
+  function createVisibilityController() {
+    const doc = TestBed.inject(DOCUMENT);
+    let state: DocumentVisibilityState = 'visible';
+    vi.spyOn(doc, 'visibilityState', 'get').mockImplementation(() => state);
+    const setVisibility = (next: DocumentVisibilityState) => {
+      state = next;
+      doc.dispatchEvent(new Event('visibilitychange'));
+    };
+    return { doc, setVisibility };
+  }
+
+  it('pauses all active poll timers when document.visibilityState transitions to hidden and fires no poll fetches while hidden', async () => {
+    const { setVisibility } = createVisibilityController();
+    const fast = polledQueuedQuery<Task[]>({ pollIntervalMs: 500 });
+    const slow = polledQueuedQuery<Task[]>({ pollIntervalMs: 1000 });
+
+    mountQuery(fast.query);
+    mountQuery(slow.query);
+
+    fast.calls[0].resolve([{ id: '1', title: 'f1' }]);
+    slow.calls[0].resolve([{ id: '1', title: 's1' }]);
+    await flushMicrotasks();
+    expect(vi.getTimerCount()).toBe(2);
+
+    await vi.advanceTimersByTimeAsync(200);
+    setVisibility('hidden');
+    expect(vi.getTimerCount()).toBe(0);
+
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(fast.handler).toHaveBeenCalledTimes(1);
+    expect(slow.handler).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not schedule a poll timer when an in-flight fetch settles while the tab is hidden', async () => {
+    const { setVisibility } = createVisibilityController();
+    const { query, handler, calls } = polledQueuedQuery<Task[]>({ pollIntervalMs: 1000 });
+
+    mountQuery(query);
+    expect(handler).toHaveBeenCalledTimes(1);
+
+    setVisibility('hidden');
+    calls[0].resolve([{ id: '1', title: 'v1' }]);
+    await flushMicrotasks();
+    expect(vi.getTimerCount()).toBe(0);
+
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(handler).toHaveBeenCalledTimes(1);
+  });
+
+  it('waits only the remaining time when returning to visible before the interval has elapsed since lastSettledAt', async () => {
+    const { setVisibility } = createVisibilityController();
+    const { query, handler, calls } = polledQueuedQuery<Task[]>({ pollIntervalMs: 1000 });
+
+    mountQuery(query);
+    calls[0].resolve([{ id: '1', title: 'v1' }]);
+    await flushMicrotasks();
+
+    // Hide at t=300, return to visible at t=700 -> remaining = 1000 - 700 = 300ms.
+    await vi.advanceTimersByTimeAsync(300);
+    setVisibility('hidden');
+    expect(vi.getTimerCount()).toBe(0);
+    await vi.advanceTimersByTimeAsync(400);
+    setVisibility('visible');
+
+    expect(handler).toHaveBeenCalledTimes(1);
+    expect(vi.getTimerCount()).toBe(1);
+
+    await vi.advanceTimersByTimeAsync(299);
+    expect(handler).toHaveBeenCalledTimes(1);
+
+    await vi.advanceTimersByTimeAsync(1);
+    expect(handler).toHaveBeenCalledTimes(2);
+
+    calls[1].resolve([{ id: '1', title: 'v2' }]);
+    await flushMicrotasks();
+
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(handler).toHaveBeenCalledTimes(3);
+  });
+
+  it('refetches immediately when returning to visible after the interval has elapsed (overdue) and resumes fixed-delay cadence after settlement', async () => {
+    const { setVisibility } = createVisibilityController();
+    const { query, handler, calls } = polledQueuedQuery<Task[]>({ pollIntervalMs: 1000 });
+
+    mountQuery(query);
+    calls[0].resolve([{ id: '1', title: 'v1' }]);
+    await flushMicrotasks();
+
+    // Hide at t=300, stay hidden until t=1500 (overdue by 500ms).
+    await vi.advanceTimersByTimeAsync(300);
+    setVisibility('hidden');
+    await vi.advanceTimersByTimeAsync(1200);
+    expect(handler).toHaveBeenCalledTimes(1);
+
+    setVisibility('visible');
+    expect(handler).toHaveBeenCalledTimes(2);
+
+    // Settlement takes 200ms -> next poll fires 1000ms after settlement.
+    await vi.advanceTimersByTimeAsync(200);
+    calls[1].resolve([{ id: '1', title: 'v2' }]);
+    await flushMicrotasks();
+
+    await vi.advanceTimersByTimeAsync(999);
+    expect(handler).toHaveBeenCalledTimes(2);
+
+    await vi.advanceTimersByTimeAsync(1);
+    expect(handler).toHaveBeenCalledTimes(3);
+  });
+
+  it('leaves non-polling queries and pollIntervalMs: false queries unaffected by visibility transitions', async () => {
+    const { setVisibility } = createVisibilityController();
+    const polling = polledQueuedQuery<Task[]>({ pollIntervalMs: 1000 });
+    const plain = polledQueuedQuery<Task[]>({});
+    const disabled = polledQueuedQuery<Task[]>({ pollIntervalMs: 1000 });
+
+    mountQuery(polling.query);
+    mountQuery(plain.query);
+    mountQueryWithOptions(disabled.query, { pollIntervalMs: false });
+
+    polling.calls[0].resolve([{ id: '1', title: 'p1' }]);
+    plain.calls[0].resolve([{ id: '1', title: 'n1' }]);
+    disabled.calls[0].resolve([{ id: '1', title: 'd1' }]);
+    await flushMicrotasks();
+
+    setVisibility('hidden');
+    await vi.advanceTimersByTimeAsync(5000);
+    setVisibility('visible');
+
+    expect(polling.handler).toHaveBeenCalledTimes(2);
+    expect(plain.handler).toHaveBeenCalledTimes(1);
+    expect(disabled.handler).toHaveBeenCalledTimes(1);
+  });
+
+  it('registers at most one visibilitychange listener per root injector on DOCUMENT and removes it on root injector destruction', async () => {
+    const doc = TestBed.inject(DOCUMENT);
+    const addSpy = vi.spyOn(doc, 'addEventListener');
+    const removeSpy = vi.spyOn(doc, 'removeEventListener');
+
+    const first = polledQueuedQuery<Task[]>({ pollIntervalMs: 1000 });
+    const second = polledQueuedQuery<Task[]>({ pollIntervalMs: 500 });
+
+    mountQuery(first.query);
+    mountQuery(second.query);
+    mountQuery(first.query);
+
+    const visibilityAdds = addSpy.mock.calls.filter(([event]) => event === 'visibilitychange');
+    expect(visibilityAdds).toHaveLength(1);
+    const registeredListener = visibilityAdds[0][1];
+
+    TestBed.resetTestingModule();
+
+    const visibilityRemoves = removeSpy.mock.calls.filter(
+      ([event, listener]) => event === 'visibilitychange' && listener === registeredListener,
+    );
+    expect(visibilityRemoves).toHaveLength(1);
+  });
+
+  it('registers no visibilitychange listener on the server platform (SSR)', () => {
+    TestBed.configureTestingModule({
+      providers: [{ provide: PLATFORM_ID, useValue: 'server' }],
+    });
+    const doc = TestBed.inject(DOCUMENT);
+    const addSpy = vi.spyOn(doc, 'addEventListener');
+
+    const { query } = polledQueuedQuery<Task[]>({ pollIntervalMs: 1000 });
+    mountQuery(query);
+
+    const visibilityAdds = addSpy.mock.calls.filter(([event]) => event === 'visibilitychange');
+    expect(visibilityAdds).toHaveLength(0);
   });
 });

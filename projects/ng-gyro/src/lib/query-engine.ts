@@ -1,6 +1,7 @@
 import { isPlatformServer } from '@angular/common';
 import {
   DestroyRef,
+  DOCUMENT,
   EnvironmentInjector,
   inject,
   Injectable,
@@ -78,6 +79,7 @@ export class QueryEngine {
   private readonly injector = inject(EnvironmentInjector);
   private readonly maxIdleEntries = inject(GYRO_CONFIG).maxIdleEntries;
   private readonly interceptor = inject(ɵGYRO_HANDLER_INTERCEPTOR, { optional: true });
+  private readonly document = inject(DOCUMENT, { optional: true });
   readonly isServer = isPlatformServer(inject(PLATFORM_ID));
   private readonly _epoch = signal(0);
   /** Monotonic generation bumped on `reset()`, so refs detach and pre-reset work can be distinguished. */
@@ -97,14 +99,22 @@ export class QueryEngine {
    * once its last subscriber leaves, or once the caller that looked it up releases it unsubscribed.
    */
   private readonly idle = new Set<CacheEntry<unknown>>();
+  /** Subscribed entries with an active poll interval, paused/resumed on tab visibility changes. */
+  private readonly pollingEntries = new Set<CacheEntry<unknown>>();
 
   constructor() {
-    inject(DestroyRef).onDestroy(() => {
-      for (const cache of this.definitions.values()) {
-        for (const entry of cache.entries.values()) {
-          this.clearPollTimer(entry);
-        }
+    const destroyRef = inject(DestroyRef);
+    if (!this.isServer && this.document) {
+      const doc = this.document;
+      const onVisibilityChange = () => this.handleVisibilityChange();
+      doc.addEventListener('visibilitychange', onVisibilityChange);
+      destroyRef.onDestroy(() => doc.removeEventListener('visibilitychange', onVisibilityChange));
+    }
+    destroyRef.onDestroy(() => {
+      for (const entry of this.pollingEntries) {
+        this.clearPollTimer(entry);
       }
+      this.pollingEntries.clear();
     });
   }
 
@@ -295,6 +305,7 @@ export class QueryEngine {
       }
       this.tagIndex.clear();
       this.idle.clear();
+      this.pollingEntries.clear();
     });
     for (const controller of controllers) controller.abort();
   }
@@ -310,6 +321,7 @@ export class QueryEngine {
     untracked(() => {
       if (!entry.subscribers.delete(subscriber)) return;
       if (entry.subscribers.size === 0) {
+        this.pollingEntries.delete(entry);
         this.clearPollTimer(entry);
       } else {
         this.schedulePoll(entry);
@@ -340,6 +352,7 @@ export class QueryEngine {
    * flagged evicted for any ref that looked it up but has not subscribed yet.
    */
   private evict(entry: CacheEntry<unknown>) {
+    this.pollingEntries.delete(entry);
     this.clearPollTimer(entry);
     this.idle.delete(entry);
     entry.removeFromDefinition();
@@ -435,6 +448,27 @@ export class QueryEngine {
     }
   }
 
+  /** Returns true when the browser tab is hidden (`document.visibilityState === 'hidden'`). */
+  private isHidden(): boolean {
+    return this.document?.visibilityState === 'hidden';
+  }
+
+  /** Pauses all active poll timers on hidden and resumes subscribed polling entries on visible. */
+  private handleVisibilityChange() {
+    // Untracked: visibility callbacks read/write entry signals and must not leak into any reactive context.
+    untracked(() => {
+      if (this.isHidden()) {
+        for (const entry of this.pollingEntries) {
+          this.clearPollTimer(entry);
+        }
+      } else {
+        for (const entry of this.pollingEntries) {
+          this.schedulePoll(entry);
+        }
+      }
+    });
+  }
+
   /**
    * Schedules the next fixed-delay poll tick for `entry` based on `lastSettledAt`.
    * Fetches immediately when overdue (`remaining <= 0`); otherwise schedules a single `setTimeout`.
@@ -446,9 +480,13 @@ export class QueryEngine {
       interval === undefined ||
       this.isServer ||
       entry.subscribers.size === 0 ||
-      entry.evicted() ||
-      entry.isFetching()
+      entry.evicted()
     ) {
+      this.pollingEntries.delete(entry);
+      return;
+    }
+    this.pollingEntries.add(entry);
+    if (entry.isFetching() || this.isHidden()) {
       return;
     }
     const remaining =
@@ -465,7 +503,13 @@ export class QueryEngine {
 
   /** Executes a scheduled poll tick, coalescing non-trailing if a fetch is already in flight. */
   private onPollTick(entry: CacheEntry<unknown>) {
-    if (this.isServer || entry.evicted() || entry.subscribers.size === 0 || entry.isFetching()) {
+    if (
+      this.isServer ||
+      this.isHidden() ||
+      entry.evicted() ||
+      entry.subscribers.size === 0 ||
+      entry.isFetching()
+    ) {
       return;
     }
     void this.fetch(entry);
