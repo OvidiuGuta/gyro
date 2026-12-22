@@ -1,5 +1,6 @@
 import { isPlatformServer } from '@angular/common';
 import {
+  DestroyRef,
   EnvironmentInjector,
   inject,
   Injectable,
@@ -33,15 +34,21 @@ export class CacheEntry<TData> {
   pendingRefetch = false;
   /** The controller whose `signal` the in-flight fetch's handler holds; unset once it settles. */
   controller: AbortController | undefined;
+  /** Timestamp (`Date.now()`) of the last fetch settlement (success or error), for fixed-delay polling. */
+  lastSettledAt: number | undefined;
+  /** Pending fixed-delay poll timer handle, cleared on fetch start, zero subscribers, eviction, or reset. */
+  pollTimer: ReturnType<typeof setTimeout> | undefined;
 
   /**
    * @param run the definition's handler bound to this entry's args
    * @param tags the tags resolved from this entry's args
+   * @param pollIntervalMs normalized positive finite default polling interval, or `undefined` when disabled
    * @param removeFromDefinition drops this entry from its definition's entries, on eviction
    */
   constructor(
     readonly run: (ctx: QueryContext) => Promise<TData>,
     readonly tags: readonly Tag[],
+    readonly pollIntervalMs: number | undefined,
     readonly removeFromDefinition: () => void,
   ) {}
 }
@@ -84,6 +91,16 @@ export class QueryEngine {
    */
   private readonly idle = new Set<CacheEntry<unknown>>();
 
+  constructor() {
+    inject(DestroyRef).onDestroy(() => {
+      for (const cache of this.definitions.values()) {
+        for (const entry of cache.entries.values()) {
+          this.clearPollTimer(entry);
+        }
+      }
+    });
+  }
+
   /**
    * The entry for `def` and `args`, created on first use. Args equal in value share one entry.
    * The first call for `def` runs its Setup Factory.
@@ -109,7 +126,9 @@ export class QueryEngine {
       ? // Safe: the interceptor returns `TData` for `def`, bypassing the real handler and schema.
         (ctx: QueryContext) => interceptor.execute(def, args, ctx) as Promise<TData>
       : (ctx: QueryContext) => query.handler(args, ctx);
-    const entry = new CacheEntry(run, query.tags(args), () => cache.entries.delete(key));
+    const entry = new CacheEntry(run, query.tags(args), query.pollIntervalMs, () =>
+      cache.entries.delete(key),
+    );
     cache.entries.set(key, entry);
     for (const tag of entry.tags) {
       const tagged = this.tagIndex.get(tag) ?? new Set();
@@ -127,7 +146,9 @@ export class QueryEngine {
     untracked(() => {
       entry.subscribers++;
       this.idle.delete(entry);
-      if (this.isServer || (entry.status() === 'success' && !entry.stale) || entry.isFetching()) {
+      if (this.isServer || entry.isFetching()) return;
+      if (entry.status() === 'success' && !entry.stale) {
+        this.schedulePoll(entry);
         return;
       }
       void this.fetch(entry);
@@ -228,6 +249,7 @@ export class QueryEngine {
       this._epoch.update((n) => n + 1);
       for (const cache of this.definitions.values()) {
         for (const entry of cache.entries.values()) {
+          this.clearPollTimer(entry);
           if (entry.controller) {
             controllers.push(entry.controller);
             entry.controller = undefined;
@@ -250,6 +272,9 @@ export class QueryEngine {
    */
   unsubscribe(entry: CacheEntry<unknown>): void {
     entry.subscribers--;
+    if (entry.subscribers === 0) {
+      this.clearPollTimer(entry);
+    }
     this.release(entry);
   }
 
@@ -275,6 +300,7 @@ export class QueryEngine {
    * flagged evicted for any ref that looked it up but has not subscribed yet.
    */
   private evict(entry: CacheEntry<unknown>) {
+    this.clearPollTimer(entry);
     this.idle.delete(entry);
     entry.removeFromDefinition();
     entry.evicted.set(true);
@@ -316,6 +342,7 @@ export class QueryEngine {
    * (and the entry is not evicted on a non-server platform), or marks the entry `stale` otherwise.
    */
   private async fetch<TData>(entry: CacheEntry<TData>) {
+    this.clearPollTimer(entry);
     entry.stale = false;
     entry.isFetching.set(true);
     const controller = new AbortController();
@@ -333,6 +360,7 @@ export class QueryEngine {
       entry.status.set('error');
     } finally {
       if (entry.controller === controller) entry.controller = undefined;
+      if (!entry.evicted()) entry.lastSettledAt = Date.now();
       if (entry.pendingRefetch) {
         entry.pendingRefetch = false;
         if (entry.subscribers > 0 && !entry.evicted() && !this.isServer) {
@@ -343,8 +371,53 @@ export class QueryEngine {
         }
       } else {
         entry.isFetching.set(false);
+        this.schedulePoll(entry);
       }
     }
+  }
+
+  /** Clears any pending poll timer on `entry`. */
+  private clearPollTimer(entry: CacheEntry<unknown>) {
+    if (entry.pollTimer !== undefined) {
+      clearTimeout(entry.pollTimer);
+      entry.pollTimer = undefined;
+    }
+  }
+
+  /**
+   * Schedules the next fixed-delay poll tick for `entry` based on `lastSettledAt`.
+   * Fetches immediately when overdue (`remaining <= 0`); otherwise schedules a single `setTimeout`.
+   */
+  private schedulePoll(entry: CacheEntry<unknown>) {
+    this.clearPollTimer(entry);
+    const interval = entry.pollIntervalMs;
+    if (
+      interval === undefined ||
+      this.isServer ||
+      entry.subscribers === 0 ||
+      entry.evicted() ||
+      entry.isFetching()
+    ) {
+      return;
+    }
+    const remaining =
+      entry.lastSettledAt === undefined ? interval : interval - (Date.now() - entry.lastSettledAt);
+    if (remaining <= 0) {
+      void this.fetch(entry);
+      return;
+    }
+    entry.pollTimer = setTimeout(() => {
+      entry.pollTimer = undefined;
+      this.onPollTick(entry);
+    }, remaining);
+  }
+
+  /** Executes a scheduled poll tick, coalescing non-trailing if a fetch is already in flight. */
+  private onPollTick(entry: CacheEntry<unknown>) {
+    if (this.isServer || entry.evicted() || entry.subscribers === 0 || entry.isFetching()) {
+      return;
+    }
+    void this.fetch(entry);
   }
 }
 
