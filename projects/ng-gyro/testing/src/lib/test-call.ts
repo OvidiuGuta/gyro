@@ -49,17 +49,3 @@ export function createTestCall<TArgs, TData>(
 
   return { call, promise };
 }
-
-/**
- * Serializes JSON-like args to a canonical key: object keys sorted, `undefined` fields dropped.
- * Matches `QueryEngine`'s args key serialization; `undefined` args give the empty key.
- */
-export function canonicalArgsKey(args: unknown): string {
-  return (
-    JSON.stringify(args, (_key, value: unknown) =>
-      typeof value === 'object' && value !== null && !Array.isArray(value)
-        ? Object.fromEntries(Object.entries(value).sort(([a], [b]) => (a < b ? -1 : 1)))
-        : value,
-    ) ?? ''
-  );
-}

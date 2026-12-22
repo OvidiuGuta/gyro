@@ -591,7 +591,7 @@ describe('provideGyroTesting & GyroTestingController', () => {
       const pingStub = stub(ping, async () => true);
 
       // Type-level negative checks: mismatched static values, return types, or arg types fail tsc.
-      if (false as boolean) {
+      void (() => {
         // @ts-expect-error static value must match Item[]
         stub(list, 'not-an-array');
         // @ts-expect-error zero-arg handler return must match Item[] | Promise<Item[]>
@@ -600,7 +600,7 @@ describe('provideGyroTesting & GyroTestingController', () => {
         stub(byId, (id: number) => ({ id: String(id), name: '' }));
         // @ts-expect-error handler return must match Item | Promise<Item>
         stub(byId, (id) => id);
-      }
+      });
 
       TestBed.configureTestingModule({
         providers: [provideGyroTesting(listStub, byIdStub, renameStub, pingStub)],
@@ -670,10 +670,11 @@ describe('provideGyroTesting & GyroTestingController', () => {
 
       const seenSignals: AbortSignal[] = [];
 
-      if (false as boolean) {
+      // Type-level negative check: mismatched error factory arg type fails tsc.
+      void (() => {
         // @ts-expect-error error factory arg type must match string
         stubError(byId, (id: number) => new Error(String(id)));
-      }
+      });
 
       TestBed.configureTestingModule({
         providers: [

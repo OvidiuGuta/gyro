@@ -25,3 +25,4 @@ export { defineTag } from './lib/tag';
 export type { Tag } from './lib/tag';
 export { ɵGYRO_HANDLER_INTERCEPTOR } from './lib/interceptor';
 export type { ɵGyroHandlerInterceptor } from './lib/interceptor';
+export { ɵcanonicalArgsKey } from './lib/query-engine';

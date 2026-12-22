@@ -97,7 +97,7 @@ export class QueryEngine {
     // Safe, both casts: `cache` was created by `setUp` from `def`, so its query and every entry
     // under it carry `def`'s args and data types.
     const query = cache.query as ResolvedQuery<TArgs, TData>;
-    const key = argsKey(args);
+    const key = ɵcanonicalArgsKey(args);
     const existing = cache.entries.get(key) as CacheEntry<TData> | undefined;
     if (existing) {
       this.idle.delete(existing);
@@ -351,8 +351,9 @@ export class QueryEngine {
 /**
  * Serializes JSON-like args to a stable key: object keys sorted, `undefined` fields dropped.
  * A zero-arg query's `undefined` args give the empty key.
+ * Internal: shared with `ng-gyro/testing` for args matching.
  */
-function argsKey(args: unknown): string {
+export function ɵcanonicalArgsKey(args: unknown): string {
   return (
     JSON.stringify(args, (_key, value: unknown) =>
       typeof value === 'object' && value !== null && !Array.isArray(value)

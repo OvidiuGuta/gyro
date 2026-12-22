@@ -5,18 +5,14 @@ import {
   type EnvironmentProviders,
 } from '@angular/core';
 import {
+  ɵcanonicalArgsKey,
   ɵGYRO_HANDLER_INTERCEPTOR,
   type ActionDefinition,
   type MutationDefinition,
   type QueryDefinition,
   type ɵGyroHandlerInterceptor,
 } from 'ng-gyro';
-import {
-  canonicalArgsKey,
-  createTestCall,
-  type MatchPredicate,
-  type TestCall,
-} from './test-call';
+import { createTestCall, type MatchPredicate, type TestCall } from './test-call';
 
 /** Any Gyro query, mutation, or action definition. */
 type AnyDefinition<TArgs, TData> =
@@ -145,7 +141,7 @@ function matchesEntry<TArgs>(
     // Safe: `entry.def === def` guarantees `entry.call.args` has `def`'s `TArgs` type.
     return (matcher as MatchPredicate<TArgs>)(entry.call.args as TArgs);
   }
-  return canonicalArgsKey(entry.call.args) === canonicalArgsKey(matcher);
+  return ɵcanonicalArgsKey(entry.call.args) === ɵcanonicalArgsKey(matcher);
 }
 
 /** Controls intercepted Gyro calls in `TestBed` tests. */

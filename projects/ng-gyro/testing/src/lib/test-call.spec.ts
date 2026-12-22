@@ -1,4 +1,5 @@
-import { canonicalArgsKey, createTestCall } from './test-call';
+import { ɵcanonicalArgsKey } from 'ng-gyro';
+import { createTestCall } from './test-call';
 
 describe('TestCall', () => {
   it('exposes args, signal, and live aborted state', () => {
@@ -37,18 +38,18 @@ describe('TestCall', () => {
   });
 });
 
-describe('canonicalArgsKey', () => {
+describe('ɵcanonicalArgsKey', () => {
   it('normalizes key order (including nested objects) and ignores undefined fields', () => {
-    expect(canonicalArgsKey({ b: 2, a: 1 })).toBe(canonicalArgsKey({ a: 1, b: 2 }));
-    expect(canonicalArgsKey({ a: { y: 2, x: 1 }, b: undefined })).toBe(
-      canonicalArgsKey({ a: { x: 1, y: 2 } }),
+    expect(ɵcanonicalArgsKey({ b: 2, a: 1 })).toBe(ɵcanonicalArgsKey({ a: 1, b: 2 }));
+    expect(ɵcanonicalArgsKey({ a: { y: 2, x: 1 }, b: undefined })).toBe(
+      ɵcanonicalArgsKey({ a: { x: 1, y: 2 } }),
     );
   });
 
   it('distinguishes primitives, null, undefined, and array element order', () => {
-    expect(canonicalArgsKey(undefined)).toBe('');
-    expect(canonicalArgsKey(null)).toBe('null');
-    expect(canonicalArgsKey([1, 2])).not.toBe(canonicalArgsKey([2, 1]));
-    expect(canonicalArgsKey('1')).not.toBe(canonicalArgsKey(1));
+    expect(ɵcanonicalArgsKey(undefined)).toBe('');
+    expect(ɵcanonicalArgsKey(null)).toBe('null');
+    expect(ɵcanonicalArgsKey([1, 2])).not.toBe(ɵcanonicalArgsKey([2, 1]));
+    expect(ɵcanonicalArgsKey('1')).not.toBe(ɵcanonicalArgsKey(1));
   });
 });
