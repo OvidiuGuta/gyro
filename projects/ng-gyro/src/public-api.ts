@@ -21,6 +21,7 @@ export type {
 export { defineQuery } from './lib/query';
 export type {
   QueryContext,
+  QueryDataUpdater,
   QueryDefinition,
   QueryOptions,
   QueryRef,
