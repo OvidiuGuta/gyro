@@ -155,6 +155,35 @@ describe('TaskDetail', () => {
     gyro.verify();
   });
 
+  it('shows an edit at once while the save is pending, and undoes it with an error message when it fails', async () => {
+    const fixture = mount('2', stub(tasks.byId, seed[1]));
+    const gyro = TestBed.inject(GyroTestingController);
+    const element: HTMLElement = fixture.nativeElement;
+    const title = () => element.querySelector('h1')?.textContent?.trim();
+    await vi.waitFor(async () => {
+      await fixture.whenStable();
+      expect(title()).toBe(seed[1].title);
+    });
+    gyro.clearStub(tasks.byId);
+
+    const input = getElement<HTMLInputElement>(element, 'input[name="title"]');
+    input.value = 'Edited';
+    input.dispatchEvent(new Event('input'));
+    fixture.detectChanges();
+    getElement<HTMLFormElement>(element, 'form').dispatchEvent(new Event('submit'));
+    fixture.detectChanges();
+    expect(title()).toBe('Edited');
+    gyro.expectNone(tasks.byId);
+    const save = gyro.expectOne(tasks.update, { id: '2', title: 'Edited' });
+
+    save.error(new Error('Server error'));
+    await vi.waitFor(() => gyro.expectOne(tasks.byId, '2').flush(seed[1]));
+    await fixture.whenStable();
+    expect(title()).toBe(seed[1].title);
+    expect(element.textContent).toContain('Could not save changes');
+    gyro.verify();
+  });
+
   it('re-fetches tasks.byId when Refresh is clicked', async () => {
     const fixture = mount('2');
     const gyro = TestBed.inject(GyroTestingController);

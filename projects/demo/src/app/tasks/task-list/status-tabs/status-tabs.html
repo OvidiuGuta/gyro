@@ -1,0 +1,15 @@
+<nav aria-label="Filter by status" class="flex gap-2">
+  @for (tab of tabs; track tab.label) {
+    <a
+      routerLink="/"
+      [queryParams]="{ status: tab.status }"
+      [attr.aria-current]="tab.status === current() ? 'page' : null"
+      class="flex items-center gap-1.5 rounded-md border border-zinc-700 px-2.5 py-1 text-xs font-medium text-zinc-200 hover:bg-zinc-800 aria-[current=page]:border-violet-400/40 aria-[current=page]:bg-violet-500/10 aria-[current=page]:text-violet-300"
+    >
+      @if (tab.status) {
+        <app-status-dot [status]="tab.status" />
+      }
+      {{ tab.label }}
+    </a>
+  }
+</nav>

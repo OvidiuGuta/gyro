@@ -1,6 +1,7 @@
 import { computed, DestroyRef, effect, inject, signal, untracked } from '@angular/core';
+import type { CacheEntry } from './cache-entry';
 import type { PollIntervalInput, QueryDefinition, QueryOptions, QueryRef } from './query';
-import { type CacheEntry, QueryEngine } from './query-engine';
+import { QueryEngine } from './query-engine';
 
 /** Passed as args to hold a query back until its args exist; its ref reports `status` `idle`. */
 export const SKIP: unique symbol = Symbol('SKIP');
@@ -101,12 +102,12 @@ export function injectQuery<TArgs, TData>(
   });
 
   return {
-    data: computed(() => entry()?.serverData()),
+    data: computed(() => entry()?.data()),
     error: computed(() => entry()?.error()),
     status: computed(() => entry()?.status() ?? 'idle'),
     isLoading: computed(() => {
       const current = entry();
-      return !!current && current.isFetching() && current.serverData() === undefined;
+      return !!current && current.isFetching() && current.data() === undefined;
     }),
     isFetching: computed(() => entry()?.isFetching() ?? false),
     invalidate: () => {

@@ -13,18 +13,6 @@ import { QueryEngine } from './query-engine';
 export function injectAction<TArgs, TData>(
   def: ActionDefinition<TArgs, TData>,
 ): ActionRef<TArgs, TData> {
-  const engine = inject(QueryEngine);
-  const { isPending, lastResult, error, status, fire, fireAsync, reset } = createCallRef(
-    engine,
-    (args: TArgs) => engine.runAction(def, args),
-  );
-  return {
-    isPending,
-    lastResult,
-    error,
-    status,
-    run: fire,
-    runAsync: fireAsync,
-    reset,
-  };
+  const { fire, fireAsync, ...state } = createCallRef(inject(QueryEngine), def);
+  return { ...state, run: fire, runAsync: fireAsync };
 }

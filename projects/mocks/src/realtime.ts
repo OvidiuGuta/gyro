@@ -6,7 +6,7 @@ export interface SseTaskChangedEvent {
   readonly taskId: string;
 }
 
-/** Payload pushed over `/ws/updates` carrying the updated task for direct cache writes. */
+/** Payload pushed over `/ws/updates` carrying the updated task, for a Cache Update with no refetch. */
 export interface WsTaskPushEvent {
   readonly type: 'task:updated';
   readonly task: Task;

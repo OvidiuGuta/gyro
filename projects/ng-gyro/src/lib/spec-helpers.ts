@@ -1,6 +1,9 @@
 import { Component, signal } from '@angular/core';
 import { TestBed } from '@angular/core/testing';
+import { type GyroHandle, injectGyro } from './inject-gyro';
+import { injectMutation } from './inject-mutation';
 import { injectQuery, type SKIP } from './inject-query';
+import type { MutationDefinition } from './mutation';
 import { defineQuery, type QueryDefinition } from './query';
 import type { Tag } from './tag';
 
@@ -14,6 +17,16 @@ export function deferred<T>() {
     reject = rej;
   });
   return { promise, resolve, reject };
+}
+
+/** Obtains a `GyroHandle` in the current TestBed root injector. */
+export function getGyro(): GyroHandle {
+  return TestBed.runInInjectionContext(() => injectGyro());
+}
+
+/** Lets every settlement already under way finish. */
+export function settled() {
+  return new Promise((done) => setTimeout(done));
 }
 
 /** Builds a zero-arg query whose handler creates a controllable deferred per call. */
@@ -38,6 +51,17 @@ export function mountQuery<TData>(def: QueryDefinition<void, TData>) {
   const fixture = TestBed.createComponent(Host);
   fixture.detectChanges();
   return { fixture, ref: fixture.componentInstance.query };
+}
+
+/** Mounts a host component holding `injectMutation(def)`, returning its fixture and ref. */
+export function mountMutation<TArgs, TData>(def: MutationDefinition<TArgs, TData>) {
+  @Component({ selector: 'lib-mutation-host', template: '' })
+  class Host {
+    readonly mutation = injectMutation(def);
+  }
+  const fixture = TestBed.createComponent(Host);
+  fixture.detectChanges();
+  return { fixture, ref: fixture.componentInstance.mutation };
 }
 
 /** Builds an args-taking query whose handler creates a controllable deferred per call. */

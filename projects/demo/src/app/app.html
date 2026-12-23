@@ -17,43 +17,41 @@
     </dl>
   </div>
 </header>
-<section aria-label="Realtime simulation" class="border-b border-zinc-800 bg-zinc-900/50">
-  <div class="mx-auto flex max-w-2xl flex-wrap items-center gap-2 px-4 py-2.5">
-    <span class="mr-1 text-xs font-medium tracking-wide text-zinc-400 uppercase">Realtime</span>
-    <button
-      type="button"
-      (click)="simulate('sse-update')"
-      [disabled]="simulation.isPending()"
-      class="rounded-md border border-zinc-700 px-2.5 py-1 text-xs font-medium text-zinc-200 hover:bg-zinc-800 disabled:cursor-not-allowed disabled:opacity-50"
-    >
-      SSE update
-    </button>
-    <button
-      type="button"
-      (click)="simulate('sse-burst')"
-      [disabled]="simulation.isPending()"
-      class="rounded-md border border-zinc-700 px-2.5 py-1 text-xs font-medium text-zinc-200 hover:bg-zinc-800 disabled:cursor-not-allowed disabled:opacity-50"
-    >
-      SSE 10x burst
-    </button>
-    <button
-      type="button"
-      (click)="simulate('sse-drop')"
-      [disabled]="simulation.isPending()"
-      class="rounded-md border border-zinc-700 px-2.5 py-1 text-xs font-medium text-zinc-200 hover:bg-zinc-800 disabled:cursor-not-allowed disabled:opacity-50"
-    >
-      SSE drop &amp; reconnect
-    </button>
-    <button
-      type="button"
-      (click)="simulate('ws-push')"
-      [disabled]="simulation.isPending()"
-      class="rounded-md border border-zinc-700 px-2.5 py-1 text-xs font-medium text-zinc-200 hover:bg-zinc-800 disabled:cursor-not-allowed disabled:opacity-50"
-    >
-      WS push
-    </button>
+<section aria-label="Simulation" class="border-b border-zinc-800 bg-zinc-900/50">
+  <div class="mx-auto flex max-w-2xl flex-wrap items-center gap-x-6 gap-y-2 px-4 py-2.5">
+    <div role="group" aria-label="Realtime" class="flex flex-wrap items-center gap-2">
+      <span class="mr-1 text-xs font-medium tracking-wide text-zinc-400 uppercase">Realtime</span>
+      <app-outline-button (click)="simulate('sse-update')" [disabled]="simulation.isPending()">
+        SSE update
+      </app-outline-button>
+      <app-outline-button (click)="simulate('sse-burst')" [disabled]="simulation.isPending()">
+        SSE 10x burst
+      </app-outline-button>
+      <app-outline-button (click)="simulate('sse-drop')" [disabled]="simulation.isPending()">
+        SSE drop &amp; reconnect
+      </app-outline-button>
+      <app-outline-button (click)="simulate('ws-push')" [disabled]="simulation.isPending()">
+        WS push
+      </app-outline-button>
+    </div>
+    <div role="group" aria-label="Saves" class="flex flex-wrap items-center gap-2">
+      <span class="mr-1 text-xs font-medium tracking-wide text-zinc-400 uppercase">Saves</span>
+      <app-outline-button
+        (click)="toggleSlowSaves()"
+        [disabled]="setSlowSaves.isPending()"
+        [pressed]="slowSavesOn()"
+      >
+        Slow saves
+      </app-outline-button>
+      <app-outline-button (click)="failNextSave.run()" [disabled]="failNextSave.isPending()">
+        Fail next save
+      </app-outline-button>
+    </div>
     @if (simulation.status() === 'error') {
       <p role="alert" class="w-full text-xs text-rose-300">Could not trigger realtime simulation.</p>
+    }
+    @if (setSlowSaves.status() === 'error' || failNextSave.status() === 'error') {
+      <p role="alert" class="w-full text-xs text-rose-300">Could not change how saves behave.</p>
     }
   </div>
 </section>

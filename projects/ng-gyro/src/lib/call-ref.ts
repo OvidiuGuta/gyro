@@ -1,5 +1,5 @@
 import { computed, signal, type Signal } from '@angular/core';
-import type { QueryEngine } from './query-engine';
+import type { QueryEngine, WriteDefinition } from './query-engine';
 
 /** `idle` initially and after `reset()`; otherwise reflects the latest-started call. */
 export type CallStatus = 'idle' | 'pending' | 'success' | 'error';
@@ -26,7 +26,7 @@ export interface CallRefState<TArgs, TData> {
  */
 export function createCallRef<TArgs, TData>(
   engine: QueryEngine,
-  invoke: (args: TArgs) => Promise<TData>,
+  def: WriteDefinition<TArgs, TData>,
 ): CallRefState<TArgs, TData> {
   const status = signal<CallStatus>('idle');
   const lastResult = signal<TData | undefined>(undefined);
@@ -41,7 +41,7 @@ export function createCallRef<TArgs, TData>(
     status.set('pending');
     error.set(undefined);
     try {
-      const result = await invoke(args);
+      const result = await engine.runWrite(def, args);
       if (callId === latestCallId) {
         lastResult.set(result);
         error.set(undefined);

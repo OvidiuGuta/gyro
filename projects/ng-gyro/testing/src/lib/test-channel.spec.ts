@@ -370,7 +370,7 @@ describe('Change Channel interception & GyroTestingController.channel()', () => 
     expect(onEventSpy).not.toHaveBeenCalled();
   });
 
-  it('drives real coalescing, Trailing Refetch, reconnect catch-up, and setQueryData deterministically under fake timers', async () => {
+  it('drives real coalescing, Trailing Refetch, reconnect catch-up, and direct cache changes deterministically under fake timers', async () => {
     const listQuery = defineQuery({
       handler: (): Promise<Task[]> => Promise.reject(new Error('real query handler must not run')),
       tags: [tasksTag()],
@@ -402,9 +402,7 @@ describe('Change Channel interception & GyroTestingController.channel()', () => 
       },
       onEvent: (task, ctx) => {
         ctx.setQueryData(detailQuery, task.id, task);
-        ctx.setQueryData(listQuery, (prev) =>
-          prev ? prev.map((item) => (item.id === task.id ? task : item)) : [task],
-        );
+        ctx.update(listQuery, (tasks) => tasks.map((item) => (item.id === task.id ? task : item)));
       },
       coalesceMs: 50,
     });
@@ -472,18 +470,18 @@ describe('Change Channel interception & GyroTestingController.channel()', () => 
     controller.expectNone(detailQuery);
     controller.expectNone(summaryQuery);
 
-    // 4. Direct cache write (setQueryData) via WS channel: applies synchronously (0ms),
-    // supersedes in-flight list refetch (aborting it), and issues zero GETs.
+    // 4. Direct cache changes (setQueryData, update) via WS channel: apply synchronously (0ms),
+    // leave the running list refetch alone, and issue zero GETs.
     ws.emit({ id: '1', title: 'ws-pushed' });
     expect(vi.getTimerCount()).toBe(0);
-    expect(reconnectListCall.aborted).toBe(true);
+    expect(reconnectListCall.aborted).toBe(false);
     expect(host.detail.data()).toEqual({ id: '1', title: 'ws-pushed' });
     expect(host.tasks.data()).toEqual([{ id: '1', title: 'ws-pushed' }]);
     controller.expectNone(listQuery);
     controller.expectNone(detailQuery);
 
-    // Late flush on superseded list call is ignored.
-    reconnectListCall.flush([{ id: '1', title: 'stale-reconnect' }]);
+    // The push is applied again to the list refetch it overlapped.
+    reconnectListCall.flush([{ id: '1', title: 'reconnect' }]);
     await vi.advanceTimersByTimeAsync(0);
     expect(host.tasks.data()).toEqual([{ id: '1', title: 'ws-pushed' }]);
 

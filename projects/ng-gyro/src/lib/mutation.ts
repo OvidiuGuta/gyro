@@ -1,5 +1,6 @@
 import type { Signal } from '@angular/core';
 import type { CallArgs, CallStatus } from './call-ref';
+import type { GyroCache } from './gyro-cache';
 import type { StandardSchemaV1 } from './standard-schema';
 import { type HandlerResult, type InferHandlerResult, wrapHandler } from './subscribable';
 import type { Tag } from './tag';
@@ -9,6 +10,14 @@ export interface MutationContext {
   /** Aborted only when `injectGyro().reset()` runs, never on component destruction. */
   readonly signal: AbortSignal;
 }
+
+/**
+ * The cache operations handed to a mutation's `optimistic` hook. `update` shows its change at once,
+ * on top of any newer server data, until the mutation settles. It reaches queries first opened
+ * meanwhile too, and throws once the hook has returned. `getQueryData` includes the changes of every
+ * unsettled mutation, this one's so far among them.
+ */
+export type OptimisticContext = Pick<GyroCache, 'update' | 'getQueryData'>;
 
 /** A handler's first parameter left untyped infers `unknown`, which means the mutation takes no args. */
 type InferredArgs<TArgs> = unknown extends TArgs ? void : TArgs;
@@ -25,6 +34,11 @@ interface MutationConfig<
   TSchema extends StandardSchemaV1 | undefined,
 > {
   readonly handler: (args: TArgs, ctx: MutationContext) => TReturn;
+  /**
+   * Shows the mutation's expected changes before the handler runs. Must be synchronous. An error
+   * thrown here fails the mutation with no request sent and no data changed.
+   */
+  readonly optimistic?: (args: NoInfer<InferredArgs<TArgs>>, ctx: OptimisticContext) => void;
   readonly invalidates?:
     | readonly Tag[]
     | ((
@@ -38,6 +52,7 @@ interface MutationConfig<
 /** A definition's config with its `invalidates` resolved to a function of `(args, result)`. */
 export interface ResolvedMutation<TArgs, TData> {
   readonly handler: (args: TArgs, ctx: MutationContext) => Promise<TData>;
+  readonly optimistic: ((args: TArgs, ctx: OptimisticContext) => void) | undefined;
   /** The tags to invalidate once the handler and optional schema succeed. */
   readonly invalidates: (args: TArgs, result: TData) => readonly Tag[];
 }
@@ -79,8 +94,13 @@ export interface MutationRef<TArgs, TData> {
  * Args and result are inferred from the handler; an untyped first parameter means a zero-arg
  * mutation. An optional Standard Schema validates the result, sync or async, failing with
  * `SchemaValidationError` (and skipping invalidation) when invalid, and driving the inferred
- * result type. Write `handler` before an `invalidates` resolver so TypeScript infers `args` and
- * `result` left to right.
+ * result type.
+ * An optional `optimistic` hook, `optimistic: ({ id, title }, ctx) => ctx.update(taskTags.byId(id),
+ * (task) => ({ ...task, title }))`, shows the change at once. It is undone if the mutation fails,
+ * and every entry it changed is refetched once the mutation settles, whether `invalidates` covers
+ * it or not.
+ * Write `handler` before `optimistic` and an `invalidates` resolver so TypeScript infers `args`
+ * and `result` left to right.
  * Export it from a module and pass it to `injectMutation`.
  */
 export function defineMutation<
@@ -96,6 +116,7 @@ export function defineMutation<
     setup: () => {
       const {
         handler,
+        optimistic,
         invalidates = [],
         schema,
       } = typeof config === 'function' ? config() : config;
@@ -104,6 +125,7 @@ export function defineMutation<
       // schema, the handler's own result otherwise.
       return {
         handler: wrapHandler(handler, schema),
+        optimistic,
         invalidates: typeof invalidates === 'function' ? invalidates : () => invalidates,
       } as ResolvedMutation<InferredArgs<TArgs>, MutationData<TReturn, TSchema>>;
     },

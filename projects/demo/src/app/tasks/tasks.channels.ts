@@ -1,5 +1,6 @@
 import type { SseTaskChangedEvent, Task, WsTaskPushEvent } from '@gyro/mocks';
 import { defineChannel } from 'ng-gyro';
+import { placeTask } from './place-task';
 import { taskTags } from './task-tags';
 import * as tasks from './tasks.api';
 
@@ -100,8 +101,9 @@ export const tasksSseChannel = defineChannel<SseTaskChangedEvent>({
 
 /**
  * Real `WebSocket` channel on `/ws/updates`.
- * Writes pushed task payloads directly into both the detail and list caches via `setQueryData`
- * so mounted views update immediately with zero extra GET requests.
+ * Puts each pushed task into the cached detail and every cached list it belongs to, and takes it out
+ * of the others, via `ctx.update`, so all of them change at once with zero extra GET requests. A view
+ * that is not cached yet fetches the task itself.
  */
 export const tasksWsChannel = defineChannel<WsTaskPushEvent>({
   connect({ emit }) {
@@ -119,11 +121,7 @@ export const tasksWsChannel = defineChannel<WsTaskPushEvent>({
     };
   },
   onEvent({ task }, ctx) {
-    ctx.setQueryData(tasks.byId, task.id, task);
-    ctx.setQueryData(tasks.list, (prev) => {
-      if (!prev) return undefined;
-      const exists = prev.some((item) => item.id === task.id);
-      return exists ? prev.map((item) => (item.id === task.id ? task : item)) : [...prev, task];
-    });
+    ctx.update(taskTags.byId(task.id), () => task);
+    ctx.update(tasks.list, (list, status) => placeTask(list, task, status));
   },
 });

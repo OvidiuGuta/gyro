@@ -1,0 +1,20 @@
+<form (submit)="submit($event)" class="flex items-center gap-2">
+  <label for="new-task-title" class="sr-only">New task</label>
+  <input
+    id="new-task-title"
+    name="title"
+    type="text"
+    autocomplete="off"
+    placeholder="New task"
+    [value]="title()"
+    (input)="onTitleInput($event)"
+    class="min-w-0 flex-1 rounded-md border border-zinc-700 bg-zinc-950 px-3 py-1.5 text-sm text-zinc-100 placeholder:text-zinc-400 focus:border-violet-400 focus:outline-none"
+  />
+  <button
+    type="submit"
+    [disabled]="!trimmedTitle()"
+    class="rounded-md bg-violet-500 px-3 py-1.5 text-sm font-medium text-white hover:bg-violet-400 disabled:cursor-not-allowed disabled:opacity-50"
+  >
+    Add
+  </button>
+</form>

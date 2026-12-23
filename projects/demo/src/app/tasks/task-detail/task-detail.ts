@@ -2,12 +2,13 @@ import { DatePipe } from '@angular/common';
 import { Component, computed, input, linkedSignal } from '@angular/core';
 import { RouterLink } from '@angular/router';
 import { injectMutation, injectQuery } from 'ng-gyro';
+import { OutlineButton } from '../../outline-button/outline-button';
 import * as tasks from '../tasks.api';
 
 /** The `/tasks/:id` page: shows, edits, and manually refreshes one task. */
 @Component({
   selector: 'app-task-detail',
-  imports: [DatePipe, RouterLink],
+  imports: [DatePipe, OutlineButton, RouterLink],
   styleUrl: './task-detail.css',
   templateUrl: './task-detail.html',
 })

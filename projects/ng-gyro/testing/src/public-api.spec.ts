@@ -14,7 +14,6 @@ import {
   SKIP,
   type ChannelControls,
   type ChannelDefinition,
-  type QueryDataUpdater,
   type QueryOptions,
 } from 'ng-gyro';
 import * as testingApi from './public-api';
@@ -354,6 +353,60 @@ describe('ng-gyro/testing seam integration', () => {
   });
 });
 
+describe('optimistic mutations with provideGyroTesting and GyroTestingController', () => {
+  it("shows a mutation's optimistic data while its call is pending, then flushed or failed with its refetch", async () => {
+    const itemTag = defineTag<Item, [id: string]>((id) => `seam-optimistic-item:${id}`);
+    const byId = defineQuery({
+      handler: (_id: string): Promise<Item> =>
+        Promise.reject(new Error('real handler must not run')),
+      tags: (id) => [itemTag(id)],
+    });
+    const rename = defineMutation({
+      handler: (_args: Item): Promise<Item> =>
+        Promise.reject(new Error('real handler must not run')),
+      optimistic: ({ id, name }, ctx) => ctx.update(itemTag(id), (item) => ({ ...item, name })),
+    });
+
+    TestBed.configureTestingModule({ providers: [provideGyroTesting()] });
+    const controller = TestBed.inject(GyroTestingController);
+
+    @Component({ selector: 'lib-seam-optimistic-host', template: '{{ item.data()?.name }}' })
+    class Host {
+      readonly item = injectQuery(byId, () => '1');
+      readonly rename = injectMutation(rename);
+    }
+
+    const fixture = TestBed.createComponent(Host);
+    fixture.detectChanges();
+    const { rename: ref } = fixture.componentInstance;
+    const element: HTMLElement = fixture.nativeElement;
+    const shown = () => {
+      fixture.detectChanges();
+      return element.textContent;
+    };
+    controller.expectOne(byId, '1').flush({ id: '1', name: 'Alpha' });
+    await vi.waitFor(() => expect(shown()).toBe('Alpha'));
+
+    ref.mutate({ id: '1', name: 'Beta' });
+    expect(shown()).toBe('Beta');
+    controller.expectNone(byId);
+    const failure = new Error('Down');
+    controller.expectOne(rename, { id: '1', name: 'Beta' }).error(failure);
+    await vi.waitFor(() => expect(ref.error()).toBe(failure));
+    expect(shown()).toBe('Alpha');
+    controller.expectOne(byId, '1').flush({ id: '1', name: 'Alpha v2' });
+    await vi.waitFor(() => expect(shown()).toBe('Alpha v2'));
+
+    ref.mutate({ id: '1', name: 'Gamma' });
+    controller.expectOne(rename).flush({ id: '1', name: 'Gamma' });
+    await vi.waitFor(() => expect(ref.status()).toBe('success'));
+    expect(shown()).toBe('Gamma');
+    controller.expectOne(byId, '1').flush({ id: '1', name: 'Gamma v2' });
+    await vi.waitFor(() => expect(shown()).toBe('Gamma v2'));
+    controller.verify();
+  });
+});
+
 describe('polling with provideGyroTesting and GyroTestingController under fake timers', () => {
   beforeEach(() => {
     vi.useFakeTimers();
@@ -491,7 +544,7 @@ describe('polling with provideGyroTesting and GyroTestingController under fake t
   });
 });
 
-describe('change channels and setQueryData with provideGyroTesting and GyroTestingController', () => {
+describe('change channels and cache updates with provideGyroTesting and GyroTestingController', () => {
   beforeEach(() => {
     vi.useFakeTimers();
   });
@@ -537,9 +590,7 @@ describe('change channels and setQueryData with provideGyroTesting and GyroTesti
       connect: realWsConnect,
       onEvent: (item: Item, ctx) => {
         ctx.setQueryData(byId, item.id, item);
-        ctx.setQueryData(list, (prev) =>
-          prev ? prev.map((entry) => (entry.id === item.id ? item : entry)) : [item],
-        );
+        ctx.update(list, (items) => items.map((entry) => (entry.id === item.id ? item : entry)));
       },
       coalesceMs: 50,
     });
@@ -551,9 +602,6 @@ describe('change channels and setQueryData with provideGyroTesting and GyroTesti
 
     expectTypeOf(sseChannel).toEqualTypeOf<ChannelDefinition<{ id: string }>>();
     expectTypeOf(wsChannel).toEqualTypeOf<ChannelDefinition<Item>>();
-    expectTypeOf<QueryDataUpdater<Item>>().toEqualTypeOf<
-      Item | ((prev: Item | undefined) => Item | undefined)
-    >();
 
     TestBed.configureTestingModule({
       providers: [provideGyro({ channels: [sseChannel, wsChannel] }), provideGyroTesting()],
@@ -616,14 +664,27 @@ describe('change channels and setQueryData with provideGyroTesting and GyroTesti
     const listCall = controller.expectOne(list);
     const detailCall = controller.expectOne(byId, '1');
 
-    // WS direct push applies immediately (0ms), aborting and superseding the in-flight fetches.
+    // WS direct push applies immediately (0ms) and leaves the running fetches alone.
     ws.emit({ id: '1', name: 'ws-live' });
-    expect(listCall.aborted).toBe(true);
-    expect(detailCall.aborted).toBe(true);
+    expect(listCall.aborted).toBe(false);
+    expect(detailCall.aborted).toBe(false);
     expect(items.data()).toEqual([{ id: '1', name: 'ws-live' }]);
     expect(detail.data()).toEqual({ id: '1', name: 'ws-live' });
     controller.expectNone(list);
     controller.expectNone(byId);
+
+    // The push is applied again as those fetches land, keeping their other changes.
+    listCall.flush([
+      { id: '1', name: 'v2' },
+      { id: '2', name: 'added' },
+    ]);
+    detailCall.flush({ id: '1', name: 'v2' });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(items.data()).toEqual([
+      { id: '1', name: 'ws-live' },
+      { id: '2', name: 'added' },
+    ]);
+    expect(detail.data()).toEqual({ id: '1', name: 'ws-live' });
 
     // reset() disconnects channels; remounting reconnects without re-running Setup Factory.
     gyro.reset();

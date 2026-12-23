@@ -1,10 +1,11 @@
+import { Location } from '@angular/common';
 import { HttpClient, provideHttpClient, withFetch } from '@angular/common/http';
 import { HttpTestingController, provideHttpClientTesting } from '@angular/common/http/testing';
 import { TestBed } from '@angular/core/testing';
 import { provideRouter, Router, withComponentInputBinding } from '@angular/router';
 import { RouterTestingHarness } from '@angular/router/testing';
 import { tasks, type Task } from '@gyro/mocks';
-import { GyroTestingController, provideGyroTesting } from 'ng-gyro/testing';
+import { GyroTestingController, provideGyroTesting, stub } from 'ng-gyro/testing';
 import { App } from './app';
 import { appConfig } from './app.config';
 import { routes } from './app.routes';
@@ -112,6 +113,62 @@ describe('App', () => {
     });
   });
 
+  it.each(['saved', 'failed'] as const)(
+    'shows an edit in the detail, the header and the list while the save is pending, whether it is then %s',
+    async (outcome) => {
+      TestBed.configureTestingModule({
+        providers: [...appConfig.providers, provideGyroTesting()],
+      });
+      const fixture = TestBed.createComponent(App);
+      const router = TestBed.inject(Router);
+      const gyro = TestBed.inject(GyroTestingController);
+      const element: HTMLElement = fixture.nativeElement;
+      const count = (status: string) =>
+        element.querySelector(`header [data-status-count="${status}"]`)?.textContent?.trim();
+      const listed = () =>
+        [...element.querySelectorAll('li')].map((li) => [
+          li.textContent?.trim(),
+          li.querySelector('[role="img"]')?.getAttribute('aria-label'),
+        ]);
+      await router.navigateByUrl('/tasks/2');
+      fixture.detectChanges();
+      gyro.expectOne(tasksApi.list).flush([...tasks]);
+      gyro.expectOne(tasksApi.byId, '2').flush(tasks[1]);
+      const toggle = () =>
+        [...element.querySelectorAll('button')].find(
+          (button) => button.textContent?.trim() === 'Mark done',
+        );
+      await vi.waitFor(async () => {
+        await fixture.whenStable();
+        expect(count('open')).toBe('2');
+        expect(toggle()).toBeDefined();
+      });
+
+      toggle()?.click();
+      fixture.detectChanges();
+      expect(element.textContent).toContain('Mark open');
+      expect([count('open'), count('done')]).toEqual(['1', '2']);
+      const save = gyro.expectOne(tasksApi.update, { id: '2', status: 'done' });
+      await router.navigateByUrl('/');
+      await fixture.whenStable();
+      expect(listed()[1]).toEqual([tasks[1].title, 'done']);
+
+      // The list is on screen and the detail is not, so only the list is refetched.
+      const done: Task = { ...tasks[1], status: 'done', version: 2 };
+      if (outcome === 'saved') save.flush(done);
+      else save.error(new Error('Server error'));
+      await vi.waitFor(() =>
+        gyro
+          .expectOne(tasksApi.list)
+          .flush(tasks.map((task) => (task.id === '2' && outcome === 'saved' ? done : task))),
+      );
+      await fixture.whenStable();
+      expect(listed()[1]).toEqual([tasks[1].title, outcome === 'saved' ? 'done' : 'open']);
+      expect(count('done')).toBe(outcome === 'saved' ? '2' : '1');
+      gyro.verify();
+    },
+  );
+
   it('displays realtime simulation controls on both list and detail routes and posts to /api/sim/*', async () => {
     TestBed.configureTestingModule({
       providers: [
@@ -217,6 +274,203 @@ describe('App', () => {
       expect(element.querySelector('h1')?.textContent?.trim()).toBe(pushed.title);
     });
     gyro.verify();
+  });
+
+  describe('status tabs', () => {
+    const [first, second, third] = tasks;
+    const allTasks = (status: Task['status'] | undefined) => status === undefined;
+
+    /** Opens each tab once, so every list is cached, and returns ways to move around and read the page. */
+    async function visitEveryTab() {
+      TestBed.configureTestingModule({
+        providers: [...appConfig.providers, provideGyroTesting()],
+      });
+      const fixture = TestBed.createComponent(App);
+      const router = TestBed.inject(Router);
+      const gyro = TestBed.inject(GyroTestingController);
+      const element: HTMLElement = fixture.nativeElement;
+      const page = {
+        counts: () =>
+          ['open', 'done'].map((status) =>
+            element.querySelector(`header [data-status-count="${status}"]`)?.textContent?.trim(),
+          ),
+        currentTab: () => element.querySelector('nav [aria-current="page"]')?.textContent?.trim(),
+        titles: () => [...element.querySelectorAll('li')].map((li) => li.textContent?.trim()),
+        click: (label: string) =>
+          [...element.querySelectorAll('button')]
+            .find((button) => button.textContent?.trim() === label)
+            ?.click(),
+      };
+      /** Waits until flushed answers and pushes have reached the page. */
+      const settle = async () => {
+        await new Promise((resolve) => setTimeout(resolve));
+        await fixture.whenStable();
+      };
+      const open = async (url: string) => {
+        await router.navigateByUrl(url);
+        await fixture.whenStable();
+      };
+      // Also starts following the browser's back button.
+      router.initialNavigation();
+      await fixture.whenStable();
+      // One request for the header and the All tab: they share a cache entry.
+      gyro.expectOne(tasksApi.list, allTasks).flush([...tasks]);
+      await open('/?status=open');
+      gyro.expectOne(tasksApi.list, 'open').flush([second, third]);
+      await open('/?status=done');
+      gyro.expectOne(tasksApi.list, 'done').flush([first]);
+      await settle();
+      gyro.verify();
+      return { gyro, page, open, settle };
+    }
+
+    it('go back to the tab before with the back button, while the header counts every task', async () => {
+      const { gyro, page, settle } = await visitEveryTab();
+      expect(page.currentTab()).toBe('Done');
+      expect(page.titles()).toEqual([first.title]);
+      expect(page.counts()).toEqual(['2', '1']);
+
+      TestBed.inject(Location).back();
+
+      await settle();
+      expect(page.currentTab()).toBe('Open');
+      expect(page.titles()).toEqual([second.title, third.title]);
+      expect(page.counts()).toEqual(['2', '1']);
+      gyro.verify();
+    });
+
+    it.each(['saved', 'failed'] as const)(
+      'move a task marked done from Open to Done while the save is pending, whether it is then %s',
+      async (outcome) => {
+        const { gyro, page, open, settle } = await visitEveryTab();
+        await open('/tasks/2');
+        gyro.expectOne(tasksApi.byId, '2').flush(second);
+        await settle();
+
+        page.click('Mark done');
+        const save = gyro.expectOne(tasksApi.update, { id: '2', status: 'done' });
+        await open('/?status=open');
+        expect(page.titles()).toEqual([third.title]);
+        await open('/?status=done');
+        expect(page.titles()).toEqual([first.title, second.title]);
+        expect(page.counts()).toEqual(['1', '2']);
+        gyro.verify();
+
+        const saved = outcome === 'saved';
+        const done: Task = { ...second, status: 'done', version: 2 };
+        if (saved) save.flush(done);
+        else save.error(new Error('Server error'));
+        const doneTitles = saved ? [first.title, second.title] : [first.title];
+        await settle();
+        expect(page.titles()).toEqual(doneTitles);
+        // The refetches of the lists on screen bring the same tasks in the same order.
+        gyro.expectOne(tasksApi.list, 'done').flush(saved ? [first, done] : [first]);
+        gyro.expectOne(tasksApi.list, allTasks).flush(saved ? [first, done, third] : [...tasks]);
+        await settle();
+        expect(page.titles()).toEqual(doneTitles);
+        expect(page.counts()).toEqual(saved ? ['1', '2'] : ['2', '1']);
+
+        // Shown from the cache at once, before its own refetch answers.
+        await open('/?status=open');
+        expect(page.titles()).toEqual(saved ? [third.title] : [second.title, third.title]);
+        gyro.expectOne(tasksApi.list, 'open');
+        gyro.verify();
+      },
+    );
+
+    it('all follow a WebSocket push with zero extra GETs', async () => {
+      const { gyro, page, open, settle } = await visitEveryTab();
+
+      gyro.channel(tasksWsChannel).emit({
+        type: 'task:updated',
+        task: { ...second, title: 'Pushed', status: 'done', version: 2 },
+      });
+      await settle();
+
+      expect(page.titles()).toEqual([first.title, 'Pushed']);
+      expect(page.counts()).toEqual(['1', '2']);
+      await open('/?status=open');
+      expect(page.titles()).toEqual([third.title]);
+      await open('/');
+      expect(page.titles()).toEqual([first.title, 'Pushed', third.title]);
+      gyro.verify();
+    });
+  });
+
+  describe('Saves toolbar group', () => {
+    function mountToolbar() {
+      TestBed.configureTestingModule({
+        providers: [...appConfig.providers, provideGyroTesting(stub(tasksApi.list, [...tasks]))],
+      });
+      const fixture = TestBed.createComponent(App);
+      fixture.detectChanges();
+      const element: HTMLElement = fixture.nativeElement;
+      const button = (label: string) => {
+        const found = [...element.querySelectorAll('[aria-label="Saves"] button')].find(
+          (candidate) => candidate.textContent?.trim() === label,
+        );
+        if (!(found instanceof HTMLButtonElement)) throw new Error(`Expected button "${label}"`);
+        return found;
+      };
+      return { fixture, element, button, gyro: TestBed.inject(GyroTestingController) };
+    }
+
+    it('turns slow saves on and off, showing the setting the server confirmed', async () => {
+      const { fixture, button, gyro } = mountToolbar();
+      const pressed = () => button('Slow saves').getAttribute('aria-pressed');
+      expect(pressed()).toBe('false');
+
+      button('Slow saves').click();
+      gyro.expectOne(tasksApi.setSlowSaves, { enabled: true }).flush({ enabled: true });
+      await vi.waitFor(async () => {
+        await fixture.whenStable();
+        expect(pressed()).toBe('true');
+        expect(button('Slow saves').disabled).toBe(false);
+      });
+
+      button('Slow saves').click();
+      gyro.expectOne(tasksApi.setSlowSaves, { enabled: false }).flush({ enabled: false });
+      await vi.waitFor(async () => {
+        await fixture.whenStable();
+        expect(pressed()).toBe('false');
+      });
+      gyro.verify();
+    });
+
+    it('asks the server to fail the next save', () => {
+      const { button, gyro } = mountToolbar();
+
+      button('Fail next save').click();
+
+      gyro.expectOne(tasksApi.failNextSave).flush(null);
+      gyro.verify();
+    });
+
+    it.each([
+      {
+        label: 'Slow saves',
+        fail: (gyro: GyroTestingController) =>
+          gyro.expectOne(tasksApi.setSlowSaves, { enabled: true }).error(new Error('Down')),
+      },
+      {
+        label: 'Fail next save',
+        fail: (gyro: GyroTestingController) =>
+          gyro.expectOne(tasksApi.failNextSave).error(new Error('Down')),
+      },
+    ])('shows an error when "$label" cannot reach the server', async ({ label, fail }) => {
+      const { fixture, element, button, gyro } = mountToolbar();
+
+      button(label).click();
+      fail(gyro);
+
+      await vi.waitFor(async () => {
+        await fixture.whenStable();
+        expect(element.querySelector('[role="alert"]')?.textContent).toContain(
+          'Could not change how saves behave',
+        );
+      });
+      expect(button('Slow saves').getAttribute('aria-pressed')).toBe('false');
+    });
   });
 });
 

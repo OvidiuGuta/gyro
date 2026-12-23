@@ -56,6 +56,7 @@ async function readChunkText(reader: ReadableStreamDefaultReader<Uint8Array>): P
 
 describe('@gyro/mocks realtimeHandlers', () => {
   afterEach(() => {
+    vi.useRealTimers();
     vi.unstubAllGlobals();
     resetTaskStore();
   });
@@ -185,5 +186,28 @@ describe('@gyro/mocks realtimeHandlers', () => {
       }),
     );
     expect(missing.status).toBe(404);
+  });
+
+  it('runs realtime simulations at once while saves are slow, without using up the failing save', async () => {
+    // Frozen time: a simulation that waited for the slow-saves delay would never answer.
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    // MSW's `sse()` constructor checks `typeof EventSource !== 'undefined'`; stub it in Node to exercise the handler.
+    vi.stubGlobal('EventSource', class {});
+    const built = createRealtimeHandlers();
+    await fetch('/api/sim/slow-saves', { method: 'POST', body: '{"enabled":true}' });
+    await fetch('/api/sim/fail-next-save', { method: 'POST' });
+
+    for (const kind of ['sse-update', 'sse-burst', 'sse-drop', 'ws-push']) {
+      const path = `/api/sim/${kind}`;
+      const response = await runHttp(
+        requireHttpHandler(built, 'POST', path),
+        new Request(`http://localhost${path}`, { method: 'POST' }),
+      );
+      expect(response.status).toBe(200);
+    }
+
+    await fetch('/api/sim/slow-saves', { method: 'POST', body: '{"enabled":false}' });
+    const save = await fetch('/api/tasks/2', { method: 'PATCH', body: '{"title":"Lost"}' });
+    expect(save.status).toBe(500);
   });
 });

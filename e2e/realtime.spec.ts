@@ -119,13 +119,26 @@ test('SSE drop with missed server mutation catches up via automatic EventSource 
   );
 });
 
-test('WebSocket push updates header counts, detail, and list views via setQueryData with zero extra GET requests', async ({
+test('WebSocket push updates header counts, detail, and every filtered list with zero extra GET requests', async ({
   page,
 }) => {
   const network = trackNetwork(page);
   await openTargetTaskWithChannelsReady(page);
-  expect(network.taskGets.filter((path) => path === '/api/tasks')).toHaveLength(1);
-  expect(network.taskGets.filter((path) => path === `/api/tasks/${targetTask.id}`)).toHaveLength(1);
+  const titlesOf = (status: 'open' | 'done') =>
+    tasks.filter((item) => item.status === status).map(({ title }) => title);
+  const rows = page.getByRole('listitem');
+  const tabs = page.getByRole('navigation', { name: 'Filter by status' });
+
+  // Visit both filters, so their lists are cached, then come back to the detail page.
+  await page.getByRole('link', { name: 'All tasks' }).click();
+  await tabs.getByRole('link', { name: 'Done' }).click();
+  await expect(rows).toHaveText(titlesOf('done'));
+  await tabs.getByRole('link', { name: 'Open' }).click();
+  await expect(rows).toHaveText(titlesOf('open'));
+  await page.getByRole('link', { name: targetTask.title }).click();
+  await expect(page.getByRole('heading', { level: 1 })).toHaveText(targetTask.title);
+  // The header's full list, the two filtered lists and the detail.
+  expect(network.taskGets).toHaveLength(4);
 
   await page.getByRole('button', { name: 'WS push' }).click();
 
@@ -144,8 +157,12 @@ test('WebSocket push updates header counts, detail, and list views via setQueryD
     tasks.map((item) => (item.id === targetTask.id ? expectedTitle : item.title)),
   );
 
+  await tabs.getByRole('link', { name: 'Open' }).click();
+  await expect(rows).toHaveText(titlesOf('open').filter((title) => title !== targetTask.title));
+  await tabs.getByRole('link', { name: 'Done' }).click();
+  await expect(rows).toHaveText([...titlesOf('done'), expectedTitle]);
+
   // Wait past any coalescing window to verify zero extra GET refetches were triggered.
   await page.waitForTimeout(150);
-  expect(network.taskGets.filter((path) => path === '/api/tasks')).toHaveLength(1);
-  expect(network.taskGets.filter((path) => path === `/api/tasks/${targetTask.id}`)).toHaveLength(1);
+  expect(network.taskGets).toHaveLength(4);
 });

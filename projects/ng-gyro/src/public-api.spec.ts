@@ -18,7 +18,18 @@ import {
 import { TestBed } from '@angular/core/testing';
 import { tasks as seed, type Task, type TaskPatch } from '@gyro/mocks';
 import { type } from 'arktype';
-import { controlledSubscribable, deferred, syncSubscribable } from './lib/spec-helpers';
+import {
+  controlledSubscribable,
+  deferred,
+  getGyro,
+  mountMutation,
+  mountQuery,
+  mountWithArgs,
+  queuedQuery,
+  queuedQueryByArgs,
+  settled,
+  syncSubscribable,
+} from './lib/spec-helpers';
 import {
   defineAction,
   defineChannel,
@@ -29,6 +40,7 @@ import {
   injectGyro,
   injectMutation,
   injectQuery,
+  invalidationOnly,
   provideGyro,
   SchemaValidationError,
   SKIP,
@@ -36,7 +48,7 @@ import {
   type ChannelDefinition,
   type ChannelEventContext,
   type GyroHandle,
-  type QueryDataUpdater,
+  type OptimisticContext,
 } from './public-api';
 
 // The leaf's seam: definitions written as an app writes them, read and mutated through the
@@ -742,7 +754,7 @@ describe('setQueryData and Change Channels at the public API', () => {
     vi.useRealTimers();
   });
 
-  it('proves injectGyro().setQueryData inference, cold seeding + LRU, undefined no-op, schema bypass, in-flight superseding, and poll timer reset', async () => {
+  it('proves injectGyro().setQueryData inference, cold seeding + LRU, schema bypass, writes over a running fetch, and poll timer reset', async () => {
     vi.useFakeTimers();
 
     const validate = vi.fn((value: unknown) => TaskSchema['~standard'].validate(value));
@@ -782,21 +794,10 @@ describe('setQueryData and Change Channels at the public API', () => {
     TestBed.configureTestingModule({ providers: [provideGyro({ maxIdleEntries: 2 })] });
     const gyro = TestBed.runInInjectionContext(() => injectGyro());
 
-    // Compile-time inference checks for zero-arg and parameterized setQueryData (value & updater).
-    expectTypeOf<QueryDataUpdater<Task[]>>().toEqualTypeOf<
-      Task[] | ((prev: Task[] | undefined) => Task[] | undefined)
-    >();
+    // Compile-time inference checks for zero-arg and parameterized setQueryData.
     void (() => {
       gyro.setQueryData(seamList, [...seed]);
-      gyro.setQueryData(seamList, (prev) => {
-        expectTypeOf(prev).toEqualTypeOf<Task[] | undefined>();
-        return prev;
-      });
       gyro.setQueryData(seamById, '1', seed[0]);
-      gyro.setQueryData(seamById, '1', (prev) => {
-        expectTypeOf(prev).toEqualTypeOf<typeof TaskSchema.infer | undefined>();
-        return prev;
-      });
       // @ts-expect-error zero-arg query rejects wrong data type
       gyro.setQueryData(seamList, 'invalid');
       // @ts-expect-error parameterized query requires args
@@ -807,10 +808,8 @@ describe('setQueryData and Change Channels at the public API', () => {
 
     // Cold seeding subject to maxIdleEntries: 2 (evicts '1', keeps '2' and '3').
     gyro.setQueryData(seamById, '1', seed[0]);
-    gyro.setQueryData(seamById, '2', () => seed[1]);
+    gyro.setQueryData(seamById, '2', seed[1]);
     gyro.setQueryData(seamById, '3', seed[2]);
-    // Returning undefined for a cold entry is a no-op and does not evict '2' or '3'.
-    gyro.setQueryData(seamById, '4', () => undefined);
     expect(validate).not.toHaveBeenCalled();
 
     const selectedId = signal('2');
@@ -844,41 +843,44 @@ describe('setQueryData and Change Channels at the public API', () => {
     expect(detailRef.data()).toEqual(seed[0]);
     expect(validate).not.toHaveBeenCalled();
 
-    // Queue Trailing Refetch while list initial fetch is in flight, then supersede via setQueryData.
+    // Queue a Trailing Refetch while the list's first fetch runs, then write over that fetch.
     expect(listCalls).toHaveLength(1);
     gyro.invalidate(taskTags.all());
     const pushedList = [{ ...seed[0], title: 'Pushed list' }];
     gyro.setQueryData(seamList, pushedList);
 
-    expect(listSignals[0].aborted).toBe(true);
-    expect(listRef.isFetching()).toBe(false);
+    expect(listSignals[0].aborted).toBe(false);
+    expect(listRef.isFetching()).toBe(true);
+    expect(listRef.isLoading()).toBe(false);
     expect(listRef.status()).toBe('success');
     expect(listRef.data()).toEqual(pushedList);
 
-    // Late resolution of superseded fetch is ignored and triggers no spurious Trailing Refetch.
+    // The write survives the fetch it overlapped; the one Trailing Refetch then replaces it.
     listCalls[0].resolve([...seed]);
     await flushMicrotasks();
     expect(listRef.data()).toEqual(pushedList);
-    expect(listCalls).toHaveLength(1);
+    expect(listCalls).toHaveLength(2);
+    listCalls[1].resolve([...seed]);
+    await flushMicrotasks();
+    expect(listRef.data()).toEqual(seed);
+    expect(listRef.isFetching()).toBe(false);
 
     // Poll timer resets from the setQueryData write timestamp (t=600 -> next poll at t=1600).
     await vi.advanceTimersByTimeAsync(600);
     const updatedList = [{ ...seed[0], title: 'Pushed at 600' }];
-    gyro.setQueryData(seamList, () => updatedList);
-    // Undefined updater on existing entry leaves data and poll timer untouched.
-    gyro.setQueryData(seamList, () => undefined);
+    gyro.setQueryData(seamList, updatedList);
     expect(listRef.data()).toEqual(updatedList);
 
     await vi.advanceTimersByTimeAsync(999);
-    expect(listCalls).toHaveLength(1);
-    await vi.advanceTimersByTimeAsync(1);
     expect(listCalls).toHaveLength(2);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(listCalls).toHaveLength(3);
 
     // Subsequent invalidation after direct write fetches normally.
-    listCalls[1].resolve([...seed]);
+    listCalls[2].resolve([...seed]);
     await flushMicrotasks();
     gyro.invalidate(taskTags.all());
-    expect(listCalls).toHaveLength(3);
+    expect(listCalls).toHaveLength(4);
   });
 
   it('proves defineChannel (direct & Setup Factory), provideGyro({ channels }), subscriber-gated lifecycle, reset, destroy, and SSR no-op', async () => {
@@ -1200,10 +1202,14 @@ describe('setQueryData and Change Channels at the public API', () => {
     expect(detailCalls).toHaveLength(5); // only active detail('1') refetched, not idle detail('2')
     expect(summaryCalls).toHaveLength(3);
 
-    // 6. ctx.setQueryData applies synchronously and supersedes in-flight detail('1') fetch.
+    // 6. ctx.setQueryData applies synchronously, over a detail('1') fetch that carries on.
     const pushed: Task = { ...seed[0], title: 'Immediate WS push' };
     immediateControls?.emit(pushed);
-    expect(detailSignals[4].aborted).toBe(true);
+    expect(detailSignals[4].aborted).toBe(false);
+    expect(fixture.componentInstance.detail.data()).toEqual(pushed);
+    expect(fixture.componentInstance.detail.isFetching()).toBe(true);
+    detailCalls[4].resolve(seed[0]);
+    await flushMicrotasks();
     expect(fixture.componentInstance.detail.data()).toEqual(pushed);
     expect(fixture.componentInstance.detail.isFetching()).toBe(false);
 
@@ -1213,5 +1219,423 @@ describe('setQueryData and Change Channels at the public API', () => {
     expect(remountedIdle.componentInstance.detail.data()).toEqual(seed[1]);
     expect(remountedIdle.componentInstance.detail.isFetching()).toBe(true);
     expect(detailCalls).toHaveLength(6);
+  });
+});
+
+describe('Cache Updates and optimistic mutations at the public API', () => {
+  type Status = Task['status'];
+  /** A joined view: its shape is not the one `typedTags.all` declares. */
+  interface Board {
+    readonly open: Task[];
+    readonly total: number;
+  }
+
+  const typedTags = {
+    all: defineTag<Task[]>('tasks'),
+    byId: defineTag<Task, [id: string]>((id) => `task:${id}`),
+  };
+  const [doneTask, openTask, otherOpenTask] = seed;
+
+  /** The list for `status` once it holds `task`, in id order. */
+  function placed(tasks: readonly Task[], task: Task, status: Status | undefined): Task[] {
+    const others = tasks.filter(({ id }) => id !== task.id);
+    if (status !== undefined && status !== task.status) return others;
+    return [...others, task].sort((a, b) => a.id.localeCompare(b.id));
+  }
+
+  /** The filtered lists and the details of a task app, each fetch settled by hand. */
+  function taskQueries() {
+    return {
+      lists: queuedQueryByArgs<Status | undefined, Task[]>(() => [typedTags.all()]),
+      details: queuedQueryByArgs<string, Task>((id) => [typedTags.byId(id)]),
+    };
+  }
+
+  /** Mounts the open list, the done list and the detail of `openTask`, each with its data landed. */
+  async function mountLoadedViews({ lists, details }: ReturnType<typeof taskQueries>) {
+    const open = mountWithArgs(lists.query, 'open');
+    const done = mountWithArgs(lists.query, 'done');
+    const detail = mountWithArgs(details.query, openTask.id);
+    lists.calls[0].resolve([openTask, otherOpenTask]);
+    lists.calls[1].resolve([doneTask]);
+    details.calls[0].resolve(openTask);
+    await settled();
+    return { open, done, detail };
+  }
+
+  /** A mutation editing a task on its detail and in every list, each call settled by hand. */
+  function queuedSave({ lists, details }: ReturnType<typeof taskQueries>) {
+    const calls: ReturnType<typeof deferred<Task>>[] = [];
+    const save = defineMutation({
+      handler: (_args: UpdateTaskArgs) => {
+        const call = deferred<Task>();
+        calls.push(call);
+        return call.promise;
+      },
+      optimistic: ({ id, ...patch }, ctx) => {
+        const edited = ctx.getQueryData(details.query, id);
+        ctx.update(typedTags.byId(id), (task) => ({ ...task, ...patch }));
+        ctx.update(lists.query, (tasks, status) => {
+          const task = tasks.find((item) => item.id === id) ?? (patch.status && edited);
+          return task ? placed(tasks, { ...task, ...patch }, status) : tasks;
+        });
+      },
+    });
+    return { save, calls };
+  }
+
+  it('infers args and data in update, getQueryData and optimistic, and rejects a mismatched, plain or invalidation-only tag', () => {
+    const plainTag = defineTag('plain');
+    const byId = defineQuery({
+      handler: async (_id: string): Promise<Task> => openTask,
+      tags: (id) => [typedTags.byId(id), plainTag()],
+    });
+    const joined = defineQuery({
+      handler: async (): Promise<Board> => ({ open: [openTask], total: 1 }),
+      tags: [invalidationOnly(typedTags.all()), plainTag()],
+    });
+    defineQuery({
+      handler: async (): Promise<Board> => ({ open: [openTask], total: 1 }),
+      // @ts-expect-error the tag declares `Task[]`, and this query caches a `Board`
+      tags: [typedTags.all()],
+    });
+
+    const checkUpdates = (ctx: OptimisticContext | ChannelEventContext | GyroHandle) => {
+      ctx.update(byId, (task, id) => {
+        expectTypeOf(task).toEqualTypeOf<Task>();
+        expectTypeOf(id).toEqualTypeOf<string>();
+        // `'done'` keeps its literal type, so an edit needs no `as const`.
+        return { ...task, status: 'done' };
+      });
+      ctx.update(typedTags.byId('1'), (task) => ({ ...task, status: 'done' }));
+      ctx.update(typedTags.all(), (tasks) => {
+        expectTypeOf(tasks).toEqualTypeOf<Task[]>();
+        return tasks;
+      });
+      expectTypeOf(ctx.getQueryData(byId, '1')).toEqualTypeOf<Task | undefined>();
+      expectTypeOf(ctx.getQueryData(joined)).toEqualTypeOf<Board | undefined>();
+    };
+    void ((gyro: GyroHandle) => {
+      // @ts-expect-error a plain tag declares no data to update
+      gyro.update(plainTag(), (data) => data);
+      // @ts-expect-error nor does an invalidation-only tag
+      gyro.update(invalidationOnly(typedTags.all()), (data) => data);
+      // @ts-expect-error an update returns the data its target caches
+      gyro.update(typedTags.all(), () => openTask);
+      // @ts-expect-error setQueryData takes a value, never an updater
+      gyro.setQueryData(byId, '1', (task: Task) => task);
+    });
+    const save = defineMutation({
+      handler: async ({ id }: UpdateTaskArgs) => id,
+      optimistic: (args, ctx) => {
+        expectTypeOf(args).toEqualTypeOf<UpdateTaskArgs>();
+        checkUpdates(ctx);
+      },
+    });
+
+    expect(() => checkUpdates(getGyro())).not.toThrow();
+    mountMutation(save).ref.mutate({ id: '1' });
+  });
+
+  it('updates every cached entry of a query or a Typed Tag with no request, leaving joins to their own update, unchanged entries as they are and uncached queries uncached', async () => {
+    const queries = taskQueries();
+    const { lists, details } = queries;
+    const { open, done, detail } = await mountLoadedViews(queries);
+    const recent = queuedQuery<Task[]>([typedTags.all()]);
+    const joined = queuedQuery<Board>([invalidationOnly(typedTags.all())]);
+    const recentHost = mountQuery(recent.query);
+    const joinedHost = mountQuery(joined.query);
+    recent.calls[0].resolve([otherOpenTask]);
+    joined.calls[0].resolve({ open: [openTask, otherOpenTask], total: 3 });
+    await settled();
+    const gyro = getGyro();
+
+    // By query, with the entry's args: one call moves the task between the filtered lists.
+    const moved: Task = { ...openTask, status: 'done' };
+    gyro.update(lists.query, (tasks, status) => placed(tasks, moved, status));
+    expect(open.ref.data()).toEqual([otherOpenTask]);
+    expect(done.ref.data()).toEqual([doneTask, moved]);
+    expect(detail.ref.data()).toEqual(openTask);
+    expect(gyro.getQueryData(lists.query, undefined)).toBeUndefined();
+
+    // By Typed Tag, across definitions. `map` gives the done list a new array of the same tasks.
+    const [doneBefore, joinedBefore] = [done.ref.data(), joinedHost.ref.data()];
+    const renamed: Task = { ...otherOpenTask, title: 'Renamed' };
+    gyro.update(typedTags.all(), (tasks) => tasks.map((t) => (t.id === renamed.id ? renamed : t)));
+    expect(open.ref.data()).toEqual([renamed]);
+    expect(recentHost.ref.data()).toEqual([renamed]);
+    expect(done.ref.data()).toBe(doneBefore);
+    expect(joinedHost.ref.data()).toBe(joinedBefore);
+
+    // A join is updated through its own definition.
+    gyro.update(joined.query, (board) => ({ ...board, open: [renamed] }));
+    expect(joinedHost.ref.data()).toEqual({ open: [renamed], total: 3 });
+
+    const uncached = queuedQuery<Task[]>([typedTags.all()]);
+    const skipped = vi.fn((tasks: Task[]) => tasks);
+    gyro.update(uncached.query, skipped);
+    expect(skipped).not.toHaveBeenCalled();
+    expect(gyro.getQueryData(uncached.query)).toBeUndefined();
+
+    const requests = () =>
+      [lists, details, recent, joined].map(({ handler }) => handler.mock.calls.length);
+    expect(requests()).toEqual([2, 1, 1, 1]);
+    // Invalidating the tag still reaches the join.
+    gyro.invalidate(typedTags.all());
+    expect(requests()).toEqual([4, 1, 2, 2]);
+  });
+
+  it('lets one push reach every list with ctx.update, completed from ctx.getQueryData, which leaves out pending changes', async () => {
+    let controls: ChannelControls<UpdateTaskArgs> | undefined;
+    const queries = taskQueries();
+    const { lists, details } = queries;
+    const channel = defineChannel({
+      connect: (opened: ChannelControls<UpdateTaskArgs>) => {
+        controls = opened;
+      },
+      onEvent: ({ id, ...patch }, ctx) => {
+        const current = ctx.getQueryData(details.query, id);
+        if (!current) return;
+        const task = { ...current, ...patch };
+        ctx.update(typedTags.byId(id), () => task);
+        ctx.update(lists.query, (tasks, status) => placed(tasks, task, status));
+      },
+    });
+    TestBed.configureTestingModule({ providers: [provideGyro({ channels: [channel] })] });
+    const { open, done, detail } = await mountLoadedViews(queries);
+    const { save, calls } = queuedSave(queries);
+    mountMutation(save).ref.mutate({ id: openTask.id, title: 'A guess' });
+
+    controls?.emit({ id: openTask.id, status: 'done' });
+
+    // The guess stays on top of the push, and is no part of the data the push confirmed.
+    expect(open.ref.data()).toEqual([otherOpenTask]);
+    expect(done.ref.data()).toEqual([doneTask, { ...openTask, status: 'done', title: 'A guess' }]);
+    expect(detail.ref.data()).toEqual({ ...openTask, status: 'done', title: 'A guess' });
+    const pushed: Task = { ...openTask, status: 'done' };
+    expect(getGyro().getQueryData(details.query, openTask.id)).toEqual(pushed);
+    expect(lists.handler).toHaveBeenCalledTimes(2);
+    expect(details.handler).toHaveBeenCalledTimes(1);
+
+    calls[0].reject(new Error('rejected'));
+    await settled();
+    expect(done.ref.data()).toEqual([doneTask, pushed]);
+    expect(detail.ref.data()).toEqual(pushed);
+  });
+
+  it('applies updates and direct writes made during a fetch again on its result, and one made during a first load once it lands', async () => {
+    const { lists, details } = taskQueries();
+    const gyro = getGyro();
+    const list = mountWithArgs(lists.query, undefined);
+    const rename = vi.fn((tasks: Task[]) =>
+      tasks.map((task) => (task.id === '2' ? { ...task, title: 'Renamed' } : task)),
+    );
+
+    gyro.update(lists.query, rename);
+    expect(rename).not.toHaveBeenCalled();
+    expect(list.ref.isLoading()).toBe(true);
+    lists.calls[0].resolve([openTask]);
+    await settled();
+    expect(list.ref.data()).toEqual([{ ...openTask, title: 'Renamed' }]);
+
+    // Written, then updated, while a refetch runs. The refetch brings another task along.
+    const detail = mountWithArgs(details.query, openTask.id);
+    details.calls[0].resolve(openTask);
+    await settled();
+    gyro.invalidate(typedTags.all(), typedTags.byId(openTask.id));
+    gyro.setQueryData(details.query, openTask.id, { ...openTask, title: 'Written' });
+    gyro.update(details.query, (task) => ({ ...task, status: 'done' }));
+    gyro.update(lists.query, rename);
+    lists.calls[1].resolve([openTask, otherOpenTask]);
+    details.calls[1].resolve({ ...openTask, version: 9 });
+    await settled();
+    expect(list.ref.data()).toEqual([{ ...openTask, title: 'Renamed' }, otherOpenTask]);
+    expect(detail.ref.data()).toEqual({ ...openTask, title: 'Written', status: 'done' });
+    expect([...lists.signals, ...details.signals].some(({ aborted }) => aborted)).toBe(false);
+
+    // The next fetch is the server's word alone.
+    gyro.invalidate(typedTags.all());
+    lists.calls[2].resolve([openTask]);
+    await settled();
+    expect(list.ref.data()).toEqual([openTask]);
+  });
+
+  it('shows a mutation on every view at once, even one opened while it is pending, with no flash of the old value before each patched entry is refetched', async () => {
+    const queries = taskQueries();
+    const { lists, details } = queries;
+    const { open, done, detail } = await mountLoadedViews(queries);
+    const otherDetail = mountWithArgs(details.query, otherOpenTask.id);
+    details.calls[1].resolve(otherOpenTask);
+    await settled();
+    done.fixture.destroy();
+    const { save, calls } = queuedSave(queries);
+    const { ref } = mountMutation(save);
+
+    const saved: Task = { ...openTask, title: 'Edited', status: 'done' };
+    ref.mutate({ id: openTask.id, title: 'Edited', status: 'done' });
+    expect(detail.ref.data()).toEqual(saved);
+    expect(open.ref.data()).toEqual([otherOpenTask]);
+    const all = mountWithArgs(lists.query, undefined);
+    lists.calls[2].resolve([...seed]);
+    await settled();
+    expect(all.ref.data()).toEqual([doneTask, saved, otherOpenTask]);
+    expect(ref.isPending()).toBe(true);
+    expect(lists.handler).toHaveBeenCalledTimes(3);
+
+    // Success: what each view shows, checked after every microtask on the way to the refetch.
+    const shown = new Set<string | undefined>();
+    calls[0].resolve(saved);
+    for (let i = 0; i < 30; i++) {
+      await Promise.resolve();
+      shown.add(detail.ref.data()?.title);
+      shown.add(all.ref.data()?.[1].title);
+    }
+    expect([...shown]).toEqual(['Edited']);
+    expect(ref.status()).toBe('success');
+
+    // No `invalidates`, yet each subscribed entry it patched is refetched once. The done list has no
+    // subscriber, so it waits; the other task's detail was not changed.
+    const fetched = () => lists.handler.mock.calls.map(([status]) => status);
+    expect(fetched()).toEqual(['open', 'done', undefined, 'open', undefined]);
+    expect(details.handler.mock.calls.map(([id]) => id)).toEqual(['2', '3', '2']);
+    expect(otherDetail.ref.isFetching()).toBe(false);
+    details.calls[2].resolve({ ...saved, version: 2 });
+    await settled();
+    expect(detail.ref.data()).toEqual({ ...saved, version: 2 });
+    const reopened = mountWithArgs(lists.query, 'done');
+    expect(reopened.ref.data()).toEqual([doneTask, saved]);
+    expect(fetched().at(-1)).toBe('done');
+  });
+
+  it('rolls a failed mutation back to the newest server data, refetching what it patched and running no invalidates', async () => {
+    const list = queuedQuery<Task[]>([typedTags.all()]);
+    const countTag = defineTag('count');
+    const count = queuedQuery<number>([countTag()]);
+    const { ref: listRef } = mountQuery(list.query);
+    mountQuery(count.query);
+    list.calls[0].resolve([openTask]);
+    count.calls[0].resolve(1);
+    await settled();
+    const call = deferred<Task>();
+    const save = defineMutation({
+      handler: (_title: string) => call.promise,
+      optimistic: (title, ctx) =>
+        ctx.update(list.query, (tasks) => tasks.map((task) => ({ ...task, title }))),
+      invalidates: [countTag()],
+    });
+    const { ref } = mountMutation(save);
+    const gyro = getGyro();
+    ref.mutate('A guess');
+
+    // A refetch and a confirmed update both land underneath the pending change.
+    gyro.invalidate(typedTags.all());
+    list.calls[1].resolve([{ ...openTask, version: 2 }]);
+    await settled();
+    expect(listRef.data()).toEqual([{ ...openTask, version: 2, title: 'A guess' }]);
+    gyro.update(list.query, (tasks) => [...tasks, otherOpenTask]);
+    expect(listRef.data()?.map(({ title }) => title)).toEqual(['A guess', 'A guess']);
+
+    const failure = new Error('timed out');
+    call.reject(failure);
+    await settled();
+    expect([ref.status(), ref.error()]).toEqual(['error', failure]);
+    expect(listRef.data()).toEqual([{ ...openTask, version: 2 }, otherOpenTask]);
+    expect(list.handler).toHaveBeenCalledTimes(3);
+    expect(count.handler).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    { failing: 'first', settling: 'first' },
+    { failing: 'first', settling: 'last' },
+    { failing: 'last', settling: 'first' },
+    { failing: 'last', settling: 'last' },
+  ])(
+    'keeps the other change when the $failing of two overlapping mutations fails, settling $settling',
+    async ({ failing, settling }) => {
+      const queries = taskQueries();
+      const { detail } = await mountLoadedViews(queries);
+      const { save, calls } = queuedSave(queries);
+      const { ref } = mountMutation(save);
+      ref.mutate({ id: openTask.id, title: 'Edited' });
+      ref.mutate({ id: openTask.id, status: 'done' });
+      expect(detail.ref.data()).toEqual({ ...openTask, title: 'Edited', status: 'done' });
+
+      const [failed, succeeded] = failing === 'first' ? calls : [...calls].reverse();
+      const fail = () => failed.reject(new Error('rejected'));
+      const succeed = () => succeeded.resolve(openTask);
+      for (const settle of settling === 'first' ? [fail, succeed] : [succeed, fail]) {
+        settle();
+        await settled();
+      }
+
+      expect(detail.ref.data()).toEqual(
+        failing === 'first' ? { ...openTask, status: 'done' } : { ...openTask, title: 'Edited' },
+      );
+    },
+  );
+
+  it('settles a mutation whose component is gone, without reviving an entry evicted meanwhile', async () => {
+    TestBed.configureTestingModule({ providers: [provideGyro({ maxIdleEntries: 0 })] });
+    const queries = taskQueries();
+    const { lists, details } = queries;
+    const { open, detail } = await mountLoadedViews(queries);
+    const { save, calls } = queuedSave(queries);
+
+    const first = mountMutation(save);
+    first.ref.mutate({ id: openTask.id, title: 'A guess' });
+    first.fixture.destroy();
+    calls[0].reject(new Error('rejected'));
+    await settled();
+    expect(open.ref.data()).toEqual([openTask, otherOpenTask]);
+    lists.calls[2].resolve([openTask, otherOpenTask]);
+    details.calls[1].resolve(openTask);
+    await settled();
+
+    const second = mountMutation(save);
+    second.ref.mutate({ id: openTask.id, title: 'Saved' });
+    second.fixture.destroy();
+    detail.fixture.destroy();
+    calls[1].resolve(openTask);
+    await settled();
+    expect(open.ref.data()).toEqual([{ ...openTask, title: 'Saved' }, otherOpenTask]);
+    expect(lists.handler).toHaveBeenCalledTimes(4);
+    expect(getGyro().getQueryData(details.query, openTask.id)).toBeUndefined();
+    expect(details.handler).toHaveBeenCalledTimes(2);
+  });
+
+  it('leaves nothing behind when the hook throws, and nothing pending after reset()', async () => {
+    const queries = taskQueries();
+    const { lists } = queries;
+    const { open } = await mountLoadedViews(queries);
+    const bug = new Error('bug in the hook');
+    const send = vi.fn(async () => 'sent');
+    const broken = defineMutation({
+      handler: send,
+      optimistic: (_args, ctx) => {
+        ctx.update(lists.query, () => []);
+        throw bug;
+      },
+    });
+    const { ref: brokenRef } = mountMutation(broken);
+
+    await expect(brokenRef.mutateAsync()).rejects.toBe(bug);
+    expect(brokenRef.error()).toBe(bug);
+    expect(open.ref.data()).toEqual([openTask, otherOpenTask]);
+    expect(send).not.toHaveBeenCalled();
+    expect(lists.handler).toHaveBeenCalledTimes(2);
+
+    const { save, calls } = queuedSave(queries);
+    mountMutation(save).ref.mutate({ id: openTask.id, title: 'Old session' });
+    expect(open.ref.data()?.[0].title).toBe('Old session');
+    getGyro().reset();
+    expect(open.ref.data()).toBeUndefined();
+    const fresh = mountWithArgs(lists.query, 'open');
+    lists.calls[2].resolve([openTask]);
+    await settled();
+    expect(fresh.ref.data()).toEqual([openTask]);
+    calls[0].resolve(openTask);
+    await settled();
+    expect(fresh.ref.data()).toEqual([openTask]);
+    expect(lists.handler).toHaveBeenCalledTimes(3);
   });
 });

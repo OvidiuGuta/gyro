@@ -37,11 +37,12 @@ We built a throwaway, framework-free TypeScript spike on branch `proto/sync-mode
    - If a cache entry already has an in-flight request when an invalidation arrives, the engine sets a per-entry `pendingRefetch` flag rather than issuing a parallel fetch or dropping the event. When the in-flight request settles, at most **one trailing refetch** executes.
    - Polling plugs into the same invalidation entry point with non-trailing coalescing: if a fetch is already in flight when a poll tick fires, the tick is coalesced without queuing a trailing fetch, and the timer stops immediately when subscriber count drops to zero.
 
-3. **Layered Optimistic State with Server-Version Guard:**
-   - Every cache entry stores authoritative `serverData` alongside a monotonic `serverVersion` and an ordered list of `optimisticLayers`.
-   - Effective signal data is derived by folding active optimistic layers over `serverData`.
-   - Direct cache writes (`setQueryData`, used for WebSocket push payloads) update `serverData` and increment `serverVersion` without issuing a REST refetch.
-   - When an optimistic mutation fails, removing its layer automatically reveals the latest `serverData` — preventing stale pre-mutation snapshots from clobbering newer server truth delivered by overlapping refetches or SSE invalidations. Optional manual `rollback` hooks are guarded against overwriting entries whose `serverVersion` has advanced.
+3. **Layered Optimistic State:**
+   - Every cache entry stores authoritative `serverData`. Updates from unsettled mutations sit in one ordered list in the engine, not on the entries.
+   - Effective signal data is derived by folding the pending updates that target the entry over its `serverData`.
+   - WebSocket push payloads are applied with a Cache Update (`update`), a function run on every entry it targets. A direct cache write (`setQueryData`) provides the full value of one exact entry. Both change `serverData` without issuing a REST refetch, and share one mechanism with optimistic updates (ADR-0010).
+   - When an optimistic mutation fails, removing its pending updates automatically reveals the latest `serverData` — preventing stale pre-mutation snapshots from clobbering newer server truth delivered by overlapping refetches or SSE invalidations. Removing them is the whole rollback: there is no manual `rollback` hook, since it would have nothing left to undo and could only overwrite newer server data (amended while scoping Epic 6, 2026-12-23).
+   - The spike kept a list of layers and a `serverVersion` on each entry. One engine-wide list replaced the layers because it is less code and covers entries created while a mutation is pending; `serverVersion` was dropped because nothing needs to compare it (amended while designing Epic 6, 2026-12-23).
 
 4. **Subscriber-Depth-Tracked Sequential Cursor-Chain Pagination:**
    - Cursor-paginated queries track the active loaded page depth per subscriber (`Map<subscriberId, pageCount>`).
@@ -59,6 +60,6 @@ We built a throwaway, framework-free TypeScript spike on branch `proto/sync-mode
 
 ### Trade-offs & Follow-Up Obligations
 - **Tag design discipline for filtered views:** Avoiding over-invalidation requires authors to choose fine-grained parameterized tags for filtered lists and invalidate both source and destination filter tags on attribute-changing mutations.
-- **Optimistic multi-list patching ergonomics (Epic 6):** Patching multiple filtered list caches by hand is verbose; Epic 6 should provide a tag- or predicate-based cache-update helper alongside `setQueryData`.
+- **Optimistic multi-list patching ergonomics (Epic 6):** Patching multiple filtered list caches by hand is verbose, so `update` changes every cached entry of a query definition or Typed Tag in one call (ADR-0009).
 - **O(N) sequential revalidation cost for deep feeds (Epic 7):** Sequential cursor-chain revalidation scales linearly with loaded page depth (`N` HTTP requests). Epic 7 should support configurable revalidation bounds or direct-patch escape hatches for very deep infinite lists.
 - **Throwaway spike isolation:** All spike code, Vite/Playwright spike tooling, and the interactive playground remain preserved on branch `proto/sync-model-spike`; `main` receives only this ADR, the verdict, `CONTEXT.md`, and planning records so `02-workspace` starts clean.

@@ -1,4 +1,4 @@
-import type { QueryDataUpdater, QueryDefinition } from './query';
+import type { GyroCache } from './gyro-cache';
 import type { Tag } from './tag';
 
 declare const channelEventBrand: unique symbol;
@@ -14,28 +14,20 @@ export interface ChannelControls<TEvent> {
   reconnect(): void;
 }
 
-/** Gyro operations handed to a channel's `onEvent` handler. */
-export interface ChannelEventContext {
+/**
+ * Gyro operations handed to a channel's `onEvent` handler. Cache updates and writes apply at once,
+ * bypassing `coalesceMs`. Once the channel disconnects, only `getQueryData` still does anything.
+ */
+export interface ChannelEventContext extends GyroCache {
   /** Queues tag invalidation through this channel's fixed-window coalescer (`coalesceMs`). */
   invalidate(...tags: readonly Tag[]): void;
-  /** Synchronously writes or updates cached data for a zero-arg query immediately (bypassing `coalesceMs`). */
-  setQueryData<TData>(
-    def: QueryDefinition<void, TData>,
-    updater: QueryDataUpdater<NoInfer<TData>>,
-  ): void;
-  /** Synchronously writes or updates cached data for a parameterized query immediately (bypassing `coalesceMs`). */
-  setQueryData<TArgs, TData>(
-    def: QueryDefinition<TArgs, TData>,
-    args: NoInfer<TArgs>,
-    updater: QueryDataUpdater<NoInfer<TData>>,
-  ): void;
 }
 
 /** What a Setup Factory returns, and what `defineChannel` takes directly when nothing needs injecting. */
 interface ChannelConfig<TEvent> {
   /** Opens the transport connection and optionally returns a cleanup callback invoked on disconnect. */
   readonly connect: (controls: ChannelControls<TEvent>) => void | (() => void);
-  /** Maps each emitted transport event into Gyro `ctx.invalidate` or `ctx.setQueryData` calls. */
+  /** Maps each emitted transport event into calls on `ctx`, such as `ctx.invalidate` or `ctx.update`. */
   readonly onEvent: (event: TEvent, ctx: ChannelEventContext) => void;
   /** Fixed coalescing batch window in milliseconds; defaults to `50`; `<= 0` or non-finite flushes synchronously. */
   readonly coalesceMs?: number;

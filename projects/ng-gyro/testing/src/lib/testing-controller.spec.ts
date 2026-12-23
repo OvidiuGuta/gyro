@@ -458,6 +458,48 @@ describe('provideGyroTesting & GyroTestingController', () => {
     controller.verify();
   });
 
+  it("runs a mutation's optimistic hook through the real engine, showing its change while the call is pending, then flushed or failed", async () => {
+    const list = defineQuery({ handler: (): Promise<Item[]> => Promise.resolve([]) });
+    const rename = defineMutation({
+      handler: (args: { id: string; name: string }): Promise<Item> => Promise.resolve(args),
+      optimistic: ({ id, name }, ctx) =>
+        ctx.update(list, (items) =>
+          items.map((item) => (item.id === id ? { ...item, name } : item)),
+        ),
+    });
+    TestBed.configureTestingModule({ providers: [provideGyroTesting()] });
+    const controller = TestBed.inject(GyroTestingController);
+
+    @Component({ selector: 'lib-optimistic-host', template: '' })
+    class Host {
+      readonly items = injectQuery(list);
+      readonly rename = injectMutation(rename);
+    }
+
+    const fixture = TestBed.createComponent(Host);
+    fixture.detectChanges();
+    const { items, rename: ref } = fixture.componentInstance;
+    controller.expectOne(list).flush([{ id: '1', name: 'Alpha' }]);
+    await vi.waitFor(() => expect(items.data()).toEqual([{ id: '1', name: 'Alpha' }]));
+
+    ref.mutate({ id: '1', name: 'Beta' });
+    expect(items.data()).toEqual([{ id: '1', name: 'Beta' }]);
+    controller.expectOne(rename).error(new Error('Down'));
+    await vi.waitFor(() => expect(ref.status()).toBe('error'));
+    expect(items.data()).toEqual([{ id: '1', name: 'Alpha' }]);
+    controller.expectOne(list).flush([{ id: '1', name: 'Alpha' }]);
+
+    ref.mutate({ id: '1', name: 'Gamma' });
+    controller.expectOne(rename).flush({ id: '1', name: 'Gamma' });
+    await vi.waitFor(() => expect(ref.status()).toBe('success'));
+    expect(items.data()).toEqual([{ id: '1', name: 'Gamma' }]);
+    controller.expectOne(list).flush([{ id: '1', name: 'Gamma from the server' }]);
+    await vi.waitFor(() =>
+      expect(items.data()).toEqual([{ id: '1', name: 'Gamma from the server' }]),
+    );
+    controller.verify();
+  });
+
   describe('per-TestBed isolation', () => {
     const sharedProviders = [provideGyroTesting()];
     const sharedQuery = defineQuery({ handler: (): Promise<string> => Promise.resolve('real') });
