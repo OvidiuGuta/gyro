@@ -1,4 +1,4 @@
-import { effect, ErrorHandler, PLATFORM_ID } from '@angular/core';
+import { DOCUMENT, effect, ErrorHandler, PLATFORM_ID } from '@angular/core';
 import { TestBed } from '@angular/core/testing';
 import { type } from 'arktype';
 import { defineChannel } from './channel';
@@ -6,6 +6,7 @@ import { provideGyro } from './config';
 import { SKIP } from './inject-entry';
 import { defineMutation, type OptimisticContext } from './mutation';
 import { definePaginatedQuery, type PaginatedQueryRef } from './paginated-query';
+import type { QueryOptions } from './query';
 import { SchemaValidationError } from './schema-validation';
 import {
   controlledSubscribable,
@@ -1215,5 +1216,152 @@ describe('injectPaginatedQuery polling', () => {
     await vi.advanceTimersByTimeAsync(1);
 
     expect(skips()).toEqual([0, 2, 0]);
+  });
+
+  it('starts no refresh in a hidden tab, not even after a next page, and refreshes every page once visible again', async () => {
+    let visibility: DocumentVisibilityState = 'visible';
+    const spy = vi
+      .spyOn(TestBed.inject(DOCUMENT), 'visibilityState', 'get')
+      .mockImplementation(() => visibility);
+    const show = (next: DocumentVisibilityState) => {
+      visibility = next;
+      TestBed.inject(DOCUMENT).dispatchEvent(new Event('visibilitychange'));
+    };
+    try {
+      const { ref, answer, answerPages, skips } = await mountPages(
+        1,
+        { pollIntervalMs: 1000 },
+        settle,
+      );
+      ref.loadMore();
+      show('hidden');
+      await vi.advanceTimersByTimeAsync(3000);
+      await answer(pageOf(2));
+      await vi.advanceTimersByTimeAsync(3000);
+      expect(snapshot(ref)).toEqual(showing(...pagesUpTo(2)));
+      expect(skips()).toEqual([2]);
+
+      show('visible');
+      await answerPages(2, '*');
+
+      expect(snapshot(ref)).toEqual(showing(...pagesUpTo(2, '*')));
+      expect(skips()).toEqual([2, 0, 2]);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+});
+
+describe('injectPaginatedQuery moving between lists', () => {
+  /** Mounts the list `one` with `['a', 'b']` loaded, by a ref with `options`. */
+  async function mountOne(options?: QueryOptions) {
+    const queued = queuedPaginatedQuery<string>();
+    const mounted = mountPaginated(queued.query, 'one', options);
+    queued.calls[0].resolve({ items: ['a', 'b'] });
+    await settled();
+    return { ...queued, ...mounted };
+  }
+
+  it('adds a next page and an update to the previous list still on screen, and shows none of its paging', async () => {
+    const { query, ref, calls, setArgs } = await mountOne({ keepPreviousData: true });
+    ref.loadMore();
+    setArgs('two');
+    const pending = { status: 'pending', isFetching: true, hasMore: false };
+    expect(snapshot(ref)).toEqual({ ...showing('a', 'b'), ...pending });
+
+    calls[1].resolve({ items: ['c', 'd'], total: 9 });
+    await settled();
+    getGyro().update(query, (items, args) => [`new in ${args}`, ...items]);
+    expect(snapshot(ref)).toEqual({ ...showing('new in one', 'a', 'b', 'c', 'd'), ...pending });
+    expect(ref.lastResult()?.total).toBe(9);
+
+    // The update reached the new list too, whose first page was still on its way.
+    calls[2].resolve({ items: ['y', 'z'] });
+    await settled();
+    expect(snapshot(ref)).toEqual(showing('new in two', 'y', 'z'));
+    expect(ref.lastResult()).toEqual({ items: ['y', 'z'] });
+  });
+
+  it.each(['SKIP', 'reset()'])('drops the previous list and its last result on %s', async (by) => {
+    const { ref, setArgs } = await mountOne({ keepPreviousData: true });
+    setArgs('two');
+    expect(ref.data()).toEqual(['a', 'b']);
+
+    if (by === 'SKIP') setArgs(SKIP);
+    else getGyro().reset();
+    expect([ref.status(), ref.data(), ref.lastResult()]).toEqual(['idle', undefined, undefined]);
+
+    setArgs('three');
+    expect([ref.status(), ref.data(), ref.lastResult()]).toEqual(['pending', undefined, undefined]);
+    expect(ref.isLoading()).toBe(true);
+  });
+
+  it('starts an evicted list over from its first page, under the longer one kept on screen', async () => {
+    TestBed.configureTestingModule({ providers: [provideGyro({ maxIdleEntries: 0 })] });
+    const { ref, calls, pages, setArgs } = await mountOne({ keepPreviousData: true });
+    ref.loadMore();
+    calls[1].resolve({ items: ['c', 'd'] });
+    await settled();
+    setArgs('two');
+
+    setArgs('one');
+    expect(snapshot(ref)).toEqual({
+      ...showing('a', 'b', 'c', 'd'),
+      status: 'pending',
+      isFetching: true,
+      hasMore: false,
+    });
+    expect(pages.at(-1)).toEqual({ skip: 0, take: 2 });
+
+    calls[3].resolve({ items: ['a', 'b'] });
+    await settled();
+    expect(snapshot(ref)).toEqual(showing('a', 'b'));
+    ref.loadMore();
+    expect(pages.at(-1)).toEqual({ skip: 2, take: 2 });
+  });
+
+  it('lets two components on one list each follow their own options and args', async () => {
+    const { query, ref: keeping, calls, setArgs } = await mountOne({ keepPreviousData: true });
+    const plain = mountPaginated(query, 'one');
+    keeping.loadMore();
+
+    setArgs('two');
+    plain.setArgs('two');
+    expect(keeping.data()).toEqual(['a', 'b']);
+    expect(plain.ref.data()).toBeUndefined();
+    expect([keeping.isLoading(), plain.ref.isLoading()]).toEqual([false, true]);
+    expect(calls).toHaveLength(3);
+
+    plain.setArgs('one');
+    expect(plain.ref.isLoadingMore()).toBe(true);
+    expect(keeping.isLoadingMore()).toBe(false);
+    calls[1].resolve({ items: ['c', 'd'] });
+    await settled();
+    expect(snapshot(plain.ref)).toEqual(showing('a', 'b', 'c', 'd'));
+    expect(calls).toHaveLength(3);
+  });
+
+  it('lands a next page left on SKIP, and drops one that was waiting', async () => {
+    const { ref, calls, pages, setArgs } = await mountOne();
+    ref.loadMore();
+    setArgs(SKIP);
+    expect(ref.isLoadingMore()).toBe(false);
+    calls[1].resolve({ items: ['c', 'd'] });
+    await settled();
+    expect(ref.data()).toBeUndefined();
+    setArgs('one');
+    expect(snapshot(ref)).toEqual(showing('a', 'b', 'c', 'd'));
+
+    ref.invalidate();
+    ref.loadMore();
+    setArgs(SKIP);
+    setArgs('one');
+    calls[2].resolve({ items: ['a', 'b'] });
+    await settled();
+    calls[3].resolve({ items: ['c', 'd'] });
+    await settled();
+
+    expect(snapshot(ref)).toEqual(showing('a', 'b', 'c', 'd'));
+    expect(pages.map(({ skip }) => skip)).toEqual([0, 2, 0, 2]);
   });
 });
