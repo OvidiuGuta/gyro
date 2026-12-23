@@ -4,7 +4,7 @@ import { type GyroHandle, injectGyro } from './inject-gyro';
 import { injectMutation } from './inject-mutation';
 import { injectQuery, type SKIP } from './inject-query';
 import type { MutationDefinition } from './mutation';
-import { defineQuery, type QueryDefinition } from './query';
+import { defineQuery, type QueryDefinition, type QueryOptions } from './query';
 import type { Tag } from './tag';
 
 /** A promise the test settles by hand, to observe state while a call is in flight. */
@@ -77,15 +77,16 @@ export function queuedQueryByArgs<TArgs, TData>(tags?: (args: TArgs) => readonly
   return { query: defineQuery({ handler, tags }), handler, calls, signals };
 }
 
-/** Mounts a host component reading `def` with reactive args, returning its fixture, ref and setter. */
+/** Mounts a host component reading `def` with reactive args, returning its fixture, ref, args and setter. */
 export function mountWithArgs<TArgs, TData>(
   def: QueryDefinition<TArgs, TData>,
   initial: NoInfer<TArgs> | typeof SKIP,
+  options?: QueryOptions,
 ) {
   const args = signal<TArgs | typeof SKIP>(initial);
   @Component({ selector: 'lib-query-args-host', template: '' })
   class Host {
-    readonly query = injectQuery(def, args);
+    readonly query = injectQuery(def, args, options);
   }
   const fixture = TestBed.createComponent(Host);
   fixture.detectChanges();
@@ -93,14 +94,13 @@ export function mountWithArgs<TArgs, TData>(
     args.set(next);
     fixture.detectChanges();
   };
-  return { fixture, ref: fixture.componentInstance.query, setArgs };
+  return { fixture, ref: fixture.componentInstance.query, args, setArgs };
 }
 
 /** A hand-crafted structural Subscribable the test drives by hand (no RxJS). */
 export function controlledSubscribable<T>() {
   let activeObserver:
-    | { next: (value: T) => void; error: (err: unknown) => void; complete: () => void }
-    | undefined;
+    { next: (value: T) => void; error: (err: unknown) => void; complete: () => void } | undefined;
   const unsubscribe = vi.fn();
   const subscribe = vi.fn(
     (observer: {

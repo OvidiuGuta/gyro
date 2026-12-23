@@ -11,6 +11,7 @@ import { appConfig } from './app.config';
 import { routes } from './app.routes';
 import { TaskDetail } from './tasks/task-detail/task-detail';
 import { TaskList } from './tasks/task-list/task-list';
+import { TaskTable } from './tasks/task-table/task-table';
 import * as tasksApi from './tasks/tasks.api';
 import { tasksSseChannel, tasksWsChannel } from './tasks/tasks.channels';
 
@@ -57,6 +58,30 @@ describe('App', () => {
       expect(count('done')).toBe(String(tasks.filter((task) => task.status === 'done').length));
     });
   });
+
+  it.each([
+    { url: '/', current: 'Tasks' },
+    { url: '/?status=open', current: 'Tasks' },
+    { url: '/table?page=2', current: 'Table' },
+  ])(
+    'links to the task list and the table in the header, marking $current at $url',
+    async ({ url, current }) => {
+      TestBed.configureTestingModule({ providers: [...appConfig.providers, provideGyroTesting()] });
+      const fixture = TestBed.createComponent(App);
+      const element: HTMLElement = fixture.nativeElement;
+
+      await TestBed.inject(Router).navigateByUrl(url);
+      await fixture.whenStable();
+
+      const links = [...element.querySelectorAll('header nav a')];
+      expect(links.map((link) => [link.textContent?.trim(), link.getAttribute('href')])).toEqual([
+        ['Tasks', '/'],
+        ['Table', '/table'],
+      ]);
+      const marked = links.filter((link) => link.hasAttribute('aria-current'));
+      expect(marked.map((link) => link.textContent?.trim())).toEqual([current]);
+    },
+  );
 
   it('updates the persistent header counts and detail view live on save, and shows the updated task back on /', async () => {
     TestBed.configureTestingModule({
@@ -575,6 +600,15 @@ describe('App routes', () => {
     const harness = await RouterTestingHarness.create();
 
     await harness.navigateByUrl('/', TaskList);
+  });
+
+  it('shows the task table at /table, with the page bound from the URL', async () => {
+    TestBed.configureTestingModule({ providers: [...appConfig.providers, provideGyroTesting()] });
+    const harness = await RouterTestingHarness.create();
+
+    const table = await harness.navigateByUrl('/table?page=2', TaskTable);
+
+    expect(table.page()).toBe(2);
   });
 
   it('shows the task at /tasks/:id, with the id bound from the route', async () => {

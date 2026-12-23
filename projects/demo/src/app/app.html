@@ -3,6 +3,20 @@
     <a routerLink="/" class="text-lg font-semibold tracking-tight">
       <span class="text-violet-400">ng-gyro</span> demo
     </a>
+    <nav aria-label="Main" class="mr-auto flex gap-1 text-sm font-medium">
+      @for (link of links; track link.path) {
+        <!-- "true" and not "page": the same link stays marked for every filter and page number. -->
+        <a
+          [routerLink]="link.path"
+          routerLinkActive
+          [routerLinkActiveOptions]="linkActiveOptions"
+          [ariaCurrentWhenActive]="true"
+          class="rounded-md px-2.5 py-1 text-zinc-300 hover:bg-zinc-800 aria-[current=true]:bg-violet-500/10 aria-[current=true]:text-violet-300"
+        >
+          {{ link.label }}
+        </a>
+      }
+    </nav>
     <dl class="flex gap-2 text-xs font-medium">
       <div class="flex items-center gap-1.5 rounded-md bg-amber-500/10 px-2 py-1 text-amber-300">
         <dt>open</dt>

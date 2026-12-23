@@ -50,7 +50,7 @@ export interface QueryDefinition<TArgs, TData> {
 /** Raw per-subscriber poll interval value before normalization. */
 export type PollIntervalInput = number | false | undefined;
 
-/** Options passed to `injectQuery` to configure per-subscriber behavior such as polling. */
+/** Options passed to `injectQuery` to configure per-subscriber behavior. */
 export interface QueryOptions {
   /**
    * Fixed-delay polling interval in milliseconds for this subscriber, or a reactive getter/signal.
@@ -58,6 +58,12 @@ export interface QueryOptions {
    * definition default; non-positive (`<= 0`) or non-finite values disable polling.
    */
   readonly pollIntervalMs?: PollIntervalInput | (() => PollIntervalInput);
+  /**
+   * When the args change, keeps the data of the last args that had some until the new ones load.
+   * `status` is `pending` meanwhile and `isLoading` is false. A failed load shows no data, and
+   * `SKIP` and `reset()` drop the kept data. Default: false.
+   */
+  readonly keepPreviousData?: boolean;
 }
 
 /** `pending` until the first fetch settles; `idle` when args are `SKIP`ped or detached by `reset()`. */
@@ -68,7 +74,7 @@ export interface QueryRef<TData> {
   readonly data: Signal<TData | undefined>;
   readonly error: Signal<unknown>;
   readonly status: Signal<QueryStatus>;
-  /** True only while a fetch runs and there is no data yet. */
+  /** True only while a fetch runs and there is no data to show. */
   readonly isLoading: Signal<boolean>;
   /** True during any fetch. */
   readonly isFetching: Signal<boolean>;

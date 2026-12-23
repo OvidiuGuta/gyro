@@ -2,7 +2,13 @@ import { HttpErrorResponse, provideHttpClient, withFetch } from '@angular/common
 import { HttpTestingController, provideHttpClientTesting } from '@angular/common/http/testing';
 import { TestBed } from '@angular/core/testing';
 import { resetTaskStore, tasks as seed, type Task } from '@gyro/mocks';
-import { injectGyro, injectMutation, injectQuery, SchemaValidationError } from 'ng-gyro';
+import {
+  injectGyro,
+  injectMutation,
+  injectQuery,
+  invalidationOnly,
+  SchemaValidationError,
+} from 'ng-gyro';
 import { GyroTestingController, provideGyroTesting, testDefinition } from 'ng-gyro/testing';
 import { placeTask } from './place-task';
 import { taskTags } from './task-tags';
@@ -59,6 +65,42 @@ describe('tasks.list', () => {
       expect(testDefinition(tasks.list).tags(status)).toEqual([taskTags.all()]);
     },
   );
+});
+
+describe('tasks.page', () => {
+  it('requests the tasks of a page by skip and take through Angular HttpClient', async () => {
+    TestBed.configureTestingModule({
+      providers: [provideHttpClient(), provideHttpClientTesting()],
+    });
+    const httpTesting = TestBed.inject(HttpTestingController);
+
+    const pending = testDefinition(tasks.page).run(3);
+    const req = httpTesting.expectOne('/api/tasks?skip=20&take=10');
+    expect(req.request.method).toBe('GET');
+    req.flush({ items: [seed[0]], total: 21 });
+
+    await expect(pending).resolves.toEqual({ items: [seed[0]], total: 21 });
+    httpTesting.verify();
+  });
+
+  it('resolves 10 tasks a page, newest first, with the full count', async () => {
+    TestBed.configureTestingModule({ providers: [provideHttpClient(withFetch())] });
+    await testDefinition(tasks.addTasks).run({ count: 20 });
+    const page = testDefinition(tasks.page);
+    const idsOn = async (number: number) => (await page.run(number)).items.map(({ id }) => id);
+
+    expect(await idsOn(1)).toEqual(['23', '22', '21', '20', '19', '18', '17', '16', '15', '14']);
+    expect(await idsOn(3)).toEqual(['3', '2', '1']);
+    expect((await page.run(1)).total).toBe(23);
+  });
+
+  it('carries the tag of all tasks as invalidation only', () => {
+    TestBed.configureTestingModule({
+      providers: [provideHttpClient(), provideHttpClientTesting()],
+    });
+
+    expect(testDefinition(tasks.page).tags(1)).toEqual([invalidationOnly(taskTags.all())]);
+  });
 });
 
 describe('tasks.byId', () => {

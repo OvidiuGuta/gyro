@@ -1,5 +1,11 @@
 import { Component, computed, inject } from '@angular/core';
-import { Router, RouterLink, RouterOutlet } from '@angular/router';
+import {
+  type IsActiveMatchOptions,
+  Router,
+  RouterLink,
+  RouterLinkActive,
+  RouterOutlet,
+} from '@angular/router';
 import type { Task } from '@gyro/mocks';
 import { injectAction, injectMutation, injectQuery } from 'ng-gyro';
 import { OutlineButton } from './outline-button/outline-button';
@@ -21,15 +27,27 @@ function injectSlowToggle(definition: typeof tasks.setSlowSaves) {
   };
 }
 
-/** The demo's shell: renders the persistent task count header, simulation toolbar, and routed page. */
+/** The demo's shell: renders the persistent header with its links and task counts, simulation toolbar, and routed page. */
 @Component({
   selector: 'app-root',
-  imports: [OutlineButton, RouterLink, RouterOutlet],
+  imports: [OutlineButton, RouterLink, RouterLinkActive, RouterOutlet],
   styleUrl: './app.css',
   templateUrl: './app.html',
 })
 export class App {
   private readonly router = inject(Router);
+
+  protected readonly links = [
+    { label: 'Tasks', path: '/' },
+    { label: 'Table', path: '/table' },
+  ];
+  /** Marks a header link on its own path only, whatever filter or page number the URL carries. */
+  protected readonly linkActiveOptions: IsActiveMatchOptions = {
+    paths: 'exact',
+    queryParams: 'ignored',
+    matrixParams: 'ignored',
+    fragment: 'ignored',
+  };
 
   /** Every task whatever tab is open, so the counts cover them all. Shares its entry with the All tab. */
   protected readonly tasks = injectQuery(tasks.list, () => undefined);

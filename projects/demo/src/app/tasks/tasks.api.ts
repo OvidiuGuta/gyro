@@ -4,8 +4,8 @@
  */
 import { HttpClient } from '@angular/common/http';
 import { inject } from '@angular/core';
-import type { AddTasksRequest, NewTask, SlowSetting, Task, TaskPatch } from '@gyro/mocks';
-import { defineAction, defineMutation, defineQuery } from 'ng-gyro';
+import type { AddTasksRequest, NewTask, SlowSetting, Task, TaskPage, TaskPatch } from '@gyro/mocks';
+import { defineAction, defineMutation, defineQuery, invalidationOnly } from 'ng-gyro';
 import { placeTask } from './place-task';
 import { taskTags } from './task-tags';
 import { TaskSchema } from './task.schema';
@@ -23,6 +23,9 @@ export interface SimulateRealtimeArgs {
   readonly id?: string;
 }
 
+/** How many tasks the table shows on a page. */
+export const TABLE_PAGE_SIZE = 10;
+
 /**
  * The tasks with the given status, or every task when it is `undefined`, from `GET /api/tasks`.
  * The status is the whole args, so every caller passing `undefined` shares one cache entry.
@@ -33,6 +36,19 @@ export const list = defineQuery(() => {
     tags: [taskTags.all()],
     handler: (status?: Task['status']) =>
       http.get<Task[]>('/api/tasks', { params: status ? { status } : {} }),
+  };
+});
+
+/** One page of the task table, from 1, newest task first, from `GET /api/tasks?skip=&take=`. */
+export const page = defineQuery(() => {
+  const http = inject(HttpClient);
+  return {
+    // Invalidation only: it caches a page and its total, not the list of tasks the tag declares.
+    tags: [invalidationOnly(taskTags.all())],
+    handler: (page: number) =>
+      http.get<TaskPage>('/api/tasks', {
+        params: { skip: (page - 1) * TABLE_PAGE_SIZE, take: TABLE_PAGE_SIZE },
+      }),
   };
 });
 
