@@ -14,7 +14,6 @@ import {
   SKIP,
   type ChannelControls,
   type ChannelDefinition,
-  type QueryDataUpdater,
   type QueryOptions,
 } from 'ng-gyro';
 import * as testingApi from './public-api';
@@ -491,7 +490,7 @@ describe('polling with provideGyroTesting and GyroTestingController under fake t
   });
 });
 
-describe('change channels and setQueryData with provideGyroTesting and GyroTestingController', () => {
+describe('change channels and cache updates with provideGyroTesting and GyroTestingController', () => {
   beforeEach(() => {
     vi.useFakeTimers();
   });
@@ -537,9 +536,7 @@ describe('change channels and setQueryData with provideGyroTesting and GyroTesti
       connect: realWsConnect,
       onEvent: (item: Item, ctx) => {
         ctx.setQueryData(byId, item.id, item);
-        ctx.setQueryData(list, (prev) =>
-          prev ? prev.map((entry) => (entry.id === item.id ? item : entry)) : [item],
-        );
+        ctx.update(list, (items) => items.map((entry) => (entry.id === item.id ? item : entry)));
       },
       coalesceMs: 50,
     });
@@ -551,9 +548,6 @@ describe('change channels and setQueryData with provideGyroTesting and GyroTesti
 
     expectTypeOf(sseChannel).toEqualTypeOf<ChannelDefinition<{ id: string }>>();
     expectTypeOf(wsChannel).toEqualTypeOf<ChannelDefinition<Item>>();
-    expectTypeOf<QueryDataUpdater<Item>>().toEqualTypeOf<
-      Item | ((prev: Item | undefined) => Item | undefined)
-    >();
 
     TestBed.configureTestingModule({
       providers: [provideGyro({ channels: [sseChannel, wsChannel] }), provideGyroTesting()],

@@ -3,6 +3,7 @@ import {
   DestroyRef,
   DOCUMENT,
   EnvironmentInjector,
+  ErrorHandler,
   inject,
   Injectable,
   PLATFORM_ID,
@@ -19,13 +20,13 @@ import type {
   ResolvedChannel,
 } from './channel';
 import { GYRO_CONFIG } from './config-token';
+import type { GyroCache } from './gyro-cache';
 import { ɵGYRO_CHANNEL_INTERCEPTOR, ɵGYRO_HANDLER_INTERCEPTOR } from './interceptor';
 import type { MutationDefinition } from './mutation';
 import {
   normalizePollInterval,
   type PollIntervalInput,
   type QueryContext,
-  type QueryDataUpdater,
   type QueryDefinition,
   type ResolvedQuery,
 } from './query';
@@ -145,7 +146,7 @@ export class QueryEngine {
       ? // Safe: the interceptor returns `TData` for `def`, bypassing the real handler and schema.
         (ctx: QueryContext) => interceptor.execute(def, args, ctx) as Promise<TData>
       : (ctx: QueryContext) => query.handler(args, ctx);
-    const entry = new CacheEntry(run, query.tags(args), query.pollIntervalMs, () =>
+    const entry = new CacheEntry(args, run, query.tags(args), query.pollIntervalMs, () =>
       cache.entries.delete(key),
     );
     cache.entries.set(key, entry);
@@ -260,40 +261,48 @@ export class QueryEngine {
   }
 
   /**
-   * Synchronously writes or updates cached data for `(def, args)` without fetching or re-running
-   * `query.schema`. An updater returning `undefined` is a no-op (never creating cold entries or
-   * mutating existing ones). A non-`undefined` result seeds a cold idle entry (subject to
-   * `maxIdleEntries`) or updates an existing entry, clears `stale` and `error`, sets `status` to
-   * `'success'`, and resets any active poll countdown from the write timestamp. A running fetch
-   * and its queued Trailing Refetch carry on, and the write is applied again to the fetch's result.
+   * Applies `fn` to every cached entry of `def`, as `GyroCache.update` describes. It runs on all of
+   * them before any is written, so a throw leaves no change behind.
    */
-  setQueryData<TArgs, TData>(
+  update<TArgs, TData>(
     def: QueryDefinition<TArgs, TData>,
-    args: TArgs,
-    updater: QueryDataUpdater<TData>,
+    fn: (data: TData, args: TArgs) => TData,
   ): void {
     // Untracked: reading and writing entry signals must not leak into a caller's reactive context.
     untracked(() => {
-      const key = ɵcanonicalArgsKey(args);
-      // Safe: entries stored under `def` carry `def`'s `TData`.
-      const existing = this.definitions.get(def)?.entries.get(key) as CacheEntry<TData> | undefined;
-      let value = updater;
-      let reapply: ((data: TData) => TData) | undefined;
-      if (typeof updater === 'function') {
-        // Safe: `updater` is the function branch of `QueryDataUpdater<TData>`.
-        const update = updater as (prev: TData | undefined) => TData | undefined;
-        const next = update(existing?.serverData());
-        if (next === undefined) return;
-        value = next;
-        reapply = (data) => {
-          const updated = update(data);
-          return updated === undefined ? data : updated;
-        };
-      }
+      const cache = this.definitions.get(def);
+      if (!cache) return;
+      // Safe, both casts: entries under `def` carry its data type, and the args they were created with.
+      const entries = [...cache.entries.values()] as CacheEntry<TData>[];
+      const commits = entries.map((entry) =>
+        entry.prepareUpdate((data) => fn(data, entry.args as TArgs)),
+      );
+      for (const commit of commits) commit();
+    });
+  }
 
+  /**
+   * The server data cached for `(def, args)`, or `undefined`. Leaves the cache as it was: no Setup
+   * Factory run, no entry, no fetch, and the same idle order.
+   */
+  getQueryData<TArgs, TData>(def: QueryDefinition<TArgs, TData>, args: TArgs): TData | undefined {
+    const entry = this.definitions.get(def)?.entries.get(ɵcanonicalArgsKey(args));
+    // Untracked: a one-off read must not subscribe a caller's reactive context to the entry.
+    // Safe: entries stored under `def` carry `def`'s `TData`.
+    return untracked(() => entry?.serverData()) as TData | undefined;
+  }
+
+  /**
+   * Writes `value` as the data for `(def, args)`, without fetching or re-running `query.schema`.
+   * Creates the entry when it is not cached (idle, so subject to `maxIdleEntries`), clears `stale`
+   * and `error`, sets `status` to `'success'`, and restarts any active poll countdown. A running
+   * fetch and its queued Trailing Refetch carry on, and `value` replaces that fetch's result.
+   */
+  setQueryData<TArgs, TData>(def: QueryDefinition<TArgs, TData>, args: TArgs, value: TData): void {
+    // Untracked: reading and writing entry signals must not leak into a caller's reactive context.
+    untracked(() => {
       const entry = this.entryFor(def, args);
-      // Safe: an updater was replaced by its result above, so `value` is the direct value.
-      entry.write(value as TData, reapply);
+      entry.write(value);
       if (entry.subscribers.size > 0) {
         this.schedulePoll(entry);
       } else {
@@ -473,7 +482,7 @@ export class QueryEngine {
     try {
       const data = await entry.run({ signal: controller.signal });
       if (entry.evicted()) return;
-      entry.land(data);
+      for (const error of entry.land(data)) this.reportUpdateError(error);
     } catch (error) {
       if (entry.evicted()) return;
       entry.fail(error);
@@ -490,6 +499,15 @@ export class QueryEngine {
     }
     entry.isFetching.set(false);
     this.schedulePoll(entry);
+  }
+
+  /**
+   * Hands an error thrown by a confirmed update on landing data to Angular's `ErrorHandler`.
+   * In a microtask, so a handler that throws or resets the cache cannot disturb the settling fetch.
+   */
+  private reportUpdateError(error: unknown) {
+    // Looked up here, not injected: an app's `ErrorHandler` may itself depend on this engine.
+    queueMicrotask(() => this.injector.get(ErrorHandler).handleError(error));
   }
 
   /** Returns the shortest active poll interval across all subscribers of `entry`, or `undefined`. */
@@ -587,11 +605,11 @@ export class QueryEngine {
       runtime.session = session;
       const isActive = () => runtime.session === session && !this.destroyed && !this.isServer;
       const ctx: ChannelEventContext = {
+        ...bindCache(this, isActive),
         invalidate: (...tags) => {
           if (!isActive() || tags.length === 0) return;
           this.enqueueChannelTags(runtime, resolved.coalesceMs, tags);
         },
-        setQueryData: bindSetQueryData(this, isActive),
       };
       const controls: ChannelControls<unknown> = {
         emit: (event) => {
@@ -703,35 +721,27 @@ export class QueryEngine {
 }
 
 /**
- * Creates a typed `setQueryData` dispatcher bound to `engine` (shared by `injectGyro()` and
- * `ChannelEventContext`), disambiguating 2-arg zero-arg calls from 3-arg parameterized calls.
+ * The direct cache operations on `engine`, shared by `injectGyro()` and `ChannelEventContext`.
+ * Changes do nothing while `isActive` returns false.
  */
-export function bindSetQueryData(
-  engine: QueryEngine,
-  isActive?: () => boolean,
-): ChannelEventContext['setQueryData'] {
-  function setQueryData<TData>(
-    def: QueryDefinition<void, TData>,
-    updater: QueryDataUpdater<NoInfer<TData>>,
-  ): void;
-  function setQueryData<TArgs, TData>(
-    def: QueryDefinition<TArgs, TData>,
-    args: NoInfer<TArgs>,
-    updater: QueryDataUpdater<NoInfer<TData>>,
-  ): void;
-  function setQueryData<TArgs, TData>(
-    def: QueryDefinition<TArgs, TData>,
-    ...rest: [QueryDataUpdater<TData>] | [TArgs, QueryDataUpdater<TData>]
-  ): void {
-    if (isActive && !isActive()) return;
-    if (rest.length === 1) {
-      // Safe: the 2-arg overload is for zero-arg queries (`TArgs = void`), so `rest[0]` is the updater.
-      engine.setQueryData(def, undefined as TArgs, rest[0]);
-    } else {
-      engine.setQueryData(def, rest[0], rest[1]);
-    }
-  }
-  return setQueryData;
+export function bindCache(engine: QueryEngine, isActive: () => boolean = () => true): GyroCache {
+  return {
+    update: (def, fn) => {
+      if (isActive()) engine.update(def, fn);
+    },
+    // Safe: only the zero-arg overload omits `args`, and its args are `void`.
+    getQueryData: <TArgs, TData>(def: QueryDefinition<TArgs, TData>, args?: TArgs) =>
+      engine.getQueryData(def, args as TArgs),
+    setQueryData: <TArgs, TData>(
+      def: QueryDefinition<TArgs, TData>,
+      ...rest: [TData] | [TArgs, TData]
+    ) => {
+      if (!isActive()) return;
+      // Safe: only the zero-arg overload omits `args`, and its args are `void`.
+      const [args, value] = rest.length === 1 ? [undefined as TArgs, rest[0]] : rest;
+      engine.setQueryData(def, args, value);
+    },
+  };
 }
 
 /** Resolves a subscriber's effective poll interval: `undefined` inherits the definition default; `false` or invalid numbers disable. */

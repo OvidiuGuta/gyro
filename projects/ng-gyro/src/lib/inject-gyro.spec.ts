@@ -1,10 +1,9 @@
-import { PLATFORM_ID } from '@angular/core';
+import { Component, effect, ErrorHandler, PLATFORM_ID } from '@angular/core';
 import { TestBed } from '@angular/core/testing';
 import { type } from 'arktype';
-import type { QueryDataUpdater } from '../public-api';
 import { provideGyro } from './config';
 import { type GyroHandle, injectGyro } from './inject-gyro';
-import { SKIP } from './inject-query';
+import { injectQuery, SKIP } from './inject-query';
 import { defineQuery, type QueryRef } from './query';
 import { deferred, mountQuery, mountWithArgs, queuedQuery, queuedQueryByArgs } from './spec-helpers';
 import type { StandardSchemaV1 } from './standard-schema';
@@ -448,10 +447,6 @@ describe('injectGyro().setQueryData', () => {
   const TaskSchema = type({ id: 'string', title: 'string', updatedAt: 'string.date.iso.parse' });
 
   it('infers args and data types for zero-arg, parameterized, and schema-validated queries', () => {
-    expectTypeOf<QueryDataUpdater<Task[]>>().toEqualTypeOf<
-      Task[] | ((prev: Task[] | undefined) => Task[] | undefined)
-    >();
-
     const list = defineQuery({ handler: async (): Promise<Task[]> => [] });
     const byId = defineQuery({ handler: async (id: string): Promise<Task> => ({ id, title: '' }) });
     const validatedById = defineQuery({
@@ -463,29 +458,19 @@ describe('injectGyro().setQueryData', () => {
     // Compile-time inference and rejection checks (not executed so no side effects leak).
     void (() => {
       gyro.setQueryData(list, [{ id: '1', title: 'Direct' }]);
-      gyro.setQueryData(list, (prev) => {
-        expectTypeOf(prev).toEqualTypeOf<Task[] | undefined>();
-        return prev ? [...prev, { id: '2', title: 'Appended' }] : undefined;
-      });
       gyro.setQueryData(byId, '1', { id: '1', title: 'Direct' });
-      gyro.setQueryData(byId, '1', (prev) => {
-        expectTypeOf(prev).toEqualTypeOf<Task | undefined>();
-        return prev ? { ...prev, title: 'Updated' } : undefined;
-      });
       gyro.setQueryData(validatedById, '1', {
         id: '1',
         title: 'Parsed',
         updatedAt: new Date('2026-12-01T00:00:00.000Z'),
       });
-      gyro.setQueryData(validatedById, '1', (prev) => {
-        expectTypeOf(prev).toEqualTypeOf<typeof TaskSchema.infer | undefined>();
-        return prev;
-      });
 
       // @ts-expect-error zero-arg query rejects wrong value type
       gyro.setQueryData(list, 'not-a-task-list');
-      // @ts-expect-error zero-arg query rejects wrong updater return type
-      gyro.setQueryData(list, () => 'not-a-task-list');
+      // @ts-expect-error zero-arg query rejects an updater function
+      gyro.setQueryData(list, () => [{ id: '1', title: 'Updater' }]);
+      // @ts-expect-error parameterized query rejects an updater function
+      gyro.setQueryData(byId, '1', () => ({ id: '1', title: 'Updater' }));
       // @ts-expect-error zero-arg query rejects extra args
       gyro.setQueryData(list, 'unexpected-arg', []);
       // @ts-expect-error parameterized query requires args
@@ -501,7 +486,7 @@ describe('injectGyro().setQueryData', () => {
     expect(typeof gyro.setQueryData).toBe('function');
   });
 
-  it('updates mounted zero-arg subscribers synchronously with a direct value or updater and zero network refetches', async () => {
+  it('updates mounted zero-arg subscribers synchronously with zero network refetches', async () => {
     const list = queuedQuery<Task[]>([tasksTag()]);
     const { ref } = mountQuery(list.query);
 
@@ -519,16 +504,6 @@ describe('injectGyro().setQueryData', () => {
       isLoading: false,
       isFetching: false,
     });
-    expect(list.handler).toHaveBeenCalledTimes(1);
-
-    gyro.setQueryData(list.query, (prev) =>
-      prev ? [...prev, { id: '2', title: 'updater-v3' }] : undefined,
-    );
-
-    expect(ref.data()).toEqual([
-      { id: '1', title: 'direct-v2' },
-      { id: '2', title: 'updater-v3' },
-    ]);
     expect(list.handler).toHaveBeenCalledTimes(1);
   });
 
@@ -556,29 +531,15 @@ describe('injectGyro().setQueryData', () => {
     expect(first.ref.data()).toEqual([{ id: '1', title: 'ana-v2' }]);
     expect(other.ref.data()).toEqual([{ id: '2', title: 'bob-v1' }]);
     expect(filtered.handler).toHaveBeenCalledTimes(2);
-
-    gyro.setQueryData(filtered.query, { owner: 'ana', status: 'open' }, (prev) =>
-      prev?.map((task) => ({ ...task, title: `${task.title}-patched` })),
-    );
-
-    expect(first.ref.data()).toEqual([{ id: '1', title: 'ana-v2-patched' }]);
-    expect(other.ref.data()).toEqual([{ id: '2', title: 'bob-v1' }]);
-    expect(filtered.handler).toHaveBeenCalledTimes(2);
   });
 
-  it('seeds a cold entry with a direct value or non-undefined updater so a subsequent subscriber reads it immediately with zero fetch', () => {
+  it('seeds a cold entry so a subsequent subscriber reads it immediately with zero fetch', () => {
     const list = queuedQuery<Task[]>([tasksTag()]);
     const detail = queuedQueryByArgs<string, Task>((id) => [taskByIdTag(id)]);
     const gyro = getGyro();
 
     gyro.setQueryData(list.query, [{ id: '1', title: 'seeded-list' }]);
-    const observedPrev: (Task | undefined)[] = [];
-    gyro.setQueryData(detail.query, '42', (prev) => {
-      observedPrev.push(prev);
-      return { id: '42', title: 'seeded-from-updater' };
-    });
-
-    expect(observedPrev).toEqual([undefined]);
+    gyro.setQueryData(detail.query, '42', { id: '42', title: 'seeded-detail' });
 
     const listHost = mountQuery(list.query);
     const detailHost = mountWithArgs(detail.query, '42');
@@ -592,7 +553,7 @@ describe('injectGyro().setQueryData', () => {
     });
     expect(snapshot(detailHost.ref)).toEqual({
       status: 'success',
-      data: { id: '42', title: 'seeded-from-updater' },
+      data: { id: '42', title: 'seeded-detail' },
       error: undefined,
       isLoading: false,
       isFetching: false,
@@ -652,94 +613,6 @@ describe('injectGyro().setQueryData', () => {
     expect(ref.status()).toBe('pending');
     expect(ref.data()).toBeUndefined();
     expect(list.handler).toHaveBeenCalledTimes(1);
-  });
-
-  it('treats an updater returning undefined on a cold entry as a complete no-op without creating an entry or evicting LRU entries', () => {
-    TestBed.configureTestingModule({ providers: [provideGyro({ maxIdleEntries: 1 })] });
-    const setupSpy = vi.fn();
-    const coldQuery = defineQuery(() => {
-      setupSpy();
-      return { handler: async (id: string): Promise<Task> => ({ id, title: `fetched-${id}` }) };
-    });
-    const warm = queuedQueryByArgs<string, Task>();
-    const gyro = getGyro();
-
-    // Fill the single idle slot with warm('keep').
-    gyro.setQueryData(warm.query, 'keep', { id: 'keep', title: 'stay' });
-
-    // Returning undefined for cold entries must not run setup, create an entry, or evict 'keep'.
-    gyro.setQueryData(coldQuery, '1', () => undefined);
-    gyro.setQueryData(warm.query, 'missing', () => undefined);
-
-    expect(setupSpy).not.toHaveBeenCalled();
-
-    const kept = mountWithArgs(warm.query, 'keep');
-    expect(kept.ref.data()).toEqual({ id: 'keep', title: 'stay' });
-    expect(warm.handler).not.toHaveBeenCalled();
-
-    const missed = mountWithArgs(warm.query, 'missing');
-    expect(missed.ref.status()).toBe('pending');
-    expect(missed.ref.isFetching()).toBe(true);
-    expect(warm.handler).toHaveBeenCalledTimes(1);
-  });
-
-  it('treats an updater returning undefined on existing success, error, stale, and in-flight entries as a complete no-op', async () => {
-    const ok = queuedQuery<Task[]>([tasksTag()]);
-    const failing = queuedQuery<Task[]>();
-    const staleEntry = queuedQuery<Task[]>([tasksTag()]);
-    const inFlight = queuedQuery<Task[]>();
-
-    const okHost = mountQuery(ok.query);
-    const failHost = mountQuery(failing.query);
-    const staleHost = mountQuery(staleEntry.query);
-    const inFlightHost = mountQuery(inFlight.query);
-
-    const failure = new Error('upstream 500');
-    ok.calls[0].resolve([{ id: '1', title: 'original' }]);
-    failing.calls[0].reject(failure);
-    staleEntry.calls[0].resolve([{ id: '1', title: 'stale-v1' }]);
-    await vi.waitFor(() => expect(okHost.ref.status()).toBe('success'));
-    await vi.waitFor(() => expect(failHost.ref.status()).toBe('error'));
-    await vi.waitFor(() => expect(staleHost.ref.status()).toBe('success'));
-
-    // Unsubscribe staleEntry and mark it stale.
-    staleHost.fixture.destroy();
-    const gyro = getGyro();
-    gyro.invalidate(tasksTag());
-    // Refetch ok's invalidation so ok is back in steady success.
-    ok.calls[1].resolve([{ id: '1', title: 'original-v2' }]);
-    await vi.waitFor(() => expect(okHost.ref.isFetching()).toBe(false));
-
-    gyro.setQueryData(ok.query, () => undefined);
-    gyro.setQueryData(failing.query, () => undefined);
-    gyro.setQueryData(staleEntry.query, () => undefined);
-    gyro.setQueryData(inFlight.query, () => undefined);
-
-    expect(snapshot(okHost.ref)).toEqual({
-      status: 'success',
-      data: [{ id: '1', title: 'original-v2' }],
-      error: undefined,
-      isLoading: false,
-      isFetching: false,
-    });
-    expect(snapshot(failHost.ref)).toEqual({
-      status: 'error',
-      data: undefined,
-      error: failure,
-      isLoading: false,
-      isFetching: false,
-    });
-    // In-flight entry was not aborted or mutated.
-    expect(inFlight.signals[0].aborted).toBe(false);
-    expect(inFlightHost.ref.isFetching()).toBe(true);
-    expect(inFlightHost.ref.status()).toBe('pending');
-    inFlight.calls[0].resolve([{ id: '1', title: 'settled' }]);
-    await vi.waitFor(() => expect(inFlightHost.ref.data()).toEqual([{ id: '1', title: 'settled' }]));
-
-    // Stale idle entry remained stale and still refetches on remount.
-    const remountedStale = mountQuery(staleEntry.query);
-    expect(remountedStale.ref.isFetching()).toBe(true);
-    expect(staleEntry.handler).toHaveBeenCalledTimes(2);
   });
 
   it('applies synchronously without re-running query.schema, clears stale and error, and sets status to success', async () => {
@@ -904,45 +777,7 @@ describe('injectGyro().setQueryData', () => {
     expect(ref.data()).toEqual([{ id: '1', title: 'refetched' }]);
   });
 
-  it("runs an updater again on the landing fetch's result, keeping the fetch's other changes", async () => {
-    const list = queuedQuery<Task[]>([tasksTag()]);
-    const { ref } = mountQuery(list.query);
-    const gyro = getGyro();
-    list.calls[0].resolve([{ id: '1', title: 'v1' }]);
-    await vi.waitFor(() => expect(ref.isFetching()).toBe(false));
-
-    gyro.invalidate(tasksTag());
-    gyro.setQueryData(list.query, (prev) =>
-      prev?.map((task) => (task.id === '1' ? { ...task, title: 'pushed' } : task)),
-    );
-    expect(ref.data()).toEqual([{ id: '1', title: 'pushed' }]);
-
-    list.calls[1].resolve([
-      { id: '1', title: 'v1' },
-      { id: '2', title: 'added on the server' },
-    ]);
-    await vi.waitFor(() => expect(ref.isFetching()).toBe(false));
-    expect(ref.data()).toEqual([
-      { id: '1', title: 'pushed' },
-      { id: '2', title: 'added on the server' },
-    ]);
-  });
-
-  it("keeps the landing fetch's data when an updater returns undefined for it", async () => {
-    const detail = queuedQuery<Task>();
-    const { ref } = mountQuery(detail.query);
-
-    getGyro().setQueryData(detail.query, (prev) =>
-      prev ? undefined : { id: '1', title: 'placeholder' },
-    );
-    expect(ref.data()).toEqual({ id: '1', title: 'placeholder' });
-
-    detail.calls[0].resolve({ id: '1', title: 'fetched' });
-    await vi.waitFor(() => expect(ref.isFetching()).toBe(false));
-    expect(ref.data()).toEqual({ id: '1', title: 'fetched' });
-  });
-
-  it('restarts an active poll countdown from the write timestamp, or from the settlement of a fetch running at the write, and ignores undefined updater no-ops', async () => {
+  it('restarts an active poll countdown from the write timestamp, or from the settlement of a fetch running at the write', async () => {
     vi.useFakeTimers();
     try {
       const calls: ReturnType<typeof deferred<Task[]>>[] = [];
@@ -963,12 +798,8 @@ describe('injectGyro().setQueryData', () => {
       gyro.setQueryData(polled, [{ id: '1', title: 'pushed-at-600' }]);
       expect(ref.data()).toEqual([{ id: '1', title: 'pushed-at-600' }]);
 
-      // At t=1000 (original deadline), an undefined updater no-op does not reset the timer.
-      await vi.advanceTimersByTimeAsync(400);
-      expect(handler).toHaveBeenCalledTimes(1);
-      gyro.setQueryData(polled, () => undefined);
-
-      await vi.advanceTimersByTimeAsync(599);
+      // The original deadline, t=1000, passes with no poll.
+      await vi.advanceTimersByTimeAsync(999);
       expect(handler).toHaveBeenCalledTimes(1);
 
       await vi.advanceTimersByTimeAsync(1);
@@ -1007,5 +838,396 @@ describe('injectGyro().setQueryData', () => {
     expect(secondHost.ref.status()).toBe('pending');
     expect(secondHost.ref.data()).toBeUndefined();
     expect(list.handler).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('injectGyro().getQueryData', () => {
+  it('infers the data type and rejects wrong or missing args', () => {
+    const list = defineQuery({ handler: async (): Promise<Task[]> => [] });
+    const byId = defineQuery({ handler: async (id: string): Promise<Task> => ({ id, title: '' }) });
+    const gyro = getGyro();
+
+    expectTypeOf(gyro.getQueryData(list)).toEqualTypeOf<Task[] | undefined>();
+    expectTypeOf(gyro.getQueryData(byId, '1')).toEqualTypeOf<Task | undefined>();
+
+    // Compile-time rejection checks (not executed).
+    void (() => {
+      // @ts-expect-error parameterized query requires args
+      gyro.getQueryData(byId);
+      // @ts-expect-error parameterized query rejects wrong args type
+      gyro.getQueryData(byId, 123);
+      // @ts-expect-error zero-arg query rejects args
+      gyro.getQueryData(list, 'unexpected-arg');
+    });
+  });
+
+  it('returns the data of the exact entry, matching object args by value', async () => {
+    const list = queuedQuery<Task[]>();
+    const filtered = queuedQueryByArgs<{ status: string; owner?: string }, Task[]>();
+    mountQuery(list.query);
+    const open = mountWithArgs(filtered.query, { status: 'open' });
+    mountWithArgs(filtered.query, { status: 'done' });
+    list.calls[0].resolve([{ id: '1', title: 'listed' }]);
+    filtered.calls[0].resolve([{ id: '2', title: 'open' }]);
+    await vi.waitFor(() => expect(open.ref.status()).toBe('success'));
+    const gyro = getGyro();
+
+    expect(gyro.getQueryData(list.query)).toEqual([{ id: '1', title: 'listed' }]);
+    expect(gyro.getQueryData(filtered.query, { owner: undefined, status: 'open' })).toEqual([
+      { id: '2', title: 'open' },
+    ]);
+    // Cached, but still in its first load.
+    expect(gyro.getQueryData(filtered.query, { status: 'done' })).toBeUndefined();
+  });
+
+  it('returns undefined for a query that is not cached, with no Setup Factory run, fetch, entry or change to the idle order', () => {
+    TestBed.configureTestingModule({ providers: [provideGyro({ maxIdleEntries: 2 })] });
+    const setupSpy = vi.fn();
+    const unused = defineQuery(() => {
+      setupSpy();
+      return { handler: async (id: string): Promise<Task> => ({ id, title: '' }) };
+    });
+    const detail = queuedQueryByArgs<string, Task>();
+    const gyro = getGyro();
+    gyro.setQueryData(detail.query, '1', { id: '1', title: 'oldest' });
+    gyro.setQueryData(detail.query, '2', { id: '2', title: 'newer' });
+
+    expect(gyro.getQueryData(unused, '1')).toBeUndefined();
+    expect(gyro.getQueryData(detail.query, 'missing')).toBeUndefined();
+    expect(gyro.getQueryData(detail.query, '1')).toEqual({ id: '1', title: 'oldest' });
+    expect(setupSpy).not.toHaveBeenCalled();
+    expect(detail.handler).not.toHaveBeenCalled();
+
+    // Reading '1' did not make it recently used, so it is still the first to go.
+    gyro.setQueryData(detail.query, '3', { id: '3', title: 'newest' });
+    expect(gyro.getQueryData(detail.query, '1')).toBeUndefined();
+    expect(gyro.getQueryData(detail.query, '2')).toEqual({ id: '2', title: 'newer' });
+  });
+});
+
+describe('injectGyro().update', () => {
+  const tasksTag = defineTag('tasks');
+
+  it("infers the data, args and return type of the update function from the query's definition", () => {
+    const list = defineQuery({ handler: async (): Promise<Task[]> => [] });
+    const byId = defineQuery({ handler: async (id: string): Promise<Task> => ({ id, title: '' }) });
+    const validated = defineQuery({
+      handler: async (_id: string): Promise<unknown> => ({}),
+      schema: type({ at: 'string.date.iso.parse' }),
+    });
+    const gyro = getGyro();
+
+    // Compile-time inference and rejection checks; nothing is cached, so no function runs.
+    gyro.update(list, (data, args) => {
+      expectTypeOf(data).toEqualTypeOf<Task[]>();
+      expectTypeOf(args).toEqualTypeOf<void>();
+      return data;
+    });
+    gyro.update(byId, (data, args) => {
+      expectTypeOf(data).toEqualTypeOf<Task>();
+      expectTypeOf(args).toEqualTypeOf<string>();
+      return { ...data, title: args };
+    });
+    gyro.update(validated, (data) => {
+      expectTypeOf(data).toEqualTypeOf<{ at: Date }>();
+      return data;
+    });
+    // @ts-expect-error rejects a wrong return type
+    gyro.update(list, () => 'not-a-task-list');
+    // @ts-expect-error rejects a result missing a field
+    gyro.update(byId, (data) => ({ id: data.id }));
+    // @ts-expect-error rejects returning undefined
+    gyro.update(byId, () => undefined);
+    // @ts-expect-error rejects a direct value
+    gyro.update(byId, { id: '1', title: 'value' });
+  });
+
+  it('changes every cached entry of the query at once, by its args and with no request, and no other query', async () => {
+    interface Joined {
+      task: Task;
+      assignee: string;
+    }
+    const joined = queuedQueryByArgs<{ status: string }, Joined>();
+    const other = queuedQuery<Joined>();
+    const open = mountWithArgs(joined.query, { status: 'open' });
+    const done = mountWithArgs(joined.query, { status: 'done' });
+    const otherHost = mountQuery(other.query);
+    const original = { task: { id: '1', title: 'v1' }, assignee: 'ana' };
+    for (const call of [...joined.calls, ...other.calls]) call.resolve(original);
+    await vi.waitFor(() => expect(otherHost.ref.status()).toBe('success'));
+    await vi.waitFor(() => expect(done.ref.status()).toBe('success'));
+    // An entry with no subscriber is updated too.
+    done.fixture.destroy();
+    const gyro = getGyro();
+
+    gyro.update(joined.query, (data, { status }) => ({
+      ...data,
+      task: { ...data.task, title: `updated ${status}` },
+    }));
+
+    expect(open.ref.data()).toEqual({ task: { id: '1', title: 'updated open' }, assignee: 'ana' });
+    expect(gyro.getQueryData(joined.query, { status: 'done' })).toEqual({
+      task: { id: '1', title: 'updated done' },
+      assignee: 'ana',
+    });
+    expect(otherHost.ref.data()).toBe(original);
+    expect(joined.handler).toHaveBeenCalledTimes(2);
+    expect(other.handler).toHaveBeenCalledTimes(1);
+  });
+
+  it('re-renders only the views whose data changed', async () => {
+    const lists = queuedQueryByArgs<string, Task[]>();
+    const renders: string[] = [];
+    @Component({ selector: 'lib-render-host', template: '{{ render("open", open.data()) }}' })
+    class OpenHost {
+      readonly open = injectQuery(lists.query, () => 'open');
+      render(name: string, data: Task[] | undefined) {
+        renders.push(name);
+        return data?.length;
+      }
+    }
+    @Component({ selector: 'lib-render-done-host', template: '{{ render("done", done.data()) }}' })
+    class DoneHost {
+      readonly done = injectQuery(lists.query, () => 'done');
+      render(name: string, data: Task[] | undefined) {
+        renders.push(name);
+        return data?.length;
+      }
+    }
+    const fixtures = [TestBed.createComponent(OpenHost), TestBed.createComponent(DoneHost)];
+    const render = () => fixtures.forEach((fixture) => fixture.detectChanges(false));
+    render();
+    lists.calls[0].resolve([{ id: '1', title: 'open task' }]);
+    lists.calls[1].resolve([{ id: '2', title: 'done task' }]);
+    const gyro = getGyro();
+    await vi.waitFor(() => expect(gyro.getQueryData(lists.query, 'done')).toBeDefined());
+    render();
+    renders.length = 0;
+
+    // `map` returns a new array for both lists, but the 'done' one holds the same items.
+    gyro.update(lists.query, (data) =>
+      data.map((task) => (task.id === '1' ? { ...task, title: 'renamed' } : task)),
+    );
+    render();
+    expect(renders).toEqual(['open']);
+
+    gyro.update(lists.query, (data) => data);
+    render();
+    expect(renders).toEqual(['open']);
+  });
+
+  it("shows an update made during a running fetch at once, and applies it again with the fetch's other changes", async () => {
+    const list = queuedQuery<Task[]>([tasksTag()]);
+    const { ref } = mountQuery(list.query);
+    const gyro = getGyro();
+    list.calls[0].resolve([{ id: '1', title: 'v1' }]);
+    await vi.waitFor(() => expect(ref.isFetching()).toBe(false));
+
+    gyro.invalidate(tasksTag());
+    gyro.update(list.query, (data) =>
+      data.map((task) => (task.id === '1' ? { ...task, title: 'updated' } : task)),
+    );
+    expect(ref.data()).toEqual([{ id: '1', title: 'updated' }]);
+    expect(ref.isFetching()).toBe(true);
+    expect(list.signals[1].aborted).toBe(false);
+
+    list.calls[1].resolve([
+      { id: '1', title: 'v1' },
+      { id: '2', title: 'added on the server' },
+    ]);
+    await vi.waitFor(() => expect(ref.isFetching()).toBe(false));
+    expect(ref.data()).toEqual([
+      { id: '1', title: 'updated' },
+      { id: '2', title: 'added on the server' },
+    ]);
+    expect(list.handler).toHaveBeenCalledTimes(2);
+  });
+
+  it("applies an update made during a query's first load when its data lands, with the entry's args and never undefined data", async () => {
+    const detail = queuedQueryByArgs<string, Task>();
+    const { ref } = mountWithArgs(detail.query, '1');
+    const updateTask = vi.fn((task: Task, id: string) => ({ ...task, title: `updated ${id}` }));
+
+    getGyro().update(detail.query, updateTask);
+    expect(updateTask).not.toHaveBeenCalled();
+    expect(ref.status()).toBe('pending');
+    expect(ref.isLoading()).toBe(true);
+
+    detail.calls[0].resolve({ id: '1', title: 'v1' });
+    await vi.waitFor(() => expect(ref.isFetching()).toBe(false));
+    expect(ref.data()).toEqual({ id: '1', title: 'updated 1' });
+    expect(updateTask).toHaveBeenCalledExactlyOnceWith({ id: '1', title: 'v1' }, '1');
+  });
+
+  it('creates no entry, runs no Setup Factory, and leaves the idle order as it was', () => {
+    TestBed.configureTestingModule({ providers: [provideGyro({ maxIdleEntries: 2 })] });
+    const setupSpy = vi.fn();
+    const unused = defineQuery(() => {
+      setupSpy();
+      return { handler: async (id: string): Promise<Task> => ({ id, title: '' }) };
+    });
+    const detail = queuedQueryByArgs<string, Task>();
+    const gyro = getGyro();
+    gyro.setQueryData(detail.query, '1', { id: '1', title: 'oldest' });
+    gyro.setQueryData(detail.query, '2', { id: '2', title: 'newer' });
+    const rename = vi.fn((task: Task) => ({ ...task, title: 'updated' }));
+
+    gyro.update(unused, rename);
+    expect(rename).not.toHaveBeenCalled();
+    expect(setupSpy).not.toHaveBeenCalled();
+
+    gyro.update(detail.query, (task, id) => (id === '1' ? rename(task) : task));
+    expect(gyro.getQueryData(detail.query, '1')).toEqual({ id: '1', title: 'updated' });
+
+    // Updating '1' did not make it recently used, so it is still the first to go.
+    gyro.setQueryData(detail.query, '3', { id: '3', title: 'newest' });
+    expect(gyro.getQueryData(detail.query, '1')).toBeUndefined();
+    expect(gyro.getQueryData(detail.query, '2')).toEqual({ id: '2', title: 'newer' });
+  });
+
+  it('leaves status, error and staleness as they were', async () => {
+    const failing = queuedQuery<Task[]>([tasksTag()]);
+    const failHost = mountQuery(failing.query);
+    const empty = queuedQuery<Task[]>();
+    const emptyHost = mountQuery(empty.query);
+    const gyro = getGyro();
+    const failure = new Error('upstream 500');
+    failing.calls[0].resolve([{ id: '1', title: 'v1' }]);
+    empty.calls[0].reject(failure);
+    await vi.waitFor(() => expect(failHost.ref.status()).toBe('success'));
+    gyro.invalidate(tasksTag());
+    failing.calls[1].reject(failure);
+    await vi.waitFor(() => expect(failHost.ref.status()).toBe('error'));
+    await vi.waitFor(() => expect(emptyHost.ref.status()).toBe('error'));
+    const append = (data: Task[]) => [...data, { id: '2', title: 'updated' }];
+
+    gyro.update(failing.query, append);
+    gyro.update(empty.query, append);
+
+    expect(snapshot(failHost.ref)).toEqual({
+      status: 'error',
+      data: [
+        { id: '1', title: 'v1' },
+        { id: '2', title: 'updated' },
+      ],
+      error: failure,
+      isLoading: false,
+      isFetching: false,
+    });
+    // It failed its first load, so it has no data to update.
+    expect(snapshot(emptyHost.ref)).toEqual({
+      status: 'error',
+      data: undefined,
+      error: failure,
+      isLoading: false,
+      isFetching: false,
+    });
+
+    // An entry marked stale is still refetched on its next mount, after an update.
+    failHost.fixture.destroy();
+    gyro.invalidate(tasksTag());
+    gyro.update(failing.query, append);
+    expect(failing.handler).toHaveBeenCalledTimes(2);
+    mountQuery(failing.query);
+    expect(failing.handler).toHaveBeenCalledTimes(3);
+  });
+
+  it('leaves the poll countdown as it was', async () => {
+    vi.useFakeTimers();
+    try {
+      const handler = vi.fn(async (): Promise<Task[]> => []);
+      const polled = defineQuery({ handler, pollIntervalMs: 1000 });
+      const { ref } = mountQuery(polled);
+      await vi.advanceTimersByTimeAsync(600);
+
+      getGyro().update(polled, () => [{ id: '1', title: 'updated' }]);
+      expect(ref.data()).toEqual([{ id: '1', title: 'updated' }]);
+
+      await vi.advanceTimersByTimeAsync(399);
+      expect(handler).toHaveBeenCalledTimes(1);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(handler).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('changes no entry and throws to the caller when the function throws for any of them', async () => {
+    const detail = queuedQueryByArgs<string, Task>(() => [tasksTag()]);
+    const first = mountWithArgs(detail.query, '1');
+    const second = mountWithArgs(detail.query, '2');
+    detail.calls[0].resolve({ id: '1', title: 'v1' });
+    detail.calls[1].resolve({ id: '2', title: 'v1' });
+    await vi.waitFor(() => expect(second.ref.status()).toBe('success'));
+    const gyro = getGyro();
+    gyro.invalidate(tasksTag());
+    const bug = new Error('bug in the update');
+
+    expect(() =>
+      gyro.update(detail.query, (task, id) => {
+        if (id === '2') throw bug;
+        return { ...task, title: 'updated' };
+      }),
+    ).toThrow(bug);
+    expect(first.ref.data()).toEqual({ id: '1', title: 'v1' });
+    expect(second.ref.data()).toEqual({ id: '2', title: 'v1' });
+
+    // Nor is it kept for the fetch that was running.
+    detail.calls[2].resolve({ id: '1', title: 'v2' });
+    detail.calls[3].resolve({ id: '2', title: 'v2' });
+    await vi.waitFor(() => expect(second.ref.isFetching()).toBe(false));
+    expect(first.ref.data()).toEqual({ id: '1', title: 'v2' });
+    expect(second.ref.data()).toEqual({ id: '2', title: 'v2' });
+  });
+
+  it("shows the fetch's data and reports to ErrorHandler when the function throws only on a landing fetch", async () => {
+    const handleError = vi.fn();
+    TestBed.configureTestingModule({
+      providers: [{ provide: ErrorHandler, useValue: { handleError } }],
+    });
+    const list = queuedQuery<Task[]>([tasksTag()]);
+    const { ref } = mountQuery(list.query);
+    const gyro = getGyro();
+    const bug = new Error('bug in the update');
+
+    gyro.update(list.query, () => {
+      throw bug;
+    });
+    expect(handleError).not.toHaveBeenCalled();
+    list.calls[0].resolve([{ id: '1', title: 'v1' }]);
+    await vi.waitFor(() => expect(handleError).toHaveBeenCalledExactlyOnceWith(bug));
+
+    expect(snapshot(ref)).toEqual({
+      status: 'success',
+      data: [{ id: '1', title: 'v1' }],
+      error: undefined,
+      isLoading: false,
+      isFetching: false,
+    });
+
+    // The failed update is forgotten, so the next fetch does not run it.
+    gyro.invalidate(tasksTag());
+    list.calls[1].resolve([{ id: '1', title: 'v2' }]);
+    await vi.waitFor(() => expect(ref.data()).toEqual([{ id: '1', title: 'v2' }]));
+    expect(handleError).toHaveBeenCalledTimes(1);
+  });
+
+  it('tracks nothing for an effect that reads or updates cached data', () => {
+    const list = queuedQuery<Task[]>();
+    const gyro = getGyro();
+    gyro.setQueryData(list.query, []);
+    const runs = vi.fn();
+    TestBed.runInInjectionContext(() =>
+      effect(() => {
+        runs(gyro.getQueryData(list.query)?.length);
+        gyro.update(list.query, (data) => [...data, { id: '1', title: 'updated' }]);
+      }),
+    );
+    TestBed.tick();
+    expect(runs).toHaveBeenCalledExactlyOnceWith(0);
+
+    gyro.setQueryData(list.query, []);
+    TestBed.tick();
+    expect(runs).toHaveBeenCalledTimes(1);
   });
 });

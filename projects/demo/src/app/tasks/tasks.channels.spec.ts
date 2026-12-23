@@ -159,7 +159,7 @@ describe('tasksWsChannel', () => {
     FakeWebSocket.instances = [];
   });
 
-  it('pushes task updates directly into detail and list caches via setQueryData with zero extra GET refetches', async () => {
+  it('updates the cached detail and list from a push with zero extra GET refetches', async () => {
     TestBed.configureTestingModule({
       providers: [provideGyro({ channels: [tasksWsChannel] }), provideGyroTesting()],
     });
@@ -181,11 +181,18 @@ describe('tasksWsChannel', () => {
     ws.emit({ type: 'task:updated', task: pushed });
 
     expect(fixture.componentInstance.detail.data()).toEqual(pushed);
-    expect(fixture.componentInstance.list.data()?.[1]).toEqual(pushed);
+    expect(fixture.componentInstance.list.data()).toEqual([seed[0], pushed, seed[2]]);
+
+    // A task the list does not hold yet is added to it, and leaves the other task's detail alone.
+    const created: Task = { ...seed[1], id: '99', title: 'New over WS' };
+    ws.emit({ type: 'task:updated', task: created });
+
+    expect(fixture.componentInstance.detail.data()).toEqual(pushed);
+    expect(fixture.componentInstance.list.data()).toEqual([seed[0], pushed, seed[2], created]);
     gyro.verify();
   });
 
-  it('seeds detail cache without polluting an uncached list cache when tasks.list has not loaded', async () => {
+  it('updates the cached detail only, creating no entry for an uncached list or detail', async () => {
     @Component({ selector: 'app-detail-only-host', template: '' })
     class DetailOnlyHost {
       readonly detail = injectQuery(tasks.byId, () => '2');
@@ -205,7 +212,7 @@ describe('tasksWsChannel', () => {
 
     expect(fixture.componentInstance.detail.data()).toEqual(pushed);
 
-    // Mounting tasks.list now must still fetch because the cold list entry was left unseeded.
+    // Mounting tasks.list now must still fetch, as the push created no entry for it.
     @Component({ selector: 'app-list-only-host', template: '' })
     class ListOnlyHost {
       readonly list = injectQuery(tasks.list);
@@ -213,6 +220,13 @@ describe('tasksWsChannel', () => {
     const listFixture = TestBed.createComponent(ListOnlyHost);
     listFixture.detectChanges();
     gyro.expectOne(tasks.list).flush([...seed]);
+
+    // Nor does a push for a task whose detail was never opened.
+    gyro.channel(tasksWsChannel).emit({ type: 'task:updated', task: { ...pushed, id: '1' } });
+    const otherFixture = TestBed.createComponent(TaskViewHost);
+    otherFixture.componentRef.setInput('id', '1');
+    otherFixture.detectChanges();
+    gyro.expectOne(tasks.byId, '1').flush(seed[0]);
     gyro.verify();
   });
 

@@ -702,7 +702,7 @@ describe('Change Channel coalescing and Trailing Refetch', () => {
   });
 });
 
-describe('Change Channel ctx.setQueryData — immediate typed direct cache writes', () => {
+describe('Change Channel direct cache operations', () => {
   beforeEach(() => {
     vi.useFakeTimers();
   });
@@ -711,7 +711,7 @@ describe('Change Channel ctx.setQueryData — immediate typed direct cache write
     vi.useRealTimers();
   });
 
-  it('applies synchronously and immediately (bypassing coalesceMs), supports zero-arg and parameterized overloads, updater no-op, skips schema, and stays on top of the result of a running fetch', async () => {
+  it('writes with ctx.setQueryData at once (bypassing coalesceMs), supports zero-arg and parameterized overloads, skips schema, and stays on top of the result of a running fetch', async () => {
     const TaskSchema = type({ id: 'string', title: 'string' });
     const schemaCalls = vi.fn();
     const listQuery = defineQuery({
@@ -740,19 +740,11 @@ describe('Change Channel ctx.setQueryData — immediate typed direct cache write
       },
     });
 
-    const ch = controllableChannel<{ task: Task; noop?: boolean }>({
+    const ch = controllableChannel<{ task: Task }>({
       coalesceMs: 500,
-      onEvent: ({ task, noop }, ctx) => {
+      onEvent: ({ task }, ctx) => {
         expectTypeOf(ctx.setQueryData).toEqualTypeOf<GyroHandle['setQueryData']>();
-        if (noop) {
-          ctx.setQueryData(listQuery, () => undefined);
-          return;
-        }
-        // Zero-arg updater overload
-        ctx.setQueryData(listQuery, (prev) =>
-          prev ? prev.map((t) => (t.id === task.id ? task : t)) : [task],
-        );
-        // Parameterized value overload
+        ctx.setQueryData(listQuery, [task]);
         ctx.setQueryData(detailQuery, task.id, task);
       },
     });
@@ -762,10 +754,6 @@ describe('Change Channel ctx.setQueryData — immediate typed direct cache write
     const detailHost = mountWithArgs(detailQuery, '1');
     expect(detailCalls).toHaveLength(1);
     expect(detailHost.ref.isFetching()).toBe(true);
-
-    // Updater returning undefined on cold entry is a no-op and schedules no coalescing timer.
-    ch.controls.emit({ task: { id: '1', title: 'ignored' }, noop: true });
-    expect(vi.getTimerCount()).toBe(0);
 
     // Push applies synchronously without waiting for 500ms coalesceMs, leaves the running detail GET alone, and skips schema.
     ch.controls.emit({ task: { id: '1', title: 'pushed' } });
@@ -786,6 +774,68 @@ describe('Change Channel ctx.setQueryData — immediate typed direct cache write
     const listHost = mountQuery(listQuery);
     expect(listHost.ref.data()).toEqual([{ id: '1', title: 'pushed' }]);
     expect(listHost.ref.isFetching()).toBe(false);
+  });
+
+  it('updates every cached entry with ctx.update at once (bypassing coalesceMs), reading server data with ctx.getQueryData', async () => {
+    const lists = queuedQueryByArgs<string, Task[]>();
+    const detail = queuedQueryByArgs<string, Task>();
+    const ch = controllableChannel<{ id: string; suffix: string }>({
+      coalesceMs: 500,
+      onEvent: ({ id, suffix }, ctx) => {
+        expectTypeOf(ctx.update).toEqualTypeOf<GyroHandle['update']>();
+        expectTypeOf(ctx.getQueryData).toEqualTypeOf<GyroHandle['getQueryData']>();
+        const task = ctx.getQueryData(detail.query, id);
+        if (!task) return;
+        const pushed = { ...task, title: `${task.title} ${suffix}` };
+        ctx.update(lists.query, (data) => data.map((item) => (item.id === id ? pushed : item)));
+      },
+    });
+    TestBed.configureTestingModule({ providers: [provideGyro({ channels: [ch.channel] })] });
+    const open = mountWithArgs(lists.query, 'open');
+    const all = mountWithArgs(lists.query, 'all');
+    mountWithArgs(detail.query, '1');
+    lists.calls[0].resolve([{ id: '1', title: 'v1' }]);
+    lists.calls[1].resolve([
+      { id: '1', title: 'v1' },
+      { id: '2', title: 'v1' },
+    ]);
+    detail.calls[0].resolve({ id: '1', title: 'v1' });
+    await flushMicrotasks();
+
+    ch.controls.emit({ id: '1', suffix: 'pushed' });
+    ch.controls.emit({ id: 'not cached', suffix: 'pushed' });
+
+    expect(open.ref.data()).toEqual([{ id: '1', title: 'v1 pushed' }]);
+    expect(all.ref.data()).toEqual([
+      { id: '1', title: 'v1 pushed' },
+      { id: '2', title: 'v1' },
+    ]);
+    expect(vi.getTimerCount()).toBe(0);
+    expect(lists.handler).toHaveBeenCalledTimes(2);
+    expect(detail.handler).toHaveBeenCalledTimes(1);
+  });
+
+  it('ignores ctx.update once the channel is disconnected', async () => {
+    let kept: ChannelEventContext | undefined;
+    const ch = controllableChannel<string>({
+      onEvent: (_event, ctx) => {
+        kept = ctx;
+      },
+    });
+    TestBed.configureTestingModule({ providers: [provideGyro({ channels: [ch.channel] })] });
+    const list = queuedQuery<Task[]>();
+    mountQuery(list.query);
+    ch.controls.emit('keep the context');
+    const gyro = TestBed.runInInjectionContext(() => injectGyro());
+    gyro.reset();
+    gyro.setQueryData(list.query, [{ id: '1', title: 'v1' }]);
+    const clear = vi.fn(() => []);
+
+    kept?.update(list.query, clear);
+
+    expect(kept).toBeDefined();
+    expect(clear).not.toHaveBeenCalled();
+    expect(gyro.getQueryData(list.query)).toEqual([{ id: '1', title: 'v1' }]);
   });
 });
 

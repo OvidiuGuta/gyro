@@ -61,9 +61,6 @@ export interface QueryOptions {
 /** `pending` until the first fetch settles; `idle` when args are `SKIP`ped or detached by `reset()`. */
 export type QueryStatus = 'idle' | 'pending' | 'success' | 'error';
 
-/** A direct value or updater function passed to `setQueryData`; returning `undefined` from an updater is a no-op. */
-export type QueryDataUpdater<TData> = TData | ((prev: TData | undefined) => TData | undefined);
-
 /** The read-only signals `injectQuery` returns for one Cache Entry. */
 export interface QueryRef<TData> {
   readonly data: Signal<TData | undefined>;

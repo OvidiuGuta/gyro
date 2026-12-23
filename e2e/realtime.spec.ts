@@ -119,7 +119,7 @@ test('SSE drop with missed server mutation catches up via automatic EventSource 
   );
 });
 
-test('WebSocket push updates header counts, detail, and list views via setQueryData with zero extra GET requests', async ({
+test('WebSocket push updates header counts, detail, and list views with zero extra GET requests', async ({
   page,
 }) => {
   const network = trackNetwork(page);

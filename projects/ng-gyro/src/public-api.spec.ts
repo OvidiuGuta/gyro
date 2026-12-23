@@ -36,7 +36,6 @@ import {
   type ChannelDefinition,
   type ChannelEventContext,
   type GyroHandle,
-  type QueryDataUpdater,
 } from './public-api';
 
 // The leaf's seam: definitions written as an app writes them, read and mutated through the
@@ -742,7 +741,7 @@ describe('setQueryData and Change Channels at the public API', () => {
     vi.useRealTimers();
   });
 
-  it('proves injectGyro().setQueryData inference, cold seeding + LRU, undefined no-op, schema bypass, writes over a running fetch, and poll timer reset', async () => {
+  it('proves injectGyro().setQueryData inference, cold seeding + LRU, schema bypass, writes over a running fetch, and poll timer reset', async () => {
     vi.useFakeTimers();
 
     const validate = vi.fn((value: unknown) => TaskSchema['~standard'].validate(value));
@@ -782,21 +781,10 @@ describe('setQueryData and Change Channels at the public API', () => {
     TestBed.configureTestingModule({ providers: [provideGyro({ maxIdleEntries: 2 })] });
     const gyro = TestBed.runInInjectionContext(() => injectGyro());
 
-    // Compile-time inference checks for zero-arg and parameterized setQueryData (value & updater).
-    expectTypeOf<QueryDataUpdater<Task[]>>().toEqualTypeOf<
-      Task[] | ((prev: Task[] | undefined) => Task[] | undefined)
-    >();
+    // Compile-time inference checks for zero-arg and parameterized setQueryData.
     void (() => {
       gyro.setQueryData(seamList, [...seed]);
-      gyro.setQueryData(seamList, (prev) => {
-        expectTypeOf(prev).toEqualTypeOf<Task[] | undefined>();
-        return prev;
-      });
       gyro.setQueryData(seamById, '1', seed[0]);
-      gyro.setQueryData(seamById, '1', (prev) => {
-        expectTypeOf(prev).toEqualTypeOf<typeof TaskSchema.infer | undefined>();
-        return prev;
-      });
       // @ts-expect-error zero-arg query rejects wrong data type
       gyro.setQueryData(seamList, 'invalid');
       // @ts-expect-error parameterized query requires args
@@ -807,10 +795,8 @@ describe('setQueryData and Change Channels at the public API', () => {
 
     // Cold seeding subject to maxIdleEntries: 2 (evicts '1', keeps '2' and '3').
     gyro.setQueryData(seamById, '1', seed[0]);
-    gyro.setQueryData(seamById, '2', () => seed[1]);
+    gyro.setQueryData(seamById, '2', seed[1]);
     gyro.setQueryData(seamById, '3', seed[2]);
-    // Returning undefined for a cold entry is a no-op and does not evict '2' or '3'.
-    gyro.setQueryData(seamById, '4', () => undefined);
     expect(validate).not.toHaveBeenCalled();
 
     const selectedId = signal('2');
@@ -869,9 +855,7 @@ describe('setQueryData and Change Channels at the public API', () => {
     // Poll timer resets from the setQueryData write timestamp (t=600 -> next poll at t=1600).
     await vi.advanceTimersByTimeAsync(600);
     const updatedList = [{ ...seed[0], title: 'Pushed at 600' }];
-    gyro.setQueryData(seamList, () => updatedList);
-    // Undefined updater on existing entry leaves data and poll timer untouched.
-    gyro.setQueryData(seamList, () => undefined);
+    gyro.setQueryData(seamList, updatedList);
     expect(listRef.data()).toEqual(updatedList);
 
     await vi.advanceTimersByTimeAsync(999);
