@@ -1,4 +1,4 @@
-import { Component, input, signal } from '@angular/core';
+import { Component, ErrorHandler, inject, input, signal } from '@angular/core';
 import type { Task } from '@gyro/mocks';
 import { injectGyro, injectMutation, injectQuery } from 'ng-gyro';
 import * as tasks from '../tasks.api';
@@ -25,6 +25,7 @@ export class TaskList {
 
   protected readonly tasks = injectQuery(tasks.list, this.status);
   private readonly cache = injectGyro();
+  private readonly errorHandler = inject(ErrorHandler);
   private readonly createTask = injectMutation(tasks.create);
   private readonly removeTask = injectMutation(tasks.remove);
 
@@ -48,9 +49,14 @@ export class TaskList {
       this.newTitle.update((current) => current || title);
       return;
     }
-    // Before the refetch lands, so no list ever shows the temporary task beside the saved one. An
-    // update also runs on the result of a fetch in flight, which may bring the saved one already.
-    this.cache.update(tasks.list, (list, status) => replaceTemporary(list, saved, status));
+    try {
+      // Before the refetch lands, so no list ever shows the temporary task beside the saved one. An
+      // update also runs on the result of a fetch in flight, which may bring the saved one already.
+      this.cache.update(tasks.list, (list, status) => replaceTemporary(list, saved, status));
+    } catch (error) {
+      // The task was saved, so this is a bug to report, not a failed save to show.
+      this.errorHandler.handleError(error);
+    }
   }
 
   protected async remove({ id, title }: Task): Promise<void> {

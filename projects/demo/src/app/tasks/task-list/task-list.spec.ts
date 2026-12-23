@@ -1,4 +1,5 @@
 import { provideHttpClient } from '@angular/common/http';
+import { ErrorHandler } from '@angular/core';
 import { TestBed } from '@angular/core/testing';
 import { provideRouter, withComponentInputBinding } from '@angular/router';
 import { RouterTestingHarness } from '@angular/router/testing';
@@ -252,8 +253,9 @@ describe('TaskList saves', () => {
     expect(alert()).toBeUndefined();
   });
 
-  it('does not blame the save when showing the saved task fails, and lets that error through', async () => {
-    const { gyro, fixture, settle, input, alert } = await mount();
+  it('does not blame the save when showing the saved task fails, and hands that error to ErrorHandler', async () => {
+    const { gyro, settle, input, alert, add } = await mount();
+    const handleError = vi.spyOn(TestBed.inject(ErrorHandler), 'handleError').mockReturnValue();
     const bug = new Error('unexpected data');
     const saved: Task = {
       ...third,
@@ -262,11 +264,11 @@ describe('TaskList saves', () => {
       },
     };
 
-    const added = fixture.componentInstance['add']('Created');
+    await add('Created');
     gyro.expectOne(tasks.create, { title: 'Created' }).flush(saved);
-
-    await expect(added).rejects.toBe(bug);
     await settle();
+
+    expect(handleError).toHaveBeenCalledExactlyOnceWith(bug);
     expect(alert()).toBeUndefined();
     expect(input().value).toBe('');
   });

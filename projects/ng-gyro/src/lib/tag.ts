@@ -4,7 +4,7 @@ declare const dataBrand: unique symbol;
 /**
  * `TData` with every optional field required, at any depth. A list's items sit in an object, which
  * TypeScript expands only when it compares it, so a recursive type such as JSON does not expand
- * forever.
+ * forever. The values of a `Map` or `Set` are not reached, so an extra optional field there compiles.
  */
 type AllFields<TData> = TData extends readonly unknown[]
   ? { readonly items: { [TKey in keyof TData]-?: AllFields<TData[TKey]> } }
