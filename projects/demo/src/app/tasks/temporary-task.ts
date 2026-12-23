@@ -25,17 +25,31 @@ export function isTemporary(task: Task): boolean {
 
 /**
  * Returns the confirmed task list for `status` with `saved`, the server's answer to a create, in
- * place of its temporary task. Every temporary task goes: a confirmed list holds none but those of
- * answered creates, as a waiting one is only shown on top. A copy of `saved` the list already holds
- * came from a later fetch, so it stays.
+ * place of its temporary task.
  */
 export function replaceTemporary(
   list: readonly Task[],
   saved: Task,
   status: Task['status'] | undefined,
 ): Task[] {
+  return swapTemporary(list, saved, (confirmed) => placeTask(confirmed, saved, status));
+}
+
+/** Does what `replaceTemporary` does in the feed, which starts with the newest task. */
+export function replaceTemporaryInFeed(feed: readonly Task[], saved: Task): Task[] {
+  return swapTemporary(feed, saved, (confirmed) => [saved, ...confirmed]);
+}
+
+/**
+ * Drops every temporary task and adds `saved` with `add`. A confirmed list holds no temporary task
+ * but those of answered creates, as a waiting one is only shown on top. A copy of `saved` the list
+ * already holds came from a later fetch, so it stays.
+ */
+function swapTemporary(
+  list: readonly Task[],
+  saved: Task,
+  add: (confirmed: readonly Task[]) => Task[],
+): Task[] {
   const confirmed = list.filter((task) => !isTemporary(task));
-  return confirmed.some(({ id }) => id === saved.id)
-    ? confirmed
-    : placeTask(confirmed, saved, status);
+  return confirmed.some(({ id }) => id === saved.id) ? confirmed : add(confirmed);
 }

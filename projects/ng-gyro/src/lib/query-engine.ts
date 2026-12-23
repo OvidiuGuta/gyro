@@ -37,7 +37,7 @@ import {
   type QueryContext,
   type QueryDefinition,
 } from './query';
-import { bothTagForms, type Tag, type TypedTag } from './tag';
+import { bothTagForms, type Tag } from './tag';
 
 /** A mutation or an action definition; an action is a mutation without its cache hooks. */
 export interface WriteDefinition<TArgs, TData> {
@@ -305,10 +305,10 @@ export class QueryEngine {
   /**
    * Applies `fn` to every cached entry of a query definition or carrying a Typed Tag, as
    * `GyroCache.update` describes. It runs on all of them before any is written, so a throw leaves
-   * no change behind.
+   * no change behind. `GyroCache`'s overloads tie the types of `fn` to `target`.
    */
   update<TArgs, TData>(
-    target: QueryDefinition<TArgs, TData> | TypedTag<TData>,
+    target: CacheUpdate['target'],
     fn: (data: TData, args: TArgs) => TData,
   ): void {
     // Untracked: reading and writing entry signals must not leak into a caller's reactive context.
@@ -322,11 +322,11 @@ export class QueryEngine {
   /**
    * The server data cached for `(def, args)`, or `undefined`, with pending updates on top when
    * `includePending`. Leaves the cache as it was: no Setup Factory run, no entry, no fetch, and the
-   * same idle order.
+   * same idle order. `GyroCache`'s overloads tie `args` and `TData` to `def`.
    */
-  getQueryData<TArgs, TData>(
-    def: QueryDefinition<TArgs, TData>,
-    args: TArgs,
+  getQueryData<TData>(
+    def: CacheableDefinition<never, unknown>,
+    args: unknown,
     includePending = false,
   ): TData | undefined {
     const entry = this.definitions.get(def)?.get(ɵcanonicalArgsKey(args));
@@ -373,7 +373,7 @@ export class QueryEngine {
     this.activeWrites.add(controller);
     const ctx: OptimisticContext = {
       update: <TEntryArgs, TEntryData>(
-        target: QueryDefinition<TEntryArgs, TEntryData> | TypedTag<TEntryData>,
+        target: CacheUpdate['target'],
         fn: (data: TEntryData, args: TEntryArgs) => TEntryData,
       ) => {
         // Not active: the hook threw, or reset the cache itself.
@@ -385,11 +385,8 @@ export class QueryEngine {
         for (const entry of this.entriesOf(target)) update(entry.data(), entry);
         this.pendingUpdates.update((updates) => [...updates, update]);
       },
-      // Safe: only the zero-arg overload omits `args`, and its args are `void`.
-      getQueryData: <TEntryArgs, TEntryData>(
-        query: QueryDefinition<TEntryArgs, TEntryData>,
-        entryArgs?: TEntryArgs,
-      ) => this.getQueryData(query, entryArgs as TEntryArgs, true),
+      getQueryData: <TEntryData>(query: CacheableDefinition<never, unknown>, entryArgs?: unknown) =>
+        this.getQueryData<TEntryData>(query, entryArgs, true),
     };
     try {
       // Untracked: the hook's signal reads and writes must not leak into a caller's reactive context.
@@ -778,14 +775,13 @@ export class QueryEngine {
 export function bindCache(engine: QueryEngine, isActive: () => boolean = () => true): GyroCache {
   return {
     update: <TArgs, TData>(
-      target: QueryDefinition<TArgs, TData> | TypedTag<TData>,
+      target: CacheUpdate['target'],
       fn: (data: TData, args: TArgs) => TData,
     ) => {
       if (isActive()) engine.update(target, fn);
     },
-    // Safe: only the zero-arg overload omits `args`, and its args are `void`.
-    getQueryData: <TArgs, TData>(def: QueryDefinition<TArgs, TData>, args?: TArgs) =>
-      engine.getQueryData(def, args as TArgs),
+    getQueryData: <TData>(def: CacheableDefinition<never, unknown>, args?: unknown) =>
+      engine.getQueryData<TData>(def, args),
     setQueryData: <TArgs, TData>(
       def: QueryDefinition<TArgs, TData>,
       ...rest: [TData] | [TArgs, TData]

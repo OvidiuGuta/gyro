@@ -11,6 +11,7 @@ import {
   definePaginatedQuery,
   defineQuery,
   invalidationOnly,
+  type OptimisticContext,
 } from 'ng-gyro';
 import { placeTask } from './place-task';
 import { taskTags } from './task-tags';
@@ -76,6 +77,31 @@ export const feed = definePaginatedQuery(() => {
   };
 });
 
+/**
+ * The update of a table page that runs `change` on its items when it holds the task `id`. Any other
+ * page stays the same object, so the cache sees that nothing changed. The total stays the server's.
+ */
+const onPageWith =
+  (id: string, change: (items: Task[]) => Task[]) =>
+  (loaded: TaskPage): TaskPage =>
+    loaded.items.some((task) => task.id === id)
+      ? { ...loaded, items: change(loaded.items) }
+      : loaded;
+
+/**
+ * Runs `change` on the task `id` in its place in the feed and on the table page that holds it. A task
+ * they do not hold is not added: it may belong to a page that is not loaded.
+ */
+export function changeInPlace(
+  ctx: Pick<OptimisticContext, 'update'>,
+  id: string,
+  change: (task: Task) => Task,
+): void {
+  const changeOne = (items: Task[]) => items.map((task) => (task.id === id ? change(task) : task));
+  ctx.update(feed, changeOne);
+  ctx.update(page, onPageWith(id, changeOne));
+}
+
 /** One task by id, from `GET /api/tasks/:id`, validated against `TaskSchema`. */
 export const byId = defineQuery(() => {
   const http = inject(HttpClient);
@@ -87,7 +113,7 @@ export const byId = defineQuery(() => {
 });
 
 /**
- * Updates a task's title and/or status via `PATCH /api/tasks/:id`, invalidating list and detail.
+ * Updates a task's title and/or status via `PATCH /api/tasks/:id`, invalidating every view of it.
  * The edit shows on every view at once, moving the task between the filtered lists when its status
  * changes, and is undone if the save fails.
  */
@@ -100,11 +126,13 @@ export const update = defineMutation(() => {
       // The full task, for a list it is about to join. Only the detail page edits, so its query is
       // always cached here, while a deep link may still be loading the lists.
       const edited = ctx.getQueryData(byId, id);
-      ctx.update(taskTags.byId(id), (task) => ({ ...task, ...patch }));
+      const edit = (task: Task): Task => ({ ...task, ...patch });
+      ctx.update(taskTags.byId(id), edit);
+      changeInPlace(ctx, id, edit);
       ctx.update(list, (tasks, status) => {
         // A list's own copy is the newest. A task joins a list only when this edit sets its status.
         const task = tasks.find((item) => item.id === id) ?? (patch.status && edited);
-        return task ? placeTask(tasks, { ...task, ...patch }, status) : tasks;
+        return task ? placeTask(tasks, edit(task), status) : tasks;
       });
     },
     invalidates: ({ id }) => [taskTags.all(), taskTags.byId(id)],
@@ -114,8 +142,9 @@ export const update = defineMutation(() => {
 
 /**
  * Creates an open task via `POST /api/tasks`, resolving the server's copy. A temporary task shows in
- * the lists at once, and goes if the save fails. After a success it is still cached, so the caller
- * swaps it for the server's copy with `replaceTemporary`.
+ * the lists and at the top of the feed at once, and goes if the save fails. After a success it is
+ * still cached, so the caller swaps it for the server's copy with `replaceTemporary` and
+ * `replaceTemporaryInFeed`. The table shows the new task once it has refetched.
  */
 export const create = defineMutation(() => {
   const http = inject(HttpClient);
@@ -126,6 +155,7 @@ export const create = defineMutation(() => {
       // Built once, out here: the update runs again whenever newer data arrives.
       const added = temporaryTask(title, ++createCount);
       ctx.update(list, (tasks, status) => placeTask(tasks, added, status));
+      ctx.update(feed, (tasks) => [added, ...tasks]);
     },
     invalidates: [taskTags.all()],
     schema: TaskSchema,
@@ -133,15 +163,19 @@ export const create = defineMutation(() => {
 });
 
 /**
- * Deletes a task via `DELETE /api/tasks/:id`. It leaves every list at once, and comes back if the
- * save fails. A 404 is a failure like any other: the refetch then drops the task for good.
+ * Deletes a task via `DELETE /api/tasks/:id`. It leaves every list, the feed and the table at once,
+ * and comes back if the save fails. A 404 is a failure like any other: the refetch then drops the
+ * task for good.
  */
 export const remove = defineMutation(() => {
   const http = inject(HttpClient);
   return {
     handler: (id: string) => http.delete<null>(`/api/tasks/${encodeURIComponent(id)}`),
     optimistic: (id, ctx) => {
-      ctx.update(list, (tasks) => tasks.filter((task) => task.id !== id));
+      const drop = (tasks: Task[]) => tasks.filter((task) => task.id !== id);
+      // By tag, as the lists and the feed all hold `Task[]`. A table page does not.
+      ctx.update(taskTags.all(), drop);
+      ctx.update(page, onPageWith(id, drop));
     },
     invalidates: (id) => [taskTags.all(), taskTags.byId(id)],
   };

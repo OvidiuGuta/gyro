@@ -7,7 +7,7 @@ import { injectQuery, type SKIP } from './inject-query';
 import type { MutationDefinition } from './mutation';
 import { definePaginatedQuery, type PaginatedQueryDefinition } from './paginated-query';
 import { defineQuery, type QueryDefinition, type QueryOptions } from './query';
-import type { Tag, TypedTag } from './tag';
+import type { QueryTag, Tag } from './tag';
 
 /** A promise the test settles by hand, to observe state while a call is in flight. */
 export function deferred<T>() {
@@ -113,7 +113,7 @@ export function queuedPaginatedQuery<TArgs = void>(
   options: {
     readonly itemId?: (item: string) => unknown;
     readonly pollIntervalMs?: number;
-    readonly tags?: readonly TypedTag<string[]>[];
+    readonly tags?: readonly QueryTag<string[]>[];
   } = {},
 ) {
   const calls: ReturnType<typeof deferred<Letters>>[] = [];

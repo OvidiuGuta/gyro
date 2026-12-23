@@ -241,6 +241,20 @@ describe('TaskFeed', () => {
     expect(feed.triggerIsOn()).toBe(false);
   });
 
+  it('takes a deleted task away at once, before the server answers, and puts it back in its place when that fails', async () => {
+    const feed = await open(0);
+    await feed.shows('3 of 3');
+    await testDefinition(tasks.failNextSave).run();
+
+    feed.element().querySelector<HTMLElement>(`[aria-label="Delete ${seed[1].title}"]`)?.click();
+    feed.harness.detectChanges();
+    expect(feed.ids()).toEqual(['3', '1']);
+    expect(feed.reads).toHaveLength(1);
+
+    await feed.shows('Could not delete the task');
+    expect(feed.ids()).toEqual(['3', '2', '1']);
+  });
+
   it('deletes a task, and says so when that fails', async () => {
     const feed = await open(0);
     await feed.shows('3 of 3');

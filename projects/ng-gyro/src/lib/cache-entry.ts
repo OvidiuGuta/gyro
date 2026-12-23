@@ -1,6 +1,6 @@
 import { computed, type Signal, signal, untracked } from '@angular/core';
-import type { AnyPageRules, PageContext } from './paginated-query';
-import type { QueryContext, QueryDefinition, QueryStatus } from './query';
+import type { AnyPageRules, CacheableDefinition, PageContext } from './paginated-query';
+import type { QueryContext, QueryStatus } from './query';
 import type { Tag } from './tag';
 
 /** The entries a mutation call refetches once it settles. The set also identifies the call. */
@@ -14,8 +14,8 @@ type EntryUpdate = ((data: unknown, entry: CacheEntry<unknown>) => unknown) & {
 
 /** A Cache Update, runnable on each entry of its `target`. Built by `toCacheUpdate`. */
 export type CacheUpdate = EntryUpdate & {
-  /** The query definition or Typed Tag whose entries it changes. */
-  readonly target: QueryDefinition<never, unknown> | Tag;
+  /** The query definition, paginated or not, or Typed Tag whose entries it changes. */
+  readonly target: CacheableDefinition<never, unknown> | Tag;
 };
 
 /** Where a paginated list stands. It comes from server results only, so a Cache Update never changes it. */

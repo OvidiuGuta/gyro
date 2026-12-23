@@ -1,18 +1,24 @@
 import { effect, ErrorHandler, PLATFORM_ID } from '@angular/core';
 import { TestBed } from '@angular/core/testing';
 import { type } from 'arktype';
+import { defineChannel } from './channel';
 import { provideGyro } from './config';
 import { SKIP } from './inject-entry';
+import { defineMutation, type OptimisticContext } from './mutation';
 import { definePaginatedQuery, type PaginatedQueryRef } from './paginated-query';
 import { SchemaValidationError } from './schema-validation';
 import {
   controlledSubscribable,
+  deferred,
   getGyro,
+  mountMutation,
   mountPaginated,
+  mountQuery,
   queuedPaginatedQuery,
+  queuedQuery,
   settled,
 } from './spec-helpers';
-import { defineTag } from './tag';
+import { defineTag, invalidationOnly } from './tag';
 
 const snapshot = <TItem, TResult>(ref: PaginatedQueryRef<TItem, TResult>) => ({
   data: ref.data(),
@@ -313,9 +319,6 @@ describe('injectPaginatedQuery', () => {
   });
 
   it('turns a Page Result that fails the schema into an error and keeps it out of the list', async () => {
-    TestBed.configureTestingModule({
-      providers: [{ provide: ErrorHandler, useValue: { handleError: vi.fn() } }],
-    });
     const results: unknown[] = [{ items: 'broken' }, { items: ['a'] }, { items: [1] }];
     const query = definePaginatedQuery({
       firstPage: 1,
@@ -730,9 +733,6 @@ describe('injectPaginatedQuery refreshing', () => {
   });
 
   it('still refreshes the loaded pages when the next page that was invalidated fails', async () => {
-    TestBed.configureTestingModule({
-      providers: [{ provide: ErrorHandler, useValue: { handleError: vi.fn() } }],
-    });
     const { ref, answer, answerPages, skips } = await mountPages(2);
     ref.loadMore();
     ref.invalidate();
@@ -898,6 +898,267 @@ describe('injectPaginatedQuery refreshing', () => {
 
     expect(ref.data()).toEqual(['z', 'y', 'x', ...pagesUpTo(3, '*')]);
     expect(skips()).toEqual([0, 2, 4]);
+  });
+});
+
+/** A mutation whose calls the test settles by hand, making `optimistic`'s change meanwhile. */
+function mountOptimistic(optimistic: (ctx: OptimisticContext) => void) {
+  const save = deferred<string>();
+  const { ref } = mountMutation(
+    defineMutation({
+      handler: () => save.promise,
+      optimistic: (_args, ctx) => optimistic(ctx),
+    }),
+  );
+  /** Ends the call as `outcome` says, and lets what follows from it run. */
+  const settle = async (outcome: 'success' | 'failure') => {
+    if (outcome === 'success') save.resolve('saved');
+    else save.reject(new Error('rejected'));
+    await settled();
+  };
+  return { mutate: () => ref.mutate(), settle };
+}
+
+describe('injectPaginatedQuery changed from outside', () => {
+  const outcomes = ['success', 'failure'] as const;
+
+  it('takes its definition in update and getQueryData, typed as the flat list and the args, and not in setQueryData', () => {
+    const { query } = queuedPaginatedQuery<{ status: string }>();
+    const { query: noArgs } = queuedPaginatedQuery();
+    const gyro = getGyro();
+
+    // Compile-time inference and rejection checks; nothing is cached, so no function runs.
+    gyro.update(query, (items, args) => {
+      expectTypeOf(items).toEqualTypeOf<string[]>();
+      expectTypeOf(args).toEqualTypeOf<{ status: string }>();
+      return items;
+    });
+    gyro.update(noArgs, (items, args) => {
+      expectTypeOf(args).toEqualTypeOf<void>();
+      return items;
+    });
+    expectTypeOf(gyro.getQueryData(query, { status: 'open' })).toEqualTypeOf<
+      string[] | undefined
+    >();
+    expectTypeOf(gyro.getQueryData(noArgs)).toEqualTypeOf<string[] | undefined>();
+    void (() => {
+      // @ts-expect-error rejects items of another type
+      gyro.update(query, () => [1]);
+      // @ts-expect-error rejects a Page Result, as the cache holds the list
+      gyro.update(query, (items) => ({ items }));
+      // @ts-expect-error a query with args requires them
+      gyro.getQueryData(query);
+      // @ts-expect-error rejects wrong args
+      gyro.getQueryData(query, 'open');
+      // @ts-expect-error a hand-written list has no Page to continue from
+      gyro.setQueryData(noArgs, ['a']);
+      // @ts-expect-error nor has one for args
+      gyro.setQueryData(query, { status: 'open' }, ['a']);
+    });
+    defineMutation({
+      handler: async () => 'saved',
+      optimistic: (_args, ctx) => {
+        ctx.update(query, (items, { status }) => [...items, status]);
+        expectTypeOf(ctx.getQueryData(noArgs)).toEqualTypeOf<string[] | undefined>();
+      },
+    });
+    defineChannel<string>({
+      connect: () => undefined,
+      onEvent: (item, ctx) => ctx.update(noArgs, (items) => [item, ...items]),
+    });
+  });
+
+  it('runs an update by its definition on the flat list of every args value, and reads each back, with no request', async () => {
+    const { query, calls } = queuedPaginatedQuery<string>();
+    const { ref } = mountPaginated(query, 'one');
+    const { ref: other } = mountPaginated(query, 'two');
+    calls[0].resolve({ items: pageOf(1) });
+    calls[1].resolve({ items: ['c'] });
+    await settled();
+    ref.loadMore();
+    calls[2].resolve({ items: pageOf(2) });
+    await settled();
+    const gyro = getGyro();
+
+    gyro.update(query, (items, args) => [args, ...items]);
+
+    expect(ref.data()).toEqual(['one', ...pagesUpTo(2)]);
+    expect(other.data()).toEqual(['two', 'c']);
+    expect(gyro.getQueryData(query, 'one')).toBe(ref.data());
+    expect(gyro.getQueryData(query, 'three')).toBeUndefined();
+    expect(snapshot(ref)).toEqual(showing('one', ...pagesUpTo(2)));
+    expect(calls).toHaveLength(3);
+  });
+
+  it('is reached with a plain list by one update by Typed Tag, but not as invalidation only', async () => {
+    const plain = queuedQuery<string[]>([letters()]);
+    const { ref: list } = mountQuery(plain.query);
+    plain.calls[0].resolve(['1b', 'z']);
+    const { ref } = await mountPages(2);
+    const joined = queuedPaginatedQuery({ tags: [invalidationOnly(letters())] });
+    const { ref: skipped } = mountPaginated(joined.query, undefined);
+    joined.calls[0].resolve({ items: ['1b'] });
+    await settled();
+
+    getGyro().update(letters(), (items) => items.filter((item) => item !== '1b'));
+
+    expect(list.data()).toEqual(['z']);
+    expect(ref.data()).toEqual(['1a', ...pageOf(2)]);
+    expect(skipped.data()).toEqual(['1b']);
+  });
+
+  it('reads back the flat list, with a pending update only inside an optimistic hook', async () => {
+    const { query } = await mountPages(2);
+    const seen: unknown[] = [];
+    const { mutate } = mountOptimistic((ctx) => {
+      ctx.update(query, (items) => ['new', ...items]);
+      seen.push(ctx.getQueryData(query));
+    });
+
+    mutate();
+
+    expect(seen).toEqual([['new', ...pagesUpTo(2)]]);
+    expect(getGyro().getQueryData(query)).toEqual(pagesUpTo(2));
+  });
+
+  it.each([
+    { change: 'insert', update: (items: string[]) => ['new', ...items] },
+    { change: 'delete', update: () => [] },
+  ])(
+    'keeps hasMore, lastResult and the next page asked for through an optimistic $change',
+    async ({ update }) => {
+      const { query, ref, answer, answerPages, skips } = await mountPages(2);
+      const { lastResult } = ref;
+      const before = lastResult();
+      const { mutate, settle } = mountOptimistic((ctx) => ctx.update(query, update));
+
+      mutate();
+      expect(ref.data()).toEqual(update(pagesUpTo(2)));
+      expect([ref.hasMore(), lastResult()]).toEqual([true, before]);
+      ref.loadMore();
+      expect(skips()).toEqual([4]);
+      await answer(pageOf(3));
+      expect(ref.data()).toEqual(update(pagesUpTo(3)));
+
+      await settle('success');
+      expect([ref.hasMore(), lastResult()]).toEqual([true, { items: pageOf(3) }]);
+      // Asked for while the change is part of the list.
+      ref.loadMore();
+      await answerPages(3, '*');
+      expect(skips()).toEqual([4, 0, 2, 4, 6]);
+    },
+  );
+
+  it.each(outcomes)(
+    'shows an optimistic change once over the next page when it settles as a %s while that loads, then refreshes',
+    async (outcome) => {
+      const { query, ref, answer, answerPages, skips } = await mountPages(2);
+      const { mutate, settle } = mountOptimistic((ctx) =>
+        ctx.update(query, (items) => ['new', ...items]),
+      );
+      const added = outcome === 'success' ? ['new'] : [];
+      ref.loadMore();
+      mutate();
+      expect(snapshot(ref)).toEqual({
+        ...showing('new', ...pagesUpTo(2)),
+        isFetching: true,
+        isLoadingMore: true,
+      });
+
+      await settle(outcome);
+      expect(ref.data()).toEqual([...added, ...pagesUpTo(2)]);
+      expect(skips()).toEqual([4]);
+      await answer(pageOf(3));
+      expect(snapshot(ref)).toEqual({
+        ...showing(...added, ...pagesUpTo(3)),
+        isFetching: true,
+      });
+
+      await answerPages(3, '*');
+      expect(snapshot(ref)).toEqual(showing(...pagesUpTo(3, '*')));
+      expect(skips()).toEqual([4, 0, 2, 4]);
+    },
+  );
+
+  it.each(outcomes)(
+    'shows an optimistic change once over the refreshed pages when it settles as a %s between two of them, then refreshes again',
+    async (outcome) => {
+      const { query, ref, answer, answerPages, skips } = await mountPages(2);
+      const { mutate, settle } = mountOptimistic((ctx) =>
+        ctx.update(query, (items) => ['new', ...items]),
+      );
+      const added = outcome === 'success' ? ['new'] : [];
+      ref.invalidate();
+      mutate();
+      await answer(pageOf(1, '*'));
+      expect(ref.data()).toEqual(['new', ...pagesUpTo(2)]);
+
+      await settle(outcome);
+      expect(ref.data()).toEqual([...added, ...pagesUpTo(2)]);
+      await answer(pageOf(2, '*'));
+      expect(snapshot(ref)).toEqual({
+        ...showing(...added, ...pagesUpTo(2, '*')),
+        isFetching: true,
+      });
+
+      await answerPages(2, '!');
+      expect(snapshot(ref)).toEqual(showing(...pagesUpTo(2, '!')));
+      expect(skips()).toEqual([0, 2, 0, 2]);
+    },
+  );
+
+  it.each(outcomes)(
+    'keeps an optimistic change on top of a refresh and a next page that land before it settles as a %s',
+    async (outcome) => {
+      const { query, ref, answer, answerPages } = await mountPages(1);
+      const { mutate, settle } = mountOptimistic((ctx) =>
+        ctx.update(query, (items) => ['new', ...items]),
+      );
+      mutate();
+      ref.invalidate();
+      ref.loadMore();
+
+      await answer(pageOf(1, '*'));
+      expect(ref.data()).toEqual(['new', ...pagesUpTo(1, '*')]);
+      await answer(pageOf(2, '*'));
+      expect(snapshot(ref)).toEqual(showing('new', ...pagesUpTo(2, '*')));
+
+      await settle(outcome);
+      const added = outcome === 'success' ? ['new'] : [];
+      expect(ref.data()).toEqual([...added, ...pagesUpTo(2, '*')]);
+      await answerPages(2, '!');
+      expect(snapshot(ref)).toEqual(showing(...pagesUpTo(2, '!')));
+    },
+  );
+
+  it('changes an item that arrives with the next page after the change to it was saved, and refreshes that guess', async () => {
+    const { query, ref, answer, skips } = await mountPages(1);
+    const { mutate, settle } = mountOptimistic((ctx) =>
+      ctx.update(query, (items) => items.map((item) => (item === '2a' ? 'edited' : item))),
+    );
+    ref.loadMore();
+    mutate();
+    await settle('success');
+    expect(skips()).toEqual([2]);
+
+    await answer(pageOf(2));
+
+    expect(ref.data()).toEqual([...pageOf(1), 'edited', '2b']);
+    expect(skips()).toEqual([2, 0]);
+  });
+
+  it('keeps an update made while a next page loads when that page fails, and does not repeat it on the retry', async () => {
+    const { query, ref, answer, skips } = await mountPages(1);
+    ref.loadMore();
+    getGyro().update(query, (items) => ['new', ...items]);
+
+    await answer(new Error('Server error'));
+    expect(ref.data()).toEqual(['new', ...pageOf(1)]);
+    ref.loadMore();
+    await answer(pageOf(2));
+
+    expect(snapshot(ref)).toEqual(showing('new', ...pagesUpTo(2)));
+    expect(skips()).toEqual([2, 2]);
   });
 });
 

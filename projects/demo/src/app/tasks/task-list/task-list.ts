@@ -2,7 +2,7 @@ import { Component, ErrorHandler, inject, input, signal } from '@angular/core';
 import type { Task } from '@gyro/mocks';
 import { injectGyro, injectMutation, injectQuery } from 'ng-gyro';
 import * as tasks from '../tasks.api';
-import { replaceTemporary } from '../temporary-task';
+import { replaceTemporary, replaceTemporaryInFeed } from '../temporary-task';
 import { NewTaskForm } from './new-task-form/new-task-form';
 import { StatusTabs } from './status-tabs/status-tabs';
 import { TaskRow } from './task-row/task-row';
@@ -53,6 +53,7 @@ export class TaskList {
       // Before the refetch lands, so no list ever shows the temporary task beside the saved one. An
       // update also runs on the result of a fetch in flight, which may bring the saved one already.
       this.cache.update(tasks.list, (list, status) => replaceTemporary(list, saved, status));
+      this.cache.update(tasks.feed, (feed) => replaceTemporaryInFeed(feed, saved));
     } catch (error) {
       // The task was saved, so this is a bug to report, not a failed save to show.
       this.errorHandler.handleError(error);

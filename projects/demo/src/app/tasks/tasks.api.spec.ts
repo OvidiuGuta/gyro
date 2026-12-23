@@ -5,6 +5,7 @@ import { resetTaskStore, tasks as seed, type Task } from '@gyro/mocks';
 import {
   injectGyro,
   injectMutation,
+  injectPaginatedQuery,
   injectQuery,
   invalidationOnly,
   SchemaValidationError,
@@ -373,6 +374,142 @@ describe('task saves on the cached lists', () => {
     await expect(saved).rejects.toThrow('Server error');
     expect(shown(undefined)).toEqual(seed);
     expect(shown('open')).toEqual([second, third]);
+  });
+});
+
+describe('task saves on the feed and the table', () => {
+  const [first, second, third] = seed;
+  const newestFirst = [third, second, first];
+  const older: Task = { ...first, id: '0', title: 'On the next table page' };
+  const FEED = '/api/tasks?skip=0&take=20';
+  const tableUrl = (page: number) => `/api/tasks?skip=${(page - 1) * 10}&take=10`;
+
+  /** Prepares the saves, and ways to open the feed and pages of the table and answer their requests. */
+  function setup() {
+    TestBed.configureTestingModule({
+      providers: [provideHttpClient(), provideHttpClientTesting()],
+    });
+    const http = TestBed.inject(HttpTestingController);
+    const settle = () => new Promise((resolve) => setTimeout(resolve));
+    const inContext = <T>(inject: () => T) => {
+      const ref = TestBed.runInInjectionContext(inject);
+      TestBed.tick();
+      return ref;
+    };
+    return {
+      http,
+      settle,
+      openFeed: () => inContext(() => injectPaginatedQuery(tasks.feed)),
+      openTable: (page: number) => inContext(() => injectQuery(tasks.page, () => page)),
+      ...inContext(() => ({
+        update: injectMutation(tasks.update),
+        create: injectMutation(tasks.create),
+        remove: injectMutation(tasks.remove),
+      })),
+      async answer(url: string, items: readonly Task[]) {
+        http.expectOne(url).flush({ items, total: 11 });
+        await settle();
+      },
+    };
+  }
+
+  /** `setup`, with the feed and the table's first two pages loaded. */
+  async function setupLoaded() {
+    const views = setup();
+    const feed = views.openFeed();
+    const table = views.openTable(1);
+    const nextTablePage = views.openTable(2);
+    await views.answer(FEED, newestFirst);
+    await views.answer(tableUrl(1), newestFirst);
+    await views.answer(tableUrl(2), [older]);
+    return { ...views, feed, table, nextTablePage };
+  }
+
+  const serverError = { status: 500, statusText: 'Server Error' };
+
+  it('edits the task in its place in both while it is saved, and undoes that when it fails', async () => {
+    const { http, settle, update, feed, table } = await setupLoaded();
+
+    update.mutate({ id: '2', title: 'Renamed', status: 'done' });
+
+    const edited = [third, { ...second, title: 'Renamed', status: 'done' }, first];
+    expect(feed.data()).toEqual(edited);
+    expect(table.data()).toEqual({ items: edited, total: 11 });
+
+    http.expectOne('/api/tasks/2').flush(null, serverError);
+    await settle();
+    expect(feed.data()).toEqual(newestFirst);
+    expect(table.data()).toEqual({ items: newestFirst, total: 11 });
+  });
+
+  it('shows the edit in a feed and a table first opened while it is saved', async () => {
+    const { http, update, openFeed, openTable, answer } = setup();
+    update.mutate({ id: '2', title: 'Renamed' });
+
+    const [feed, table] = [openFeed(), openTable(1)];
+    await answer(FEED, newestFirst);
+    await answer(tableUrl(1), newestFirst);
+
+    const edited = [third, { ...second, title: 'Renamed' }, first];
+    expect(feed.data()).toEqual(edited);
+    expect(table.data()?.items).toEqual(edited);
+    http.expectOne({ method: 'PATCH', url: '/api/tasks/2' });
+  });
+
+  it('takes a deleted task out of both while it is saved, and puts it back in its place when it fails', async () => {
+    const { http, settle, remove, feed, table } = await setupLoaded();
+
+    remove.mutate('2');
+
+    expect(feed.data()).toEqual([third, first]);
+    expect(table.data()).toEqual({ items: [third, first], total: 11 });
+
+    http.expectOne('/api/tasks/2').flush(null, serverError);
+    await settle();
+    expect(feed.data()).toEqual(newestFirst);
+    expect(table.data()?.items).toEqual(newestFirst);
+  });
+
+  it('leaves a table page without the task exactly as it was, and requests it no more after a failed save', async () => {
+    const { http, settle, update, remove, nextTablePage } = await setupLoaded();
+    const before = nextTablePage.data();
+
+    update.mutate({ id: '2', title: 'Renamed' });
+    remove.mutate('3');
+    expect(nextTablePage.data()).toBe(before);
+
+    http.expectOne('/api/tasks/2').flush(null, serverError);
+    http.expectOne('/api/tasks/3').flush(null, serverError);
+    await settle();
+    http.expectOne(tableUrl(1));
+    http.expectNone(tableUrl(2));
+  });
+
+  it('adds a new task to the top of the feed while it is saved, and drops it when it fails', async () => {
+    const { http, settle, create, feed, table } = await setupLoaded();
+    const titles = () => feed.data()?.map(({ title }) => title);
+    const loaded = newestFirst.map(({ title }) => title);
+
+    create.mutate({ title: 'A' });
+    create.mutate({ title: 'B' });
+    expect(titles()).toEqual(['B', 'A', ...loaded]);
+    expect(table.data()?.items).toEqual(newestFirst);
+
+    http.match({ method: 'POST', url: '/api/tasks' })[1].flush(null, serverError);
+    await settle();
+    expect(titles()).toEqual(['A', ...loaded]);
+  });
+
+  it('brings a saved new task to the table with the refetch', async () => {
+    const { http, settle, answer, create, table } = await setupLoaded();
+    const created: Task = { ...third, id: '4', title: 'Created' };
+
+    create.mutate({ title: 'Created' });
+    http.expectOne({ method: 'POST', url: '/api/tasks' }).flush(created);
+    await settle();
+    await answer(tableUrl(1), [created, ...newestFirst]);
+
+    expect(table.data()?.items).toEqual([created, ...newestFirst]);
   });
 });
 
