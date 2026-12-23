@@ -49,6 +49,8 @@ export class CacheEntry<TData> {
   readonly paging = signal<Paging | undefined>(undefined);
   /** True while a paginated query's next page loads, or waits for the running refresh to end. */
   readonly isLoadingMore = signal(false);
+  /** Why a paginated query's last next page failed, until one is asked for again or a refresh succeeds. */
+  readonly loadMoreError = signal<unknown>(undefined);
   /** Whether the running load is for the next page, and not a refresh. Of no meaning between loads. */
   loadsNextPage = false;
   /** Set once the entry leaves the cache, so a ref still holding it looks its args up afresh. */
@@ -77,8 +79,7 @@ export class CacheEntry<TData> {
    * @param pollIntervalMs normalized positive finite default polling interval, or `undefined` when disabled
    * @param removeFromDefinition drops this entry from its definition's entries, on eviction
    * @param pendingUpdates the pending updates that target this entry, oldest first
-   * @param reportError receives each error thrown by an update that is skipped because of it, and
-   * each failure to load a next page
+   * @param reportError receives each error thrown by an update that is skipped because of it
    * @param pageRules how pages make this entry's list, on a paginated query only
    */
   constructor(
@@ -151,18 +152,19 @@ export class CacheEntry<TData> {
     }
     this.updatesSinceFetch = [];
     if (this.loadsNextPage) return;
+    this.loadMoreError.set(undefined);
     this.error.set(undefined);
     this.status.set('success');
   }
 
   /**
-   * Reports the running fetch's error. Data already shown stays, updates made since it started
-   * included. A next page leaves `status` and `error` as they were too.
+   * Shows the running fetch's error: a next page's in `loadMoreError` alone, a refresh's in `error`
+   * and `status`. Data already shown stays, updates made since it started included.
    */
   fail(error: unknown): void {
     this.updatesSinceFetch = [];
     if (this.loadsNextPage) {
-      this.reportError(error);
+      this.loadMoreError.set(error);
       return;
     }
     this.error.set(error);

@@ -32,6 +32,7 @@ export function injectPaginatedQuery<TArgs, TItem, TPage, TResult>(
     ...ref,
     hasMore: computed(() => entry()?.hasMore() ?? false),
     isLoadingMore: computed(() => entry()?.isLoadingMore() ?? false),
+    loadMoreError: computed(() => entry()?.loadMoreError()),
     // Safe: `def`'s entries only hold the results of its own handler.
     lastResult: computed(() => shown()?.paging()?.lastResult as TResult | undefined),
     loadMore: () => {

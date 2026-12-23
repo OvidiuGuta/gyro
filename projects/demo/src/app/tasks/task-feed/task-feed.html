@@ -43,7 +43,16 @@
     <p class="text-sm text-zinc-400">Loading tasks…</p>
   }
 
-  @if (tasks.hasMore()) {
+  @if (tasks.loadMoreError()) {
+    <!-- In place of the trigger, so scrolling does not ask for the page again. -->
+    <div
+      role="alert"
+      class="mt-4 flex items-center justify-between gap-4 rounded-md border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-sm text-rose-300"
+    >
+      Could not load more.
+      <app-outline-button (click)="tasks.loadMore()">Retry</app-outline-button>
+    </div>
+  } @else if (tasks.hasMore()) {
     <div
       [appInView]="tasks.lastResult()"
       (inView)="tasks.loadMore()"

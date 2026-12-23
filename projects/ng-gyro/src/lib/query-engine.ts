@@ -250,6 +250,7 @@ export class QueryEngine {
     untracked(() => {
       if (!entry.hasMore() || entry.isLoadingMore()) return;
       entry.isLoadingMore.set(true);
+      entry.loadMoreError.set(undefined);
       if (!entry.isFetching()) void this.fetch(entry);
     });
   }
@@ -575,8 +576,8 @@ export class QueryEngine {
 
   /**
    * Hands an error no ref shows to Angular's `ErrorHandler`: one thrown by an update that ran again
-   * on newer data, or a next page's failure. In a microtask, so a handler that throws, writes
-   * signals or resets the cache cannot disturb the settlement or the read it came from.
+   * on newer data. In a microtask, so a handler that throws, writes signals or resets the cache
+   * cannot disturb the settlement or the read it came from.
    */
   private readonly reportError = (error: unknown) =>
     // Looked up here, not injected: an app's `ErrorHandler` may itself depend on this engine.

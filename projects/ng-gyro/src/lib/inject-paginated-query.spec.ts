@@ -338,24 +338,6 @@ describe('injectPaginatedQuery', () => {
     expect(ref.lastResult()).toEqual({ items: ['a'] });
   });
 
-  it('leaves the list as it was when a next page fails, reports the failure, and asks for that page again', async () => {
-    const handleError = vi.fn();
-    TestBed.configureTestingModule({
-      providers: [{ provide: ErrorHandler, useValue: { handleError } }],
-    });
-    const { ref, calls, pages } = await mountFirstPage();
-    const failure = new Error('Server error');
-    ref.loadMore();
-
-    calls[1].reject(failure);
-    await settled();
-
-    expect(snapshot(ref)).toEqual(showing('a', 'b'));
-    expect(handleError).toHaveBeenCalledExactlyOnceWith(failure);
-    ref.loadMore();
-    expect(pages[2]).toEqual(pages[1]);
-  });
-
   it('leaves the error of a failed refresh in place when a next page loads', async () => {
     const { ref, calls } = await mountFirstPage();
     const failure = new Error('Server error');
@@ -407,6 +389,129 @@ describe('injectPaginatedQuery', () => {
 
     expect(runs).toHaveBeenCalledTimes(1);
   });
+});
+
+describe('injectPaginatedQuery failing', () => {
+  const failure = new Error('Server error');
+
+  it('shows a failed next page in loadMoreError alone, clears it on loadMore(), and carries on from that page', async () => {
+    const handleError = vi.fn();
+    TestBed.configureTestingModule({
+      providers: [{ provide: ErrorHandler, useValue: { handleError } }],
+    });
+    const { ref, calls, pages } = await mountFirstPage();
+    const before = ref.lastResult();
+    ref.loadMore();
+
+    calls[1].reject(failure);
+    await settled();
+
+    expect(ref.loadMoreError()).toBe(failure);
+    expect(snapshot(ref)).toEqual(showing('a', 'b'));
+    expect(ref.lastResult()).toBe(before);
+    expect(handleError).not.toHaveBeenCalled();
+
+    ref.loadMore();
+    expect(ref.loadMoreError()).toBeUndefined();
+    expect(pages[2]).toEqual(pages[1]);
+    calls[2].resolve({ items: ['c', 'd'] });
+    await settled();
+    expect(snapshot(ref)).toEqual(showing('a', 'b', 'c', 'd'));
+    expect(ref.loadMoreError()).toBeUndefined();
+  });
+
+  it('keeps loadMoreError through a failed refresh, and clears it on a successful one', async () => {
+    const { ref, calls } = await mountFirstPage();
+    ref.loadMore();
+    calls[1].reject(failure);
+    await settled();
+
+    ref.invalidate();
+    calls[2].reject(new Error('Refresh failed'));
+    await settled();
+    expect(ref.loadMoreError()).toBe(failure);
+
+    ref.invalidate();
+    calls[3].resolve({ items: ['a', 'b'] });
+    await settled();
+    expect(ref.loadMoreError()).toBeUndefined();
+    expect(snapshot(ref)).toEqual(showing('a', 'b'));
+  });
+
+  it('shows a failed first load and a failed refresh in error and status, not in loadMoreError', async () => {
+    const { query, calls } = queuedPaginatedQuery();
+    const { ref } = mountPaginated(query, undefined);
+    calls[0].reject(failure);
+    await settled();
+    expect([ref.status(), ref.error(), ref.loadMoreError()]).toEqual(['error', failure, undefined]);
+
+    ref.invalidate();
+    calls[1].resolve({ items: ['a', 'b'] });
+    await settled();
+    ref.invalidate();
+    calls[2].reject(failure);
+    await settled();
+    expect([ref.status(), ref.error(), ref.loadMoreError()]).toEqual(['error', failure, undefined]);
+  });
+
+  it('shows the loadMoreError of the current args only', async () => {
+    const { query, calls } = queuedPaginatedQuery<string>();
+    const { ref, setArgs } = mountPaginated(query, 'one', { keepPreviousData: true });
+    calls[0].resolve({ items: ['a', 'b'] });
+    await settled();
+    ref.loadMore();
+    calls[1].reject(failure);
+    await settled();
+
+    setArgs('two');
+    expect(ref.data()).toEqual(['a', 'b']);
+    expect(ref.loadMoreError()).toBeUndefined();
+
+    setArgs('one');
+    expect(ref.loadMoreError()).toBe(failure);
+  });
+
+  it.each(['items', 'nextPage', 'itemId'] as const)(
+    'takes an error thrown by %s as the failure of the load that ran it, and leaves the list as it was',
+    async (thrower) => {
+      let broken = true;
+      const run = <T>(name: typeof thrower, value: T) => {
+        if (broken && name === thrower) throw failure;
+        return value;
+      };
+      const query = definePaginatedQuery({
+        firstPage: 1,
+        handler: async (_args, { page }) => [`${page}a`, `${page}b`],
+        items: (result) => run('items', result),
+        nextPage: (_result, page) => run('nextPage', page + 1),
+        itemId: (item) => run('itemId', item),
+      });
+      const { ref } = mountPaginated(query, undefined);
+      await settled();
+      expect([ref.status(), ref.error(), ref.data()]).toEqual(['error', failure, undefined]);
+      expect(ref.hasMore()).toBe(false);
+      broken = false;
+      ref.invalidate();
+      await settled();
+      const before = ref.lastResult();
+
+      broken = true;
+      ref.loadMore();
+      await settled();
+      expect(ref.loadMoreError()).toBe(failure);
+      expect(snapshot(ref)).toEqual(showing('1a', '1b'));
+      expect(ref.lastResult()).toBe(before);
+
+      ref.invalidate();
+      await settled();
+      expect(snapshot(ref)).toEqual({ ...showing('1a', '1b'), error: failure, status: 'error' });
+
+      broken = false;
+      ref.loadMore();
+      await settled();
+      expect(ref.data()).toEqual(['1a', '1b', '2a', '2b']);
+    },
+  );
 });
 
 /** The two items of page `number`, as the server had them at `version`. */

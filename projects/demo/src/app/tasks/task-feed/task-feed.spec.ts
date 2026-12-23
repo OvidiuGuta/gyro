@@ -193,24 +193,42 @@ describe('TaskFeed', () => {
     ).toEqual(['0', '20', '40', '60']);
   });
 
-  it('keeps the tasks when the next page fails, and tries again only once the bottom comes back into view', async () => {
-    const reported = vi.spyOn(console, 'error').mockReturnValue();
+  it('keeps the tasks when the next page fails, and asks for it again only once Retry is pressed', async () => {
     const feed = await open(20);
     await feed.shows('20 of 23');
     await testDefinition(tasks.failNextPage).run();
 
     feed.setInView(true);
-    await vi.waitFor(() => expect(reported).toHaveBeenCalled());
-    await feed.settle();
-    feed.setInView(true);
-    await feed.settle();
+    await feed.shows('Could not load more');
 
-    expect(feed.reads).toHaveLength(2);
     expect(feed.ids()).toEqual(idsDown(23, 4));
+    expect(feed.text()).not.toContain('Loading');
+    expect(feed.text()).not.toContain('Could not load tasks');
+    const message = feed.element().querySelector('[role="alert"]');
+    const list = feed.element().querySelector('ul');
+    expect(list && message && list.compareDocumentPosition(message)).toBe(
+      Node.DOCUMENT_POSITION_FOLLOWING,
+    );
+
+    expect(feed.triggerIsOn()).toBe(false);
     feed.setInView(false);
     feed.setInView(true);
+    await feed.settle();
+    expect(feed.reads).toHaveLength(2);
+
+    const retry = message?.querySelector('button');
+    expect(retry?.textContent?.trim()).toBe('Retry');
+    retry?.click();
+    feed.harness.detectChanges();
+    expect(feed.text()).not.toContain('Could not load more');
+    expect(feed.text()).toContain('Loading more');
+
     await feed.shows('23 of 23');
-    reported.mockRestore();
+    expect(feed.ids()).toEqual(idsDown(23, 1));
+    expect(feed.reads.slice(1)).toEqual([
+      '/api/tasks?skip=20&take=20',
+      '/api/tasks?skip=20&take=20',
+    ]);
   });
 
   it('says so when the first page fails', async () => {

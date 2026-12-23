@@ -547,6 +547,33 @@ describe('CacheEntry of a paginated query', () => {
     expect(entry.serverData()).toEqual(['new', 'a', 'b', 'c', 'd']);
   });
 
+  it("keeps a next page's failure apart from a refresh's, until a refresh succeeds", async () => {
+    const { entry, load } = createPagedEntry({ 1: ['a', 'b'] });
+    await load(false);
+    entry.loadsNextPage = true;
+    entry.fail('page failed');
+    expect([entry.loadMoreError(), entry.error(), entry.status()]).toEqual([
+      'page failed',
+      undefined,
+      'success',
+    ]);
+
+    entry.loadsNextPage = false;
+    entry.fail('refresh failed');
+    expect([entry.loadMoreError(), entry.error(), entry.status()]).toEqual([
+      'page failed',
+      'refresh failed',
+      'error',
+    ]);
+
+    await load(false);
+    expect([entry.loadMoreError(), entry.error(), entry.status()]).toEqual([
+      undefined,
+      undefined,
+      'success',
+    ]);
+  });
+
   it('keeps where the list stands when an update changes its items', async () => {
     const { entry, load, update } = createPagedEntry({ 1: ['a', 'b'] });
     await load(false);

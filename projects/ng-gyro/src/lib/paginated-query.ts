@@ -90,12 +90,18 @@ export interface PaginatedQueryRef<TItem, TResult> extends QueryRef<TItem[]> {
   readonly hasMore: Signal<boolean>;
   /** True from a `loadMore()` call until that page settles, while it waits for a refresh too. */
   readonly isLoadingMore: Signal<boolean>;
+  /**
+   * Why the next page failed to load, until the next `loadMore()` or a successful refresh clears it.
+   * The list, `status` and `error` stay as they were: those two tell of the first load and refreshes.
+   */
+  readonly loadMoreError: Signal<unknown>;
   /** The last Page Result as the server sent it, for what it holds beside the items, such as a total. */
   readonly lastResult: Signal<TResult | undefined>;
   /**
    * Loads the next page onto the end of the list, once the running refresh ends if there is one.
    * Does nothing when there is none or while one is already loading or waiting, so a scroll trigger
-   * can call it freely.
+   * can call it freely. After a failure it asks for the same page again, so a trigger should wait
+   * while `loadMoreError` is set.
    */
   loadMore(): void;
 }
