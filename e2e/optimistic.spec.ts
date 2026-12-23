@@ -1,5 +1,6 @@
 import { tasks } from '@gyro/mocks';
 import { expect, test, type Page } from '@playwright/test';
+import { trackSaves } from './track-saves';
 
 // With slow saves on, the server takes 1.5 s to answer. A view that shows a change while
 // `answered` is still empty therefore shows it before the server confirmed it.
@@ -13,18 +14,6 @@ const doneTitles = tasks.filter(({ status }) => status === 'done').map(({ title 
 const tab = (page: Page, name: 'All' | 'Open' | 'Done') =>
   page.getByRole('navigation', { name: 'Filter by status' }).getByRole('link', { name });
 const rows = (page: Page) => page.getByRole('listitem');
-
-/** Records the status of every answered save, by its method. */
-function trackSaves(page: Page): string[] {
-  const answered: string[] = [];
-  page.on('response', (response) => {
-    const method = response.request().method();
-    if (method !== 'GET' && new URL(response.url()).pathname.startsWith('/api/tasks')) {
-      answered.push(`${method} ${response.status()}`);
-    }
-  });
-  return answered;
-}
 
 async function expectCounts(page: Page, open: number, done: number): Promise<void> {
   await expect(page.locator('header [data-status-count="open"]')).toHaveText(String(open));
@@ -131,7 +120,7 @@ test('a new task shows in the list before the server answers, then becomes the s
   await tab(page, 'Open').click();
 
   await page.getByLabel('New task').fill('Fresh task');
-  await page.getByRole('button', { name: 'Add' }).click();
+  await page.getByRole('button', { name: 'Add', exact: true }).click();
 
   await expect(rows(page)).toHaveText([...openTitles, 'Fresh task']);
   await expectCounts(page, openTitles.length + 1, doneTitles.length);

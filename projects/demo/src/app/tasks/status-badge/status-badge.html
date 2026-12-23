@@ -1,0 +1,14 @@
+<span
+  class="inline-flex items-center gap-1.5 rounded-md px-2 text-xs font-medium"
+  [class.py-1]="!compact()"
+  [class.py-0.5]="compact()"
+  [class.bg-emerald-500/10]="status() === 'done'"
+  [class.text-emerald-300]="status() === 'done'"
+  [class.bg-amber-500/10]="status() === 'open'"
+  [class.text-amber-300]="status() === 'open'"
+>
+  @if (compact()) {
+    <app-status-dot [status]="status()" />
+  }
+  {{ status() }}
+</span>

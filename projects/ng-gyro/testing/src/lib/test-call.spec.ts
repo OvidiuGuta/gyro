@@ -14,6 +14,16 @@ describe('TestCall', () => {
     expect(call.aborted).toBe(true);
   });
 
+  it('exposes the Page of a paginated call, which may be undefined for a first cursor', () => {
+    const { signal } = new AbortController();
+
+    expect(createTestCall('open', signal, { skip: 20, take: 20 }).call.page).toEqual({
+      skip: 20,
+      take: 20,
+    });
+    expect(createTestCall('open', signal, undefined).call.page).toBeUndefined();
+  });
+
   it('resolves the promise on flush and throws on any second settlement', async () => {
     const controller = new AbortController();
     const { call, promise } = createTestCall<string, number>('a', controller.signal);

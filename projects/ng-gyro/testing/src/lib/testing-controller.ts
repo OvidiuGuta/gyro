@@ -8,31 +8,37 @@ import {
   ɵcanonicalArgsKey,
   ɵGYRO_CHANNEL_INTERCEPTOR,
   ɵGYRO_HANDLER_INTERCEPTOR,
-  type ActionDefinition,
   type ChannelDefinition,
-  type MutationDefinition,
-  type QueryDefinition,
+  type PaginatedQueryDefinition,
   type ɵGyroHandlerInterceptor,
 } from 'ng-gyro';
-import { createTestCall, type MatchPredicate, type TestCall } from './test-call';
+import {
+  createTestCall,
+  type MatchPredicate,
+  type PaginatedTestCall,
+  type TestCall,
+} from './test-call';
 import { TestingChannelInterceptor, type TestChannel } from './test-channel';
 
-/** Any Gyro query, mutation, or action definition. */
-type AnyDefinition<TArgs, TData> =
-  | QueryDefinition<TArgs, TData>
-  | MutationDefinition<TArgs, TData>
-  | ActionDefinition<TArgs, TData>;
-
-/** Context handed to fake stub handlers and error factories. */
-interface StubContext {
-  readonly signal: AbortSignal;
+/**
+ * Any Gyro query, paginated query, mutation, or action definition, seen as the handler a test stands
+ * in for. `TContext` is what that handler gets beside its args: a signal, and the Page of a paginated
+ * query.
+ */
+interface AnyDefinition<TArgs, TData, TContext> {
+  readonly setup: () => {
+    readonly handler: (args: TArgs, ctx: TContext) => Promise<TData>;
+  };
 }
+
+/** What `TestingInterceptor` gets beside the args, and hands to fake stub handlers and error factories. */
+type HandlerContext = Parameters<ɵGyroHandlerInterceptor['execute']>[2];
 
 /** Excludes function types so mismatched error factories cannot fall back to the static-value overload. */
 type NonFunction<T> = T extends (...args: never[]) => unknown ? never : T;
 
 /** Internal executor invoked by `TestingInterceptor` for a declaratively stubbed definition. */
-type StubExecutor = (args: unknown, ctx: StubContext) => Promise<unknown>;
+type StubExecutor = (args: unknown, ctx: HandlerContext) => Promise<unknown>;
 
 /** A declarative stub entry created by `stub()` or `stubError()` for `provideGyroTesting()`. */
 export interface GyroStub {
@@ -42,7 +48,7 @@ export interface GyroStub {
 
 interface PendingEntry {
   readonly def: object;
-  readonly call: TestCall<unknown, unknown>;
+  readonly call: PaginatedTestCall<unknown, unknown, unknown>;
 }
 
 function createValueExecutor(valueOrHandler: unknown): StubExecutor {
@@ -53,7 +59,7 @@ function createValueExecutor(valueOrHandler: unknown): StubExecutor {
     try {
       // Safe: callers pass a fake handler typed to match `def`'s `(args, ctx)` signature.
       return Promise.resolve(
-        (valueOrHandler as (args: unknown, ctx: StubContext) => unknown)(args, ctx),
+        (valueOrHandler as (args: unknown, ctx: HandlerContext) => unknown)(args, ctx),
       );
     } catch (err) {
       return Promise.reject(err);
@@ -68,7 +74,7 @@ function createErrorExecutor(error: unknown): StubExecutor {
     }
     try {
       // Safe: callers pass an error factory typed to match `def`'s `(args, ctx)` signature.
-      return Promise.reject((error as (args: unknown, ctx: StubContext) => unknown)(args, ctx));
+      return Promise.reject((error as (args: unknown, ctx: HandlerContext) => unknown)(args, ctx));
     } catch (err) {
       return Promise.reject(err);
     }
@@ -79,15 +85,11 @@ function createErrorExecutor(error: unknown): StubExecutor {
  * Creates a declarative stub for `def` resolving with a static value or fake handler result.
  * Pass to `provideGyroTesting(...stubs)`.
  */
-export function stub<TData>(
-  def: AnyDefinition<void, TData>,
-  valueOrHandler: NoInfer<TData> | (() => NoInfer<TData> | Promise<NoInfer<TData>>),
-): GyroStub;
-export function stub<TArgs, TData>(
-  def: AnyDefinition<TArgs, TData>,
+export function stub<TArgs, TData, TContext>(
+  def: AnyDefinition<TArgs, TData, TContext>,
   valueOrHandler:
     | NoInfer<TData>
-    | ((args: NoInfer<TArgs>, ctx: StubContext) => NoInfer<TData> | Promise<NoInfer<TData>>),
+    | ((args: NoInfer<TArgs>, ctx: NoInfer<TContext>) => NoInfer<TData> | Promise<NoInfer<TData>>),
 ): GyroStub;
 export function stub(def: object, valueOrHandler: unknown): GyroStub {
   return { def, execute: createValueExecutor(valueOrHandler) };
@@ -97,13 +99,12 @@ export function stub(def: object, valueOrHandler: unknown): GyroStub {
  * Creates a declarative error stub for `def` rejecting with `error` or the value returned by an error factory.
  * Pass to `provideGyroTesting(...stubs)`.
  */
-export function stubError<TData>(def: AnyDefinition<void, TData>, error: () => unknown): GyroStub;
-export function stubError<TArgs, TData>(
-  def: AnyDefinition<TArgs, TData>,
-  error: (args: NoInfer<TArgs>, ctx: StubContext) => unknown,
+export function stubError<TArgs, TContext>(
+  def: AnyDefinition<TArgs, unknown, TContext>,
+  error: (args: NoInfer<TArgs>, ctx: NoInfer<TContext>) => unknown,
 ): GyroStub;
-export function stubError<TArgs, TData, TError>(
-  def: AnyDefinition<TArgs, TData>,
+export function stubError<TError>(
+  def: AnyDefinition<never, unknown, never>,
   error: NonFunction<TError>,
 ): GyroStub;
 export function stubError(def: object, error: unknown): GyroStub {
@@ -121,12 +122,12 @@ class TestingInterceptor implements ɵGyroHandlerInterceptor {
     }
   }
 
-  execute(def: object, args: unknown, ctx: StubContext): Promise<unknown> {
+  execute(def: object, args: unknown, ctx: HandlerContext): Promise<unknown> {
     const stubExecute = this.stubs.get(def);
     if (stubExecute !== undefined) {
       return stubExecute(args, ctx);
     }
-    const { call, promise } = createTestCall<unknown, unknown>(args, ctx.signal);
+    const { call, promise } = createTestCall<unknown, unknown>(args, ctx.signal, ctx.page);
     this.pending.push({ def, call });
     return promise;
   }
@@ -136,7 +137,7 @@ class TestingInterceptor implements ɵGyroHandlerInterceptor {
 function matchesEntry<TArgs>(
   entry: PendingEntry,
   def: object,
-  matcher: NoInfer<TArgs> | MatchPredicate<NoInfer<TArgs>> | undefined,
+  matcher: TArgs | MatchPredicate<TArgs> | undefined,
 ): boolean {
   if (entry.def !== def) return false;
   if (matcher === undefined) return true;
@@ -154,47 +155,48 @@ export class GyroTestingController {
   private readonly channelInterceptor = inject(TestingChannelInterceptor);
 
   /** Registers or replaces a declarative stub for `def` at runtime. */
-  stub<TData>(
-    def: AnyDefinition<void, TData>,
-    valueOrHandler: NoInfer<TData> | (() => NoInfer<TData> | Promise<NoInfer<TData>>),
-  ): void;
-  stub<TArgs, TData>(
-    def: AnyDefinition<TArgs, TData>,
+  stub<TArgs, TData, TContext>(
+    def: AnyDefinition<TArgs, TData, TContext>,
     valueOrHandler:
       | NoInfer<TData>
-      | ((args: NoInfer<TArgs>, ctx: StubContext) => NoInfer<TData> | Promise<NoInfer<TData>>),
+      | ((
+          args: NoInfer<TArgs>,
+          ctx: NoInfer<TContext>,
+        ) => NoInfer<TData> | Promise<NoInfer<TData>>),
   ): void;
   stub(def: object, valueOrHandler: unknown): void {
     this.interceptor.stubs.set(def, createValueExecutor(valueOrHandler));
   }
 
   /** Registers or replaces a declarative error stub for `def` at runtime. */
-  stubError<TData>(def: AnyDefinition<void, TData>, error: () => unknown): void;
-  stubError<TArgs, TData>(
-    def: AnyDefinition<TArgs, TData>,
-    error: (args: NoInfer<TArgs>, ctx: StubContext) => unknown,
+  stubError<TArgs, TContext>(
+    def: AnyDefinition<TArgs, unknown, TContext>,
+    error: (args: NoInfer<TArgs>, ctx: NoInfer<TContext>) => unknown,
   ): void;
-  stubError<TArgs, TData, TError>(
-    def: AnyDefinition<TArgs, TData>,
-    error: NonFunction<TError>,
-  ): void;
+  stubError<TError>(def: AnyDefinition<never, unknown, never>, error: NonFunction<TError>): void;
   stubError(def: object, error: unknown): void {
     this.interceptor.stubs.set(def, createErrorExecutor(error));
   }
 
   /** Removes any declarative stub for `def` so subsequent calls are captured as pending. */
-  clearStub<TArgs, TData>(def: AnyDefinition<TArgs, TData>): void {
+  clearStub(def: AnyDefinition<never, unknown, never>): void {
     this.interceptor.stubs.delete(def);
   }
 
   /**
    * Drains and returns the single pending call matching `def` (and optional `match`).
    * Throws without modifying the queue if zero or more than one pending call matches.
+   * A paginated query makes one call per page, and the call's `page` says which one it loads.
    */
-  expectOne<TArgs, TData>(
-    def: AnyDefinition<TArgs, TData>,
+  expectOne<TArgs, TItem, TPage, TResult>(
+    def: PaginatedQueryDefinition<TArgs, TItem, TPage, TResult>,
     match?: NoInfer<TArgs> | MatchPredicate<NoInfer<TArgs>>,
-  ): TestCall<TArgs, TData> {
+  ): PaginatedTestCall<TArgs, TPage, TResult>;
+  expectOne<TArgs, TData>(
+    def: AnyDefinition<TArgs, TData, HandlerContext>,
+    match?: NoInfer<TArgs> | MatchPredicate<NoInfer<TArgs>>,
+  ): TestCall<TArgs, TData>;
+  expectOne<TArgs>(def: object, match?: TArgs | MatchPredicate<TArgs>): TestCall<unknown, unknown> {
     const matches = this.findMatches(def, match);
     if (matches.length !== 1) {
       const detail =
@@ -204,26 +206,29 @@ export class GyroTestingController {
       throw new Error(`Expected one matching pending call, ${detail}.`);
     }
     this.removeEntries(new Set(matches));
-    // Safe: the matched entry belongs to `def`, so its `TestCall` carries `def`'s `TArgs` and `TData`.
-    return matches[0].call as TestCall<TArgs, TData>;
+    return matches[0].call;
   }
 
   /** Drains and returns all pending calls matching `def` (and optional `match`) in FIFO order. */
-  match<TArgs, TData>(
-    def: AnyDefinition<TArgs, TData>,
+  match<TArgs, TItem, TPage, TResult>(
+    def: PaginatedQueryDefinition<TArgs, TItem, TPage, TResult>,
     match?: NoInfer<TArgs> | MatchPredicate<NoInfer<TArgs>>,
-  ): TestCall<TArgs, TData>[] {
+  ): PaginatedTestCall<TArgs, TPage, TResult>[];
+  match<TArgs, TData>(
+    def: AnyDefinition<TArgs, TData, HandlerContext>,
+    match?: NoInfer<TArgs> | MatchPredicate<NoInfer<TArgs>>,
+  ): TestCall<TArgs, TData>[];
+  match<TArgs>(def: object, match?: TArgs | MatchPredicate<TArgs>): TestCall<unknown, unknown>[] {
     const matches = this.findMatches(def, match);
     if (matches.length > 0) {
       this.removeEntries(new Set(matches));
     }
-    // Safe: every matched entry belongs to `def`, so its `TestCall` carries `def`'s `TArgs` and `TData`.
-    return matches.map((entry) => entry.call as TestCall<TArgs, TData>);
+    return matches.map((entry) => entry.call);
   }
 
   /** Throws if any pending call matches `def` (and optional `match`), leaving the queue intact. */
-  expectNone<TArgs, TData>(
-    def: AnyDefinition<TArgs, TData>,
+  expectNone<TArgs>(
+    def: AnyDefinition<TArgs, unknown, never>,
     match?: NoInfer<TArgs> | MatchPredicate<NoInfer<TArgs>>,
   ): void {
     const matches = this.findMatches(def, match);
@@ -248,9 +253,9 @@ export class GyroTestingController {
     }
   }
 
-  private findMatches<TArgs, TData>(
-    def: AnyDefinition<TArgs, TData>,
-    matcher: NoInfer<TArgs> | MatchPredicate<NoInfer<TArgs>> | undefined,
+  private findMatches<TArgs>(
+    def: object,
+    matcher: TArgs | MatchPredicate<TArgs> | undefined,
   ): PendingEntry[] {
     return this.interceptor.pending.filter((entry) => matchesEntry(entry, def, matcher));
   }

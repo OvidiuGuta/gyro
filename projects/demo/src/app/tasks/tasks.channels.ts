@@ -101,9 +101,9 @@ export const tasksSseChannel = defineChannel<SseTaskChangedEvent>({
 
 /**
  * Real `WebSocket` channel on `/ws/updates`.
- * Puts each pushed task into the cached detail and every cached list it belongs to, and takes it out
- * of the others, via `ctx.update`, so all of them change at once with zero extra GET requests. A view
- * that is not cached yet fetches the task itself.
+ * Puts each pushed task into the cached detail and every cached list it belongs to, takes it out of
+ * the others, and replaces it where the feed and the table hold it, via `ctx.update`, so all of them
+ * change at once with zero extra GET requests. A view that is not cached yet fetches the task itself.
  */
 export const tasksWsChannel = defineChannel<WsTaskPushEvent>({
   connect({ emit }) {
@@ -123,5 +123,6 @@ export const tasksWsChannel = defineChannel<WsTaskPushEvent>({
   onEvent({ task }, ctx) {
     ctx.update(taskTags.byId(task.id), () => task);
     ctx.update(tasks.list, (list, status) => placeTask(list, task, status));
+    tasks.changeInPlace(ctx, task.id, () => task);
   },
 });

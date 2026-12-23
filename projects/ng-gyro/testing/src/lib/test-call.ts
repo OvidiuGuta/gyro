@@ -6,15 +6,31 @@ export interface TestCall<TArgs, TData> {
   readonly args: TArgs;
   readonly signal: AbortSignal;
   readonly aborted: boolean;
+  /**
+   * Answers the call. The answer shows a few microtasks later, one more for a page of a paginated
+   * query, and so does the call a refresh makes for the page after it. So wait for what you expect,
+   * `await vi.waitFor(() => expect(ref.data()).toEqual(...))`, or let a `setTimeout` pass before
+   * checking that nothing changed. The same goes for `error`.
+   */
   flush(data: TData): void;
   error(err: unknown): void;
 }
 
-/** Creates an unsettled `TestCall` paired with the promise returned to `QueryEngine`. */
+/** A pending call for one page of a paginated query. `flush` takes that page's Page Result. */
+export interface PaginatedTestCall<TArgs, TPage, TResult> extends TestCall<TArgs, TResult> {
+  /** The Page being loaded. */
+  readonly page: TPage;
+}
+
+/**
+ * Creates an unsettled `TestCall` paired with the promise returned to `QueryEngine`. Only a paginated
+ * query's call has a `page`; on any other it is `undefined`, and the call's public type leaves it out.
+ */
 export function createTestCall<TArgs, TData>(
   args: TArgs,
   signal: AbortSignal,
-): { readonly call: TestCall<TArgs, TData>; readonly promise: Promise<TData> } {
+  page?: unknown,
+): { readonly call: PaginatedTestCall<TArgs, unknown, TData>; readonly promise: Promise<TData> } {
   // Safe: the Promise executor runs synchronously, so `resolve` and `reject` are assigned before return.
   let resolve!: (value: TData) => void;
   let reject!: (reason: unknown) => void;
@@ -31,9 +47,10 @@ export function createTestCall<TArgs, TData>(
     settled = true;
   };
 
-  const call: TestCall<TArgs, TData> = {
+  const call: PaginatedTestCall<TArgs, unknown, TData> = {
     args,
     signal,
+    page,
     get aborted(): boolean {
       return signal.aborted;
     },

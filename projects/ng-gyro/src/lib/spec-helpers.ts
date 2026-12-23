@@ -2,10 +2,12 @@ import { Component, signal } from '@angular/core';
 import { TestBed } from '@angular/core/testing';
 import { type GyroHandle, injectGyro } from './inject-gyro';
 import { injectMutation } from './inject-mutation';
+import { injectPaginatedQuery } from './inject-paginated-query';
 import { injectQuery, type SKIP } from './inject-query';
 import type { MutationDefinition } from './mutation';
-import { defineQuery, type QueryDefinition } from './query';
-import type { Tag } from './tag';
+import { definePaginatedQuery, type PaginatedQueryDefinition } from './paginated-query';
+import { defineQuery, type QueryDefinition, type QueryOptions } from './query';
+import type { QueryTag, Tag } from './tag';
 
 /** A promise the test settles by hand, to observe state while a call is in flight. */
 export function deferred<T>() {
@@ -77,15 +79,18 @@ export function queuedQueryByArgs<TArgs, TData>(tags?: (args: TArgs) => readonly
   return { query: defineQuery({ handler, tags }), handler, calls, signals };
 }
 
-/** Mounts a host component reading `def` with reactive args, returning its fixture, ref and setter. */
-export function mountWithArgs<TArgs, TData>(
-  def: QueryDefinition<TArgs, TData>,
-  initial: NoInfer<TArgs> | typeof SKIP,
+/**
+ * Mounts a host component whose ref `read` makes from reactive args, returning its fixture, ref,
+ * args and setter.
+ */
+function mountReading<TArgs, TRef>(
+  initial: TArgs | typeof SKIP,
+  read: (args: () => TArgs | typeof SKIP) => TRef,
 ) {
-  const args = signal<TArgs | typeof SKIP>(initial);
+  const args = signal(initial);
   @Component({ selector: 'lib-query-args-host', template: '' })
   class Host {
-    readonly query = injectQuery(def, args);
+    readonly query = read(args);
   }
   const fixture = TestBed.createComponent(Host);
   fixture.detectChanges();
@@ -93,14 +98,68 @@ export function mountWithArgs<TArgs, TData>(
     args.set(next);
     fixture.detectChanges();
   };
-  return { fixture, ref: fixture.componentInstance.query, setArgs };
+  return { fixture, ref: fixture.componentInstance.query, args, setArgs };
+}
+
+/** Mounts a host component reading `def` with reactive args, returning what `mountReading` does. */
+export function mountWithArgs<TArgs, TData>(
+  def: QueryDefinition<TArgs, TData>,
+  initial: NoInfer<TArgs> | typeof SKIP,
+  options?: QueryOptions,
+) {
+  return mountReading(initial, (args) => injectQuery(def, args, options));
+}
+
+/** A Page Result of `queuedPaginatedQuery`. */
+export interface Letters {
+  readonly items: readonly string[];
+  readonly total?: number;
+}
+
+/**
+ * Builds a query paginated by skip/take, two items a page, that a short page ends. Its handler
+ * creates a controllable deferred per call and records the Page asked for.
+ */
+export function queuedPaginatedQuery<TArgs = void>(
+  options: {
+    readonly itemId?: (item: string) => unknown;
+    readonly pollIntervalMs?: number;
+    readonly tags?: readonly QueryTag<string[]>[];
+  } = {},
+) {
+  const calls: ReturnType<typeof deferred<Letters>>[] = [];
+  const pages: { skip: number; take: number }[] = [];
+  const signals: AbortSignal[] = [];
+  const query = definePaginatedQuery({
+    ...options,
+    firstPage: { skip: 0, take: 2 },
+    handler: (_args: TArgs, { page, signal }) => {
+      const call = deferred<Letters>();
+      calls.push(call);
+      pages.push(page);
+      signals.push(signal);
+      return call.promise;
+    },
+    items: ({ items }) => items,
+    nextPage: ({ items }, { skip, take }) =>
+      items.length < take ? undefined : { skip: skip + take, take },
+  });
+  return { query, calls, pages, signals };
+}
+
+/** Mounts a host component reading a paginated `def` with reactive args, as `mountWithArgs` does. */
+export function mountPaginated<TArgs, TItem, TPage, TResult>(
+  def: PaginatedQueryDefinition<TArgs, TItem, TPage, TResult>,
+  initial: NoInfer<TArgs> | typeof SKIP,
+  options?: QueryOptions,
+) {
+  return mountReading(initial, (args) => injectPaginatedQuery(def, args, options));
 }
 
 /** A hand-crafted structural Subscribable the test drives by hand (no RxJS). */
 export function controlledSubscribable<T>() {
   let activeObserver:
-    | { next: (value: T) => void; error: (err: unknown) => void; complete: () => void }
-    | undefined;
+    { next: (value: T) => void; error: (err: unknown) => void; complete: () => void } | undefined;
   const unsubscribe = vi.fn();
   const subscribe = vi.fn(
     (observer: {

@@ -3,7 +3,7 @@ import { HttpTestingController, provideHttpClientTesting } from '@angular/common
 import { Component, input } from '@angular/core';
 import { TestBed } from '@angular/core/testing';
 import { tasks as seed, type Task } from '@gyro/mocks';
-import { defineQuery, injectGyro, injectQuery, provideGyro } from 'ng-gyro';
+import { defineQuery, injectGyro, injectPaginatedQuery, injectQuery, provideGyro } from 'ng-gyro';
 import { GyroTestingController, provideGyroTesting } from 'ng-gyro/testing';
 import { taskTags } from './task-tags';
 import * as tasks from './tasks.api';
@@ -247,6 +247,47 @@ describe('tasksWsChannel', () => {
     gyro.channel(tasksWsChannel).emit({ type: 'task:updated', task: reopened });
     expect(cached()).toEqual([[seed[0], reopened, seed[2]], [reopened, seed[2]], [seed[0]]]);
     gyro.verify();
+  });
+
+  it('replaces a pushed task in its place in the feed and the table with zero extra GET requests, and adds one to neither', async () => {
+    @Component({ template: '' })
+    class PagedViewsHost {
+      readonly feed = injectPaginatedQuery(tasks.feed);
+      readonly table = injectQuery(tasks.page, () => 1);
+    }
+    vi.stubGlobal('WebSocket', FakeWebSocket);
+    TestBed.configureTestingModule({
+      providers: [
+        provideHttpClient(),
+        provideHttpClientTesting(),
+        provideGyro({ channels: [tasksWsChannel] }),
+      ],
+    });
+    const httpTesting = TestBed.inject(HttpTestingController);
+    const fixture = TestBed.createComponent(PagedViewsHost);
+    fixture.detectChanges();
+    const { feed, table } = fixture.componentInstance;
+    const [first, second, third] = seed;
+    const page = { items: [third, second, first], total: 3 };
+    httpTesting.expectOne('/api/tasks?skip=0&take=20').flush(page);
+    httpTesting.expectOne('/api/tasks?skip=0&take=10').flush(page);
+    await vi.waitFor(() => expect([feed.status(), table.status()]).toEqual(['success', 'success']));
+    const push = (task: Task) =>
+      FakeWebSocket.instances[0].dispatchEvent(
+        new MessageEvent('message', { data: JSON.stringify({ type: 'task:updated', task }) }),
+      );
+
+    const pushed: Task = { ...second, title: 'Pushed over WS', status: 'done', version: 2 };
+    push(pushed);
+    expect(feed.data()).toEqual([third, pushed, first]);
+    expect(table.data()).toEqual({ items: [third, pushed, first], total: 3 });
+
+    // It may belong to a page that is not loaded, so neither can tell where it goes.
+    const before = [feed.data(), table.data()];
+    push({ ...second, id: '99' });
+    expect(feed.data()).toBe(before[0]);
+    expect(table.data()).toBe(before[1]);
+    httpTesting.verify();
   });
 
   it("updates any cached query carrying the pushed task's Typed Tag", async () => {

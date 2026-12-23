@@ -1,5 +1,6 @@
 import { computed, type Signal, signal, untracked } from '@angular/core';
-import type { QueryContext, QueryDefinition, QueryStatus } from './query';
+import type { AnyPageRules, CacheableDefinition, PageContext } from './paginated-query';
+import type { QueryContext, QueryStatus } from './query';
 import type { Tag } from './tag';
 
 /** The entries a mutation call refetches once it settles. The set also identifies the call. */
@@ -13,9 +14,18 @@ type EntryUpdate = ((data: unknown, entry: CacheEntry<unknown>) => unknown) & {
 
 /** A Cache Update, runnable on each entry of its `target`. Built by `toCacheUpdate`. */
 export type CacheUpdate = EntryUpdate & {
-  /** The query definition or Typed Tag whose entries it changes. */
-  readonly target: QueryDefinition<never, unknown> | Tag;
+  /** The query definition, paginated or not, or Typed Tag whose entries it changes. */
+  readonly target: CacheableDefinition<never, unknown> | Tag;
 };
+
+/** Where a paginated list stands. It comes from server results only, so a Cache Update never changes it. */
+interface Paging {
+  /** How many pages the list is made of, which is how many a refresh asks for. */
+  readonly pageCount: number;
+  /** The Page to load next, or `undefined` or `null` once the list has ended. */
+  readonly nextPage: unknown;
+  readonly lastResult: unknown;
+}
 
 /**
  * The shared record behind every ref to one definition and args. It holds the server's data and
@@ -33,42 +43,71 @@ export class CacheEntry<TData> {
   });
   readonly error = signal<unknown>(undefined);
   readonly status = signal<QueryStatus>('pending');
+  /** True while a load runs: a refresh, or a next page. */
   readonly isFetching = signal(false);
+  /** Where a paginated query's list stands, `undefined` until its first page has loaded. */
+  readonly paging = signal<Paging | undefined>(undefined);
+  /** True while a paginated query's next page loads, or waits for the running refresh to end. */
+  readonly isLoadingMore = signal(false);
+  /** Why a paginated query's last next page failed, until one is asked for again or a refresh succeeds. */
+  readonly loadMoreError = signal<unknown>(undefined);
+  /** Whether the running load is for the next page, and not a refresh. Of no meaning between loads. */
+  loadsNextPage = false;
   /** Set once the entry leaves the cache, so a ref still holding it looks its args up afresh. */
   readonly evicted = signal(false);
   /** Active subscribers mapped to their effective positive finite poll interval, or `undefined` when not polling. */
   readonly subscribers = new Map<object, number | undefined>();
-  /** Set when invalidated while unsubscribed; cleared by the next fetch start or `write`. */
+  /** Set when invalidated while unsubscribed; cleared by the next refresh start or `write`. */
   stale = false;
-  /** Collapses invalidations arriving mid-fetch into at most one Trailing Refetch on settlement. */
+  /** Collapses invalidations arriving mid-fetch into at most one Trailing Refetch on settlement. Cleared as the next refresh starts. */
   pendingRefetch = false;
   /** The controller whose `signal` the in-flight fetch's handler holds; unset once it settles. */
   controller: AbortController | undefined;
-  /** Timestamp (`Date.now()`) of the last fetch settlement (success or error) or `write`, for fixed-delay polling. */
+  /**
+   * Timestamp (`Date.now()`) of the last refresh settlement (success or error) or `write`, for
+   * fixed-delay polling. A next page does not change it.
+   */
   lastSettledAt: number | undefined;
   /** Handle of the last fixed-delay poll timer, cancelled on fetch start, zero subscribers, a hidden tab, reset, or the app's destruction. */
   pollTimer: ReturnType<typeof setTimeout> | undefined;
+  /** Where the list of the running load stands, for `paging` once it lands. */
+  private loadedPaging: Paging | undefined;
   /** The confirmed updates made since the running fetch started, oldest first, to apply to its result. */
   private updatesSinceFetch: EntryUpdate[] = [];
 
   /**
    * @param args the args this entry was created for
-   * @param run the definition's handler bound to this entry's args
+   * @param run the definition's handler bound to this entry's args. A paginated query's needs a Page
    * @param tags the tags resolved from this entry's args
    * @param pollIntervalMs normalized positive finite default polling interval, or `undefined` when disabled
    * @param removeFromDefinition drops this entry from its definition's entries, on eviction
    * @param pendingUpdates the pending updates that target this entry, oldest first
    * @param reportError receives each error thrown by an update that is skipped because of it
+   * @param pageRules how pages make this entry's list, on a paginated query only
    */
   constructor(
     readonly args: unknown,
-    readonly run: (ctx: QueryContext) => Promise<TData>,
+    private readonly run: (ctx: QueryContext | PageContext<unknown>) => Promise<unknown>,
     readonly tags: readonly Tag[],
     readonly pollIntervalMs: number | undefined,
     readonly removeFromDefinition: () => void,
     readonly pendingUpdates: Signal<readonly CacheUpdate[]>,
     private readonly reportError: (error: unknown) => void,
+    private readonly pageRules?: AnyPageRules,
   ) {}
+
+  /** Whether a paginated list has a next page to load. False until its first page has loaded. */
+  hasMore(): boolean {
+    return this.paging()?.nextPage != null;
+  }
+
+  /**
+   * Fetches the next page of a paginated list when `loadsNextPage`, otherwise the data afresh.
+   * Resolves what `land` takes and shows nothing itself.
+   */
+  load(signal: AbortSignal): Promise<unknown> {
+    return this.pageRules ? this.loadPages(this.pageRules, signal) : this.run({ signal });
+  }
 
   /**
    * Shows `value` at once as fresh, successful data. If a fetch is running, `value` also replaces
@@ -102,27 +141,75 @@ export class CacheEntry<TData> {
   }
 
   /**
-   * Stores the running fetch's result, with the confirmed updates made since it started on top.
-   * An update that throws on that result is skipped. If a mutation's update changed it, a Trailing
-   * Refetch replaces that guess.
+   * Shows the data of the running fetch, all its pages at once, with the confirmed updates made since
+   * it started on top. An update that throws on that data is skipped. If a mutation's update changed
+   * it, a Trailing Refetch replaces that guess. A next page leaves `status` and `error` as they were.
    */
   land(data: TData): void {
     // Read for the reason `change` gives.
     this.data();
+    this.paging.set(this.loadedPaging);
     this.serverData.set(this.applyAll(data, this.updatesSinceFetch));
     if (this.updatesSinceFetch.some(({ affected }) => affected?.has(this))) {
       this.pendingRefetch = true;
     }
     this.updatesSinceFetch = [];
+    if (this.loadsNextPage) return;
+    this.loadMoreError.set(undefined);
     this.error.set(undefined);
     this.status.set('success');
   }
 
-  /** Reports the running fetch's error. Data already shown stays, updates made since it started included. */
+  /**
+   * Shows the running fetch's error: a next page's in `loadMoreError` alone, a refresh's in `error`
+   * and `status`. Data already shown stays, updates made since it started included.
+   */
   fail(error: unknown): void {
     this.updatesSinceFetch = [];
+    if (this.loadsNextPage) {
+      this.loadMoreError.set(error);
+      return;
+    }
     this.error.set(error);
     this.status.set('error');
+  }
+
+  /**
+   * The list with its next page added, or refreshed: as many pages as it has, asked for one at a
+   * time from the first, each Page worked out from the result before it. Stops early where the list
+   * now ends, or once the entry is evicted.
+   */
+  private async loadPages(
+    { firstPage, items, nextPage, itemId }: AnyPageRules,
+    signal: AbortSignal,
+  ) {
+    const shown = this.paging();
+    let list: readonly unknown[] = [];
+    let paging: Paging = { pageCount: 0, nextPage: firstPage, lastResult: undefined };
+    if (shown && this.loadsNextPage) {
+      // Safe: a paginated query caches a list, and has loaded one when it has a next page.
+      list = this.serverData() as readonly unknown[];
+      paging = shown;
+    }
+    do {
+      const page = paging.nextPage;
+      const lastResult = await this.run({ signal, page });
+      list = [...list, ...items(lastResult)];
+      paging = {
+        pageCount: paging.pageCount + 1,
+        nextPage: nextPage(lastResult, page),
+        lastResult,
+      };
+      // A next page makes the list longer than it was, so it ends here at once.
+    } while (
+      paging.pageCount < (shown?.pageCount ?? 1) &&
+      paging.nextPage != null &&
+      !this.evicted()
+    );
+    this.loadedPaging = paging;
+    const ids = new Set();
+    // With an `itemId`, an item stays only if its id makes the set of ids grow.
+    return list.filter((item) => !itemId || ids.size < ids.add(itemId(item)).size);
   }
 
   /** Shows `next`. If a fetch is running, `reapply` also runs on its result when it lands. */

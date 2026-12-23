@@ -1,6 +1,11 @@
 import { tasks as seed, type Task } from '@gyro/mocks';
 import { placeTask } from './place-task';
-import { isTemporary, replaceTemporary, temporaryTask } from './temporary-task';
+import {
+  isTemporary,
+  replaceTemporary,
+  replaceTemporaryInFeed,
+  temporaryTask,
+} from './temporary-task';
 
 const [first, second, third] = seed;
 const saved: Task = { ...third, id: '4', title: 'Created' };
@@ -46,5 +51,24 @@ describe('replaceTemporary', () => {
     const fetched: Task = { ...saved, title: 'Renamed since', version: 2 };
 
     expect(replaceTemporary([third, fetched, waiting], saved, undefined)).toEqual([third, fetched]);
+  });
+});
+
+describe('replaceTemporaryInFeed', () => {
+  const waiting = temporaryTask('Created', 1);
+
+  it('puts the saved task at the top, where the temporary one was', () => {
+    expect(replaceTemporaryInFeed([waiting, third, second], saved)).toEqual([saved, third, second]);
+  });
+
+  it('keeps the copy a fetch already brought, and drops the temporary task beside it', () => {
+    const newer: Task = { ...third, id: '5' };
+    const fetched: Task = { ...saved, title: 'Renamed since', version: 2 };
+
+    expect(replaceTemporaryInFeed([waiting, newer, fetched, third], saved)).toEqual([
+      newer,
+      fetched,
+      third,
+    ]);
   });
 });

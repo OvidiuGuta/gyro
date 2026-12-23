@@ -1,9 +1,11 @@
 import { provideHttpClient } from '@angular/common/http';
+import { HttpTestingController, provideHttpClientTesting } from '@angular/common/http/testing';
 import { ErrorHandler } from '@angular/core';
 import { TestBed } from '@angular/core/testing';
 import { provideRouter, withComponentInputBinding } from '@angular/router';
 import { RouterTestingHarness } from '@angular/router/testing';
 import { tasks as seed, type Task } from '@gyro/mocks';
+import { injectPaginatedQuery } from 'ng-gyro';
 import { GyroTestingController, provideGyroTesting, stub } from 'ng-gyro/testing';
 import type { MockInstance } from 'vitest';
 import * as tasks from '../tasks.api';
@@ -304,5 +306,68 @@ describe('TaskList saves', () => {
 
     await remove(second.title);
     expect(alert()).toBeUndefined();
+  });
+});
+
+describe('TaskList creates in the feed', () => {
+  const newestFirst = [...seed].reverse();
+  const created: Task = { ...seed[2], id: '4', title: 'Created' };
+  const FEED = '/api/tasks?skip=0&take=20';
+
+  /** Opens the list with the feed loaded beside it, submits a new task, and returns its save. */
+  async function createBesideFeed() {
+    TestBed.configureTestingModule({
+      providers: [provideRouter([]), provideHttpClient(), provideHttpClientTesting()],
+    });
+    const http = TestBed.inject(HttpTestingController);
+    const feed = TestBed.runInInjectionContext(() => injectPaginatedQuery(tasks.feed));
+    const fixture = TestBed.createComponent(TaskList);
+    const settle = async () => {
+      await new Promise((resolve) => setTimeout(resolve));
+      TestBed.tick();
+    };
+    await settle();
+    http.expectOne('/api/tasks').flush([...seed]);
+    http.expectOne(FEED).flush({ items: newestFirst, total: 3 });
+    await settle();
+    const element: HTMLElement = fixture.nativeElement;
+    const input = element.querySelector('input');
+    if (!input) throw new Error('Expected the new-task field');
+    input.value = created.title;
+    input.dispatchEvent(new Event('input'));
+    TestBed.tick();
+    element.querySelector('form')?.dispatchEvent(new Event('submit', { cancelable: true }));
+    await settle();
+    const save = http.expectOne({ method: 'POST', url: '/api/tasks' });
+    return { http, feed, fixture, settle, save };
+  }
+
+  it('shows the new task at the top of the feed, then the saved one in its place, never both', async () => {
+    const { http, feed, settle, save } = await createBesideFeed();
+    expect(feed.data()).toEqual([expect.objectContaining({ title: 'Created' }), ...newestFirst]);
+    expect(feed.data()?.[0].id).not.toBe(created.id);
+
+    save.flush(created);
+    await settle();
+    expect(feed.data()).toEqual([created, ...newestFirst]);
+
+    http.expectOne(FEED).flush({ items: [created, ...newestFirst], total: 4 });
+    await settle();
+    expect(feed.data()).toEqual([created, ...newestFirst]);
+  });
+
+  it('does so after the user has left the list, and over a refresh that already brings the saved task', async () => {
+    const { http, feed, fixture, settle, save } = await createBesideFeed();
+    fixture.destroy();
+    feed.invalidate();
+    const refresh = http.expectOne(FEED);
+
+    save.flush(created);
+    await settle();
+    expect(feed.data()).toEqual([created, ...newestFirst]);
+
+    refresh.flush({ items: [created, ...newestFirst], total: 4 });
+    await settle();
+    expect(feed.data()).toEqual([created, ...newestFirst]);
   });
 });

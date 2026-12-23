@@ -1,3 +1,4 @@
+import type { PaginatedQueryDefinition } from './paginated-query';
 import type { QueryDefinition } from './query';
 import type { TypedTag } from './tag';
 
@@ -23,9 +24,18 @@ export interface GyroCache {
     fn: NoInfer<(data: TData, args: TArgs) => TData>,
   ): void;
   /**
+   * Runs `fn` with the items and args of every cached list of a paginated query, on the same terms.
+   * The items are all pages loaded so far as one list. Where the list goes on stays as the server
+   * sent it, `hasMore`, `lastResult` and the next Page included.
+   */
+  update<TArgs, TItem, TPage, TResult>(
+    def: PaginatedQueryDefinition<TArgs, TItem, TPage, TResult>,
+    fn: NoInfer<(items: TItem[], args: TArgs) => TItem[]>,
+  ): void;
+  /**
    * Runs `fn` with the data of every cached entry carrying the Typed Tag `tag`, whatever its query,
-   * on the same terms as for a query definition. Skips an entry whose query carries it as
-   * `invalidationOnly`.
+   * on the same terms as for a query definition, so a `Task[]` tag reaches plain and paginated lists
+   * alike. Skips an entry whose query carries it as `invalidationOnly`.
    */
   update<TData>(tag: TypedTag<TData>, fn: NoInfer<(data: TData) => TData>): void;
   /**
@@ -38,9 +48,19 @@ export interface GyroCache {
     def: QueryDefinition<TArgs, TData>,
     args: NoInfer<TArgs>,
   ): TData | undefined;
+  /** The items of a zero-arg paginated query, all loaded pages as one list, on the same terms. */
+  getQueryData<TItem, TPage, TResult>(
+    def: PaginatedQueryDefinition<void, TItem, TPage, TResult>,
+  ): TItem[] | undefined;
+  /** The items of a paginated query's exact entry for `args`, on the same terms. */
+  getQueryData<TArgs, TItem, TPage, TResult>(
+    def: PaginatedQueryDefinition<TArgs, TItem, TPage, TResult>,
+    args: NoInfer<TArgs>,
+  ): TItem[] | undefined;
   /**
    * Provides the full value of a zero-arg query as fresh, successful data, creating its entry if
-   * it is not cached. Sends no request and skips the query's schema.
+   * it is not cached. Sends no request and skips the query's schema. Takes no paginated query, as
+   * Gyro would not know which Page comes after a list written by hand.
    */
   setQueryData<TData>(def: QueryDefinition<void, TData>, value: NoInfer<TData>): void;
   /** Provides the full value of the exact entry for `args`, on the same terms as for a zero-arg query. */

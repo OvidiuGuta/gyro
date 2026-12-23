@@ -6,6 +6,7 @@ import { type } from 'arktype';
 import {
   defineAction,
   defineMutation,
+  definePaginatedQuery,
   defineQuery,
   defineTag,
   SchemaValidationError,
@@ -16,6 +17,7 @@ import {
   type ActionTestHandle,
   type DefinitionRunOptions,
   type MutationTestHandle,
+  type PaginatedQueryTestHandle,
   type QueryTestHandle,
 } from '../public-api';
 
@@ -142,6 +144,109 @@ describe('testDefinition', () => {
 
       const handle = testDefinition(untagged);
       expect(handle.tags()).toEqual([]);
+    });
+  });
+
+  describe('PaginatedQueryDefinition -> PaginatedQueryTestHandle', () => {
+    interface ItemPage {
+      items: Item[];
+      total: number;
+    }
+    interface SkipTake {
+      skip: number;
+      take: number;
+    }
+
+    /** A query of items by group, two a page, that records what its handler was called with. */
+    function paginatedItems() {
+      const calls: { group: string; page: SkipTake; signal: AbortSignal }[] = [];
+      const query = definePaginatedQuery({
+        firstPage: { skip: 0, take: 2 },
+        handler: async (group: string, { page, signal }): Promise<ItemPage> => {
+          calls.push({ group, page, signal });
+          return { items: [{ id: String(page.skip), name: group }], total: 9 };
+        },
+        items: (result) => result.items,
+        nextPage: (result, { skip, take }) =>
+          result.items.length < take ? undefined : { skip: skip + take, take },
+        tags: (group) => [itemTags.byId(group)],
+      });
+      return { query, calls };
+    }
+
+    it('runs the first page by default, and any other page or signal it is given', async () => {
+      const { query, calls } = paginatedItems();
+      const { signal } = new AbortController();
+      const handle = testDefinition(query);
+      expectTypeOf(handle).toEqualTypeOf<
+        PaginatedQueryTestHandle<string, Item, SkipTake, ItemPage>
+      >();
+
+      await expect(handle.run('a')).resolves.toEqual({ items: [{ id: '0', name: 'a' }], total: 9 });
+      await expect(handle.run('a', { page: { skip: 4, take: 2 }, signal })).resolves.toEqual({
+        items: [{ id: '4', name: 'a' }],
+        total: 9,
+      });
+
+      expect(calls.map(({ page }) => page)).toEqual([
+        { skip: 0, take: 2 },
+        { skip: 4, take: 2 },
+      ]);
+      expect(calls[0].signal.aborted).toBe(false);
+      expect(calls[1].signal).toBe(signal);
+    });
+
+    it('gives access to the items, next Page and tags of the definition', () => {
+      const handle = testDefinition(paginatedItems().query);
+      const items = [
+        { id: '1', name: 'Alpha' },
+        { id: '2', name: 'Beta' },
+      ];
+
+      expect(handle.items({ items, total: 9 })).toEqual(items);
+      expect(handle.nextPage({ items, total: 9 }, { skip: 2, take: 2 })).toEqual({
+        skip: 4,
+        take: 2,
+      });
+      expect(handle.nextPage({ items: [], total: 9 }, { skip: 2, take: 2 })).toBeUndefined();
+      expect(handle.tags('a')).toEqual([itemTags.byId('a')]);
+    });
+
+    it('takes no args for a zero-arg query, and never reads an args object as options', async () => {
+      const numbered = definePaginatedQuery({
+        firstPage: 1,
+        handler: async (_args, { page }) => [page],
+        items: (result) => result,
+        nextPage: (_result, page) => page + 1,
+      });
+      const byPageSetting = definePaginatedQuery({
+        firstPage: 1,
+        handler: async (args: { page: string }, { page }) => [`${args.page} ${page}`],
+        items: (result) => result,
+        nextPage: (_result, page) => page + 1,
+      });
+
+      await expect(testDefinition(numbered).run()).resolves.toEqual([1]);
+      await expect(testDefinition(numbered).run(undefined, { page: 3 })).resolves.toEqual([3]);
+      expect(testDefinition(numbered).tags()).toEqual([]);
+      await expect(testDefinition(byPageSetting).run({ page: 'wide' })).resolves.toEqual([
+        'wide 1',
+      ]);
+    });
+
+    it('rejects wrong args, Pages and Page Results at compile time', () => {
+      const handle = testDefinition(paginatedItems().query);
+
+      void (() => {
+        // @ts-expect-error args must be a string
+        void handle.run(1);
+        // @ts-expect-error a Page must be `{ skip, take }`
+        void handle.run('a', { page: 2 });
+        // @ts-expect-error a Page Result must be an `ItemPage`
+        handle.items([{ id: '1', name: 'Alpha' }]);
+        // @ts-expect-error a Page must be `{ skip, take }`
+        handle.nextPage({ items: [], total: 9 }, 2);
+      });
     });
   });
 

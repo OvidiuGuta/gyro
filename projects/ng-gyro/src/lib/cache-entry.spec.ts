@@ -402,3 +402,186 @@ describe('CacheEntry', () => {
     }
   });
 });
+
+/** An entry of a paginated query with numbered pages, two items each, answering from `results`. */
+function createPagedEntry(results: Record<number, string[]>, itemId?: (item: unknown) => unknown) {
+  const asked: unknown[] = [];
+  const entry = new CacheEntry<string[]>(
+    undefined,
+    async (ctx) => {
+      const page = 'page' in ctx ? ctx.page : undefined;
+      asked.push(page);
+      return results[Number(page)];
+    },
+    [],
+    undefined,
+    () => undefined,
+    signal([]),
+    () => undefined,
+    {
+      firstPage: 1,
+      // Safe, both casts: `results` holds string arrays, and its Pages are numbers.
+      items: (result) => result as string[],
+      nextPage: (result, page) =>
+        (result as string[]).length < 2 ? undefined : (page as number) + 1,
+      itemId,
+    },
+  );
+  /** Loads the next page or refreshes, as the engine does, with `during` run before the result lands. */
+  const load = async (more: boolean, during?: () => void) => {
+    entry.isFetching.set(true);
+    entry.loadsNextPage = more;
+    const data = await entry.load(new AbortController().signal);
+    during?.();
+    // Safe: it lists the items of `results`, which are strings.
+    entry.land(data as string[]);
+    entry.isFetching.set(false);
+  };
+  const update = (fn: (data: string[]) => string[]) =>
+    entry.prepareUpdate(toCacheUpdate(target, fn))();
+  return { entry, asked, load, update };
+}
+
+describe('CacheEntry of a paginated query', () => {
+  it('starts from the first Page and adds each next one, following nextPage until it ends the list', async () => {
+    const { entry, asked, load } = createPagedEntry({ 1: ['a', 'b'], 2: ['c'] });
+    expect(entry.hasMore()).toBe(false);
+
+    await load(false);
+    expect(entry.serverData()).toEqual(['a', 'b']);
+    expect(entry.hasMore()).toBe(true);
+
+    await load(true);
+    expect(entry.serverData()).toEqual(['a', 'b', 'c']);
+    expect(entry.paging()).toEqual({ pageCount: 2, nextPage: undefined, lastResult: ['c'] });
+    expect(entry.hasMore()).toBe(false);
+    expect(asked).toEqual([1, 2]);
+  });
+
+  it('drops an item whose id is already in the list or earlier in its page, keeping the first', async () => {
+    const byFirstLetter = (item: unknown) => String(item)[0];
+    const { entry, load } = createPagedEntry(
+      { 1: ['a1', 'b1'], 2: ['b2', 'c1', 'c2'] },
+      byFirstLetter,
+    );
+
+    await load(false);
+    await load(true);
+
+    expect(entry.serverData()).toEqual(['a1', 'b1', 'c1']);
+  });
+
+  it('applies an update made while a next page loads once to the whole list', async () => {
+    const { entry, load, update } = createPagedEntry({ 1: ['a', 'b'], 2: ['c', 'd'] });
+    await load(false);
+
+    await load(true, () => update((data) => data.map((item) => `${item}!`)));
+
+    expect(entry.serverData()).toEqual(['a!', 'b!', 'c!', 'd!']);
+  });
+
+  it('refreshes as many pages as the list has, in order, and changes nothing before it lands', async () => {
+    const results: Record<number, string[]> = { 1: ['a', 'b'], 2: ['c', 'd'], 3: ['e', 'f'] };
+    const { entry, asked, load } = createPagedEntry(results);
+    await load(false);
+    await load(true);
+    const before = entry.paging();
+    results[1] = ['new', 'a'];
+    results[2] = ['b', 'c'];
+
+    await load(false, () => {
+      expect(entry.serverData()).toEqual(['a', 'b', 'c', 'd']);
+      expect(entry.paging()).toBe(before);
+    });
+
+    expect(entry.serverData()).toEqual(['new', 'a', 'b', 'c']);
+    expect(entry.paging()).toEqual({ pageCount: 2, nextPage: 3, lastResult: ['b', 'c'] });
+    expect(asked).toEqual([1, 2, 1, 2]);
+  });
+
+  it('ends a refresh where the list now ends, and has fewer pages from then on', async () => {
+    const results: Record<number, string[]> = { 1: ['a', 'b'], 2: ['c', 'd'] };
+    const { entry, asked, load } = createPagedEntry(results);
+    await load(false);
+    await load(true);
+    results[1] = ['a'];
+
+    await load(false);
+
+    expect(entry.serverData()).toEqual(['a']);
+    expect(entry.paging()).toEqual({ pageCount: 1, nextPage: undefined, lastResult: ['a'] });
+    expect(asked).toEqual([1, 2, 1]);
+  });
+
+  it('asks for no further page of a refresh once it is evicted', async () => {
+    const { entry, asked, load } = createPagedEntry({ 1: ['a', 'b'], 2: ['c', 'd'] });
+    await load(false);
+    await load(true);
+
+    const refresh = load(false);
+    entry.evicted.set(true);
+    await refresh;
+
+    expect(asked).toEqual([1, 2, 1]);
+  });
+
+  it('drops an item that a refresh brings on two pages, keeping the first', async () => {
+    const results: Record<number, string[]> = { 1: ['a1', 'b1'], 2: ['c1', 'd1'] };
+    const { entry, load } = createPagedEntry(results, (item) => String(item)[0]);
+    await load(false);
+    await load(true);
+    results[2] = ['b2', 'c2'];
+
+    await load(false);
+
+    expect(entry.serverData()).toEqual(['a1', 'b1', 'c2']);
+  });
+
+  it('applies an update made during a refresh once to the refreshed list', async () => {
+    const { entry, load, update } = createPagedEntry({ 1: ['a', 'b'], 2: ['c', 'd'] });
+    await load(false);
+    await load(true);
+
+    await load(false, () => update((data) => ['new', ...data]));
+
+    expect(entry.serverData()).toEqual(['new', 'a', 'b', 'c', 'd']);
+  });
+
+  it("keeps a next page's failure apart from a refresh's, until a refresh succeeds", async () => {
+    const { entry, load } = createPagedEntry({ 1: ['a', 'b'] });
+    await load(false);
+    entry.loadsNextPage = true;
+    entry.fail('page failed');
+    expect([entry.loadMoreError(), entry.error(), entry.status()]).toEqual([
+      'page failed',
+      undefined,
+      'success',
+    ]);
+
+    entry.loadsNextPage = false;
+    entry.fail('refresh failed');
+    expect([entry.loadMoreError(), entry.error(), entry.status()]).toEqual([
+      'page failed',
+      'refresh failed',
+      'error',
+    ]);
+
+    await load(false);
+    expect([entry.loadMoreError(), entry.error(), entry.status()]).toEqual([
+      undefined,
+      undefined,
+      'success',
+    ]);
+  });
+
+  it('keeps where the list stands when an update changes its items', async () => {
+    const { entry, load, update } = createPagedEntry({ 1: ['a', 'b'] });
+    await load(false);
+    const before = entry.paging();
+
+    update(() => []);
+
+    expect(entry.paging()).toBe(before);
+    expect(entry.hasMore()).toBe(true);
+  });
+});

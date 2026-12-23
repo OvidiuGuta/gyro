@@ -7,7 +7,12 @@ import type { ChannelControls, ChannelDefinition } from './channel';
  * caching, deduplication, tag invalidation, and `reset()`.
  */
 export interface ɵGyroHandlerInterceptor {
-  execute(def: object, args: unknown, ctx: { readonly signal: AbortSignal }): Promise<unknown>;
+  /** `ctx` holds the Page to load only when `def` is a paginated query. */
+  execute(
+    def: object,
+    args: unknown,
+    ctx: { readonly signal: AbortSignal; readonly page?: unknown },
+  ): Promise<unknown>;
 }
 
 /** Internal injection token binding a handler interceptor for `QueryEngine`. */

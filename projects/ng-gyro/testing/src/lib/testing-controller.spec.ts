@@ -4,11 +4,13 @@ import { type } from 'arktype';
 import {
   defineAction,
   defineMutation,
+  definePaginatedQuery,
   defineQuery,
   defineTag,
   injectAction,
   injectGyro,
   injectMutation,
+  injectPaginatedQuery,
   injectQuery,
   SKIP,
 } from 'ng-gyro';
@@ -19,6 +21,7 @@ import {
   stubError,
   type GyroStub,
   type MatchPredicate,
+  type PaginatedTestCall,
   type TestCall,
 } from '../public-api';
 
@@ -918,6 +921,251 @@ describe('provideGyroTesting & GyroTestingController', () => {
       const fixture2 = TestBed.createComponent(StubIsoHost);
       fixture2.detectChanges();
       await vi.waitFor(() => expect(fixture2.componentInstance.q.data()).toBe('initial'));
+    });
+  });
+
+  describe('paginated queries', () => {
+    interface ItemPage {
+      items: Item[];
+      total: number;
+    }
+    interface SkipTake {
+      skip: number;
+      take: number;
+    }
+
+    /** Items by group, two a page, that a short page ends. */
+    const grouped = definePaginatedQuery({
+      firstPage: { skip: 0, take: 2 },
+      handler: (_group: string, _ctx): Promise<ItemPage> =>
+        Promise.reject(new Error('real handler must not run')),
+      items: (result) => result.items,
+      nextPage: (result, { skip, take }) =>
+        result.items.length < take ? undefined : { skip: skip + take, take },
+    });
+
+    const item = (id: number): Item => ({ id: String(id), name: `Item ${id}` });
+    const pageOf = (...ids: number[]): ItemPage => ({ items: ids.map(item), total: 3 });
+    const first = { skip: 0, take: 2 };
+    const second = { skip: 2, take: 2 };
+
+    /** Mounts a component reading `grouped` for the group `a`. */
+    function mount(...stubs: GyroStub[]) {
+      TestBed.configureTestingModule({ providers: [provideGyroTesting(...stubs)] });
+      @Component({ selector: 'lib-paginated-host', template: '' })
+      class Host {
+        readonly items = injectPaginatedQuery(grouped, () => 'a');
+      }
+      const fixture = TestBed.createComponent(Host);
+      fixture.detectChanges();
+      const { items } = fixture.componentInstance;
+      return {
+        controller: TestBed.inject(GyroTestingController),
+        items,
+        ids: () => items.data()?.map(({ id }) => id),
+      };
+    }
+
+    /** `mount`, with its first page loaded. */
+    async function mountLoaded() {
+      const host = mount();
+      host.controller.expectOne(grouped).flush(pageOf(1, 2));
+      await vi.waitFor(() => expect(host.ids()).toEqual(['1', '2']));
+      return host;
+    }
+
+    it("hands out one call per page with its Page, and runs the definition's own `items` and `nextPage` on what is flushed", async () => {
+      const { controller, items, ids } = mount();
+
+      const firstCall = controller.expectOne(grouped, 'a');
+      expectTypeOf(firstCall).toEqualTypeOf<PaginatedTestCall<string, SkipTake, ItemPage>>();
+      expect(firstCall.args).toBe('a');
+      expect(firstCall.page).toEqual(first);
+      firstCall.flush(pageOf(1, 2));
+      await vi.waitFor(() => expect(ids()).toEqual(['1', '2']));
+      expect(items.hasMore()).toBe(true);
+      controller.expectNone(grouped);
+
+      items.loadMore();
+      const secondCall = controller.expectOne(grouped, 'a');
+      expect(secondCall.page).toEqual(second);
+      secondCall.flush(pageOf(3));
+      await vi.waitFor(() => expect(ids()).toEqual(['1', '2', '3']));
+      expect(items.hasMore()).toBe(false);
+      expect(items.lastResult()).toEqual(pageOf(3));
+      controller.verify();
+    });
+
+    it('hands out the calls of a refresh one after the other', async () => {
+      const { controller, items, ids } = await mountLoaded();
+      items.loadMore();
+      controller.expectOne(grouped).flush(pageOf(3));
+      await vi.waitFor(() => expect(ids()).toEqual(['1', '2', '3']));
+
+      items.invalidate();
+      controller.expectOne(grouped, (group) => group === 'a').flush(pageOf(0, 1));
+      const next = await vi.waitFor(() => controller.expectOne(grouped));
+      expect(next.page).toEqual(second);
+      expect(ids()).toEqual(['1', '2', '3']);
+      next.flush(pageOf(2));
+
+      await vi.waitFor(() => expect(ids()).toEqual(['0', '1', '2']));
+      controller.verify();
+    });
+
+    it("shows a failed first page as the query's error", async () => {
+      const { controller, items } = mount();
+      const down = new Error('Down');
+
+      controller.expectOne(grouped).error(down);
+
+      await vi.waitFor(() => expect(items.error()).toBe(down));
+      expect(items.status()).toBe('error');
+      expect(items.loadMoreError()).toBeUndefined();
+    });
+
+    it('keeps the loaded items when a later page fails, and hands out a new call for that page', async () => {
+      const { controller, items, ids } = await mountLoaded();
+      const down = new Error('Down');
+
+      items.loadMore();
+      controller.expectOne(grouped).error(down);
+      await vi.waitFor(() => expect(items.loadMoreError()).toBe(down));
+      expect(items.status()).toBe('success');
+      expect(ids()).toEqual(['1', '2']);
+      controller.expectNone(grouped);
+
+      items.loadMore();
+      const retry = controller.expectOne(grouped);
+      expect(retry.page).toEqual(second);
+      retry.flush(pageOf(3));
+      await vi.waitFor(() => expect(ids()).toEqual(['1', '2', '3']));
+    });
+
+    it('matches on args in match() and expectNone(), and hands out the first cursor of a zero-arg query', () => {
+      const messages = definePaginatedQuery({
+        // The cast says what a later cursor is, as the first one is missing.
+        firstPage: undefined as string | undefined,
+        handler: (_args, _ctx): Promise<{ ids: number[]; cursor: string | null }> =>
+          Promise.reject(new Error('real handler must not run')),
+        items: (result) => result.ids,
+        nextPage: (result) => result.cursor,
+      });
+      TestBed.configureTestingModule({ providers: [provideGyroTesting()] });
+      const controller = TestBed.inject(GyroTestingController);
+      @Component({ selector: 'lib-paginated-match-host', template: '' })
+      class Host {
+        readonly a = injectPaginatedQuery(grouped, () => 'a');
+        readonly b = injectPaginatedQuery(grouped, () => 'b');
+        readonly messages = injectPaginatedQuery(messages);
+      }
+      TestBed.createComponent(Host).detectChanges();
+
+      controller.expectNone(grouped, 'c');
+      expect(() => controller.expectNone(grouped, 'b')).toThrow();
+      const calls = controller.match(grouped, (group) => group !== 'a');
+      expectTypeOf(calls).toEqualTypeOf<PaginatedTestCall<string, SkipTake, ItemPage>[]>();
+      expect(calls.map(({ args, page }) => ({ args, page }))).toEqual([{ args: 'b', page: first }]);
+      controller.expectNone(grouped, 'b');
+      expect(controller.match(grouped).map(({ args }) => args)).toEqual(['a']);
+
+      const message = controller.expectOne(messages);
+      expectTypeOf(message.page).toEqualTypeOf<string | undefined>();
+      expect(message.args).toBeUndefined();
+      expect(message.page).toBeUndefined();
+      controller.verify();
+    });
+
+    it('answers every page from a stub function that gets the args and the Page, until clearStub()', async () => {
+      const seen: { group: string; page: SkipTake }[] = [];
+      const { controller, items, ids } = mount(
+        stub(grouped, (group, { page, signal }) => {
+          expectTypeOf(group).toEqualTypeOf<string>();
+          expectTypeOf(page).toEqualTypeOf<SkipTake>();
+          expectTypeOf(signal).toEqualTypeOf<AbortSignal>();
+          seen.push({ group, page });
+          return page.skip === 0 ? pageOf(1, 2) : pageOf(3, 4);
+        }),
+      );
+
+      await vi.waitFor(() => expect(ids()).toEqual(['1', '2']));
+      items.loadMore();
+      await vi.waitFor(() => expect(ids()).toEqual(['1', '2', '3', '4']));
+      expect(seen).toEqual([
+        { group: 'a', page: first },
+        { group: 'a', page: second },
+      ]);
+      controller.verify();
+
+      controller.clearStub(grouped);
+      items.loadMore();
+      expect(controller.expectOne(grouped).page).toEqual({ skip: 4, take: 2 });
+    });
+
+    it('fails a page from a stubError() value or function, and takes a fixed Page Result', async () => {
+      const { controller, items, ids } = mount(stub(grouped, pageOf(1, 2)));
+      await vi.waitFor(() => expect(ids()).toEqual(['1', '2']));
+
+      controller.stubError(grouped, (group, { page }) => {
+        expectTypeOf(page).toEqualTypeOf<SkipTake>();
+        return `${group} failed at ${page.skip}`;
+      });
+      items.loadMore();
+      await vi.waitFor(() => expect(items.loadMoreError()).toBe('a failed at 2'));
+
+      const down = new Error('Down');
+      controller.stubError(grouped, down);
+      items.loadMore();
+      await vi.waitFor(() => expect(items.loadMoreError()).toBe(down));
+
+      controller.stub(grouped, pageOf(3));
+      items.loadMore();
+      await vi.waitFor(() => expect(ids()).toEqual(['1', '2', '3']));
+    });
+
+    it('hands the Page to a stub function of a zero-arg query too', async () => {
+      const numbered = definePaginatedQuery({
+        firstPage: 1,
+        handler: (_args, _ctx): Promise<number[]> => Promise.resolve([]),
+        items: (result) => result,
+        nextPage: (_result, page) => page + 1,
+      });
+      TestBed.configureTestingModule({
+        providers: [provideGyroTesting(stub(numbered, (_args, { page }) => [page * 10]))],
+      });
+      @Component({ selector: 'lib-paginated-zero-arg-host', template: '' })
+      class Host {
+        readonly numbers = injectPaginatedQuery(numbered);
+      }
+      const fixture = TestBed.createComponent(Host);
+      fixture.detectChanges();
+      const { numbers } = fixture.componentInstance;
+      await vi.waitFor(() => expect(numbers.data()).toEqual([10]));
+
+      TestBed.inject(GyroTestingController).stubError(numbered, (_args, { page }) => page);
+      numbers.loadMore();
+
+      await vi.waitFor(() => expect(numbers.loadMoreError()).toBe(2));
+    });
+
+    it('rejects wrong args, Pages and Page Results at compile time', () => {
+      const { controller } = mount();
+      const call = controller.expectOne(grouped);
+
+      void (() => {
+        // @ts-expect-error args must be a string
+        controller.expectOne(grouped, 1);
+        // @ts-expect-error a Page Result must be an `ItemPage`, not the list of items
+        call.flush([item(1)]);
+        // @ts-expect-error a Page Result must be an `ItemPage`, not the list of items
+        stub(grouped, [item(1)]);
+        // @ts-expect-error a stub function must return an `ItemPage`
+        stub(grouped, (_group, { page }) => page);
+        // @ts-expect-error a Page is `{ skip, take }`
+        stub(grouped, (_group, { page }: { page: string }) => pageOf(page.length));
+        // @ts-expect-error a Page is `{ skip, take }`
+        stubError(grouped, (_group, { page }: { page: string }) => page);
+      });
     });
   });
 });
