@@ -1,5 +1,7 @@
 # Pagination
 
+**Status:** ready-for-review
+
 Growing lists loaded a page at a time from any REST paging style, plus an option that keeps the previous page on screen for numbered pages.
 
 ## Decisions
