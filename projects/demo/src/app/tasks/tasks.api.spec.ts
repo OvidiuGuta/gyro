@@ -104,6 +104,39 @@ describe('tasks.page', () => {
   });
 });
 
+describe('tasks.feed', () => {
+  it('requests 20 tasks a page by skip and take, through Angular HttpClient, until a short page', async () => {
+    TestBed.configureTestingModule({
+      providers: [provideHttpClient(), provideHttpClientTesting()],
+    });
+    const httpTesting = TestBed.inject(HttpTestingController);
+    const feed = testDefinition(tasks.feed);
+    const fullPage = { items: Array.from({ length: 20 }, () => seed[0]), total: 21 };
+    const lastPage = { items: [seed[1]], total: 21 };
+
+    const first = feed.run();
+    httpTesting.expectOne('/api/tasks?skip=0&take=20').flush(fullPage);
+    await expect(first).resolves.toEqual(fullPage);
+    expect(feed.items(fullPage)).toEqual(fullPage.items);
+    const page = { skip: 20, take: 20 };
+    expect(feed.nextPage(fullPage, { skip: 0, take: 20 })).toEqual(page);
+
+    const second = feed.run(undefined, { page });
+    httpTesting.expectOne('/api/tasks?skip=20&take=20').flush(lastPage);
+    await expect(second).resolves.toEqual(lastPage);
+    expect(feed.nextPage(lastPage, page)).toBeUndefined();
+    httpTesting.verify();
+  });
+
+  it('carries the tag of all tasks', () => {
+    TestBed.configureTestingModule({
+      providers: [provideHttpClient(), provideHttpClientTesting()],
+    });
+
+    expect(testDefinition(tasks.feed).tags()).toEqual([taskTags.all()]);
+  });
+});
+
 describe('tasks.byId', () => {
   it('requests GET /api/tasks/:id through Angular HttpClient', async () => {
     TestBed.configureTestingModule({
