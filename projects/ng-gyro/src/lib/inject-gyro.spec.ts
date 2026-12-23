@@ -942,6 +942,32 @@ describe('injectGyro().update', () => {
     gyro.update(byId, { id: '1', title: 'value' });
   });
 
+  it('accepts a literal set on a union field with no cast, by query and by Typed Tag, and rejects one outside it', () => {
+    interface Item {
+      id: string;
+      status: 'open' | 'done';
+    }
+    const itemTag = defineTag<Item>('item');
+    const byId = defineQuery({
+      handler: async (id: string): Promise<Item> => ({ id, status: 'open' }),
+      tags: [itemTag()],
+    });
+    const gyro = getGyro();
+    gyro.setQueryData(byId, '1', { id: '1', status: 'open' });
+
+    gyro.update(byId, (item) => ({ ...item, status: 'done' }));
+    expect(gyro.getQueryData(byId, '1')?.status).toBe('done');
+    gyro.update(itemTag(), (item) => ({ ...item, status: 'open' }));
+    expect(gyro.getQueryData(byId, '1')?.status).toBe('open');
+
+    void (() => {
+      // @ts-expect-error rejects a value the field cannot hold
+      gyro.update(byId, (item) => ({ ...item, status: 'gone' }));
+      // @ts-expect-error by tag too
+      gyro.update(itemTag(), (item) => ({ ...item, status: 'gone' }));
+    });
+  });
+
   it('changes every cached entry of the query at once, by its args and with no request, and no other query', async () => {
     interface Joined {
       task: Task;

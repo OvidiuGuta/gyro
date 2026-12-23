@@ -353,6 +353,59 @@ describe('ng-gyro/testing seam integration', () => {
   });
 });
 
+describe('optimistic mutations with provideGyroTesting and GyroTestingController', () => {
+  it("shows a mutation's optimistic data while its call is pending, then flushed or failed with its refetch", async () => {
+    const itemTag = defineTag<Item, [id: string]>((id) => `seam-optimistic-item:${id}`);
+    const byId = defineQuery({
+      handler: (_id: string): Promise<Item> =>
+        Promise.reject(new Error('real handler must not run')),
+      tags: (id) => [itemTag(id)],
+    });
+    const rename = defineMutation({
+      handler: (_args: Item): Promise<Item> =>
+        Promise.reject(new Error('real handler must not run')),
+      optimistic: ({ id, name }, ctx) => ctx.update(itemTag(id), (item) => ({ ...item, name })),
+    });
+
+    TestBed.configureTestingModule({ providers: [provideGyroTesting()] });
+    const controller = TestBed.inject(GyroTestingController);
+
+    @Component({ selector: 'lib-seam-optimistic-host', template: '{{ item.data()?.name }}' })
+    class Host {
+      readonly item = injectQuery(byId, () => '1');
+      readonly rename = injectMutation(rename);
+    }
+
+    const fixture = TestBed.createComponent(Host);
+    fixture.detectChanges();
+    const { rename: ref } = fixture.componentInstance;
+    const shown = () => {
+      fixture.detectChanges();
+      return (fixture.nativeElement as HTMLElement).textContent;
+    };
+    controller.expectOne(byId, '1').flush({ id: '1', name: 'Alpha' });
+    await vi.waitFor(() => expect(shown()).toBe('Alpha'));
+
+    ref.mutate({ id: '1', name: 'Beta' });
+    expect(shown()).toBe('Beta');
+    controller.expectNone(byId);
+    const failure = new Error('Down');
+    controller.expectOne(rename, { id: '1', name: 'Beta' }).error(failure);
+    await vi.waitFor(() => expect(ref.error()).toBe(failure));
+    expect(shown()).toBe('Alpha');
+    controller.expectOne(byId, '1').flush({ id: '1', name: 'Alpha v2' });
+    await vi.waitFor(() => expect(shown()).toBe('Alpha v2'));
+
+    ref.mutate({ id: '1', name: 'Gamma' });
+    controller.expectOne(rename).flush({ id: '1', name: 'Gamma' });
+    await vi.waitFor(() => expect(ref.status()).toBe('success'));
+    expect(shown()).toBe('Gamma');
+    controller.expectOne(byId, '1').flush({ id: '1', name: 'Gamma v2' });
+    await vi.waitFor(() => expect(shown()).toBe('Gamma v2'));
+    controller.verify();
+  });
+});
+
 describe('polling with provideGyroTesting and GyroTestingController under fake timers', () => {
   beforeEach(() => {
     vi.useFakeTimers();

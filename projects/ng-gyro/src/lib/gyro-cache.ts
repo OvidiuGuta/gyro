@@ -18,14 +18,16 @@ export interface GyroCache {
    */
   update<TArgs, TData>(
     def: QueryDefinition<TArgs, TData>,
-    fn: (data: NoInfer<TData>, args: NoInfer<TArgs>) => NoInfer<TData>,
+    // Around the whole function: this resolves `TData` before `fn`'s body is checked. With `NoInfer`
+    // on its parts, `{ ...task, status: 'done' }` would widen to `string` and be rejected.
+    fn: NoInfer<(data: TData, args: TArgs) => TData>,
   ): void;
   /**
    * Runs `fn` with the data of every cached entry carrying the Typed Tag `tag`, whatever its query,
    * on the same terms as for a query definition. Skips an entry whose query carries it as
    * `invalidationOnly`.
    */
-  update<TData>(tag: TypedTag<TData>, fn: (data: NoInfer<TData>) => NoInfer<TData>): void;
+  update<TData>(tag: TypedTag<TData>, fn: NoInfer<(data: TData) => TData>): void;
   /**
    * The server data of a zero-arg query, or `undefined` when it is not cached. Never fetches or
    * creates an entry, and is not reactive: use `injectQuery` to follow a query.
