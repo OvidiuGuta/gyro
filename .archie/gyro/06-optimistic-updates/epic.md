@@ -1,5 +1,7 @@
 # Optimistic updates
 
+**Status:** ready-for-review
+
 One way to change cached data, `update(queryOrTag, fn)`, shared by mutations, channels and `injectGyro()`. A mutation's updates show immediately, roll back on failure, and are always confirmed by a refetch.
 
 ## Decisions
