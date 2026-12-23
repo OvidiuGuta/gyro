@@ -44,9 +44,9 @@ We built a throwaway, framework-free TypeScript spike on branch `proto/sync-mode
    - When an optimistic mutation fails, removing its pending updates automatically reveals the latest `serverData` — preventing stale pre-mutation snapshots from clobbering newer server truth delivered by overlapping refetches or SSE invalidations. Removing them is the whole rollback: there is no manual `rollback` hook, since it would have nothing left to undo and could only overwrite newer server data (amended while scoping Epic 6, 2026-12-23).
    - The spike kept a list of layers and a `serverVersion` on each entry. One engine-wide list replaced the layers because it is less code and covers entries created while a mutation is pending; `serverVersion` was dropped because nothing needs to compare it (amended while designing Epic 6, 2026-12-23).
 
-4. **Subscriber-Depth-Tracked Sequential Cursor-Chain Pagination:**
-   - Cursor-paginated queries track the active loaded page depth per subscriber (`Map<subscriberId, pageCount>`).
-   - On tag invalidation, the engine revalidates pages `1..maxSubscribedDepth` sequentially from the initial cursor so shifted page boundaries produce zero duplicate items and zero dropped items, while unsubscribed tail pages trigger zero refetches.
+4. **Sequential Page Revalidation:**
+   - A paginated list is one cache entry that owns its loaded depth (ADR-0011). The spike tracked depth per subscriber (`Map<subscriberId, pageCount>`); that part is superseded (Epic 7, 2026-12-23).
+   - On tag invalidation, the engine revalidates the loaded pages sequentially from the first one so shifted page boundaries produce zero duplicate items and zero dropped items.
    - Optional `getItemId` deduplication guards against server-side drift between sequential page requests.
 
 ---
@@ -61,5 +61,5 @@ We built a throwaway, framework-free TypeScript spike on branch `proto/sync-mode
 ### Trade-offs & Follow-Up Obligations
 - **Tag design discipline for filtered views:** Avoiding over-invalidation requires authors to choose fine-grained parameterized tags for filtered lists and invalidate both source and destination filter tags on attribute-changing mutations.
 - **Optimistic multi-list patching ergonomics (Epic 6):** Patching multiple filtered list caches by hand is verbose, so `update` changes every cached entry of a query definition or Typed Tag in one call (ADR-0009).
-- **O(N) sequential revalidation cost for deep feeds (Epic 7):** Sequential cursor-chain revalidation scales linearly with loaded page depth (`N` HTTP requests). Epic 7 should support configurable revalidation bounds or direct-patch escape hatches for very deep infinite lists.
+- **O(N) sequential revalidation cost for deep feeds (Epic 7):** Sequential cursor-chain revalidation scales linearly with loaded page depth (`N` HTTP requests). Epic 7 ships without a bound, since `update` lets a channel push change a deep list with no refetch and a bound can be added later (settled while scoping Epic 7, 2026-12-23).
 - **Throwaway spike isolation:** All spike code, Vite/Playwright spike tooling, and the interactive playground remain preserved on branch `proto/sync-model-spike`; `main` receives only this ADR, the verdict, `CONTEXT.md`, and planning records so `02-workspace` starts clean.
