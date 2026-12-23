@@ -88,13 +88,14 @@ export interface CacheableDefinition<TArgs, TData> {
 export interface PaginatedQueryRef<TItem, TResult> extends QueryRef<TItem[]> {
   /** Whether there is a next page to load. False until the first page has loaded. */
   readonly hasMore: Signal<boolean>;
-  /** True from a `loadMore()` call until that page settles. */
+  /** True from a `loadMore()` call until that page settles, while it waits for a refresh too. */
   readonly isLoadingMore: Signal<boolean>;
   /** The last Page Result as the server sent it, for what it holds beside the items, such as a total. */
   readonly lastResult: Signal<TResult | undefined>;
   /**
-   * Loads the next page onto the end of the list. Does nothing when there is none or while a
-   * request for the list is running, so a scroll trigger can call it freely.
+   * Loads the next page onto the end of the list, once the running refresh ends if there is one.
+   * Does nothing when there is none or while one is already loading or waiting, so a scroll trigger
+   * can call it freely.
    */
   loadMore(): void;
 }

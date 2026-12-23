@@ -189,8 +189,9 @@ export class QueryEngine {
 
   /**
    * Subscribes to the entry with an optional per-subscriber `pollIntervalMs` override.
-   * Fetches unless it already holds fresh data or a fetch is running, so concurrent subscribers
-   * share one request. Never fetches on the server platform.
+   * Fetches unless it already holds fresh data or a refresh is running, so concurrent subscribers
+   * share one request. A next page is no refresh, so one that is running gets a Trailing Refetch.
+   * Never fetches on the server platform.
    */
   subscribe(
     entry: CacheEntry<unknown>,
@@ -211,12 +212,12 @@ export class QueryEngine {
           this.connectChannels();
         }
       }
-      if (this.isServer || entry.isFetching()) return;
+      if (this.isServer || (entry.isFetching() && !entry.loadsNextPage)) return;
       if (entry.status() === 'success' && !entry.stale) {
         this.schedulePoll(entry);
         return;
       }
-      void this.fetch(entry);
+      this.invalidateEntry(entry);
     });
   }
 
@@ -240,13 +241,16 @@ export class QueryEngine {
   }
 
   /**
-   * Loads the next page of a paginated entry. Does nothing when there is none, which is always so on
-   * the server platform, or while a request for the entry is running.
+   * Loads the next page of a paginated entry, once the running refresh ends if there is one. Does
+   * nothing when there is none, which is always so on the server platform, or while a next page is
+   * already loading or waiting.
    */
   loadMore(entry: CacheEntry<unknown>): void {
     // Untracked: loading reads and writes entry signals, and must not leak into a caller's reactive context.
     untracked(() => {
-      if (entry.hasMore() && !entry.isFetching()) void this.fetch(entry, true);
+      if (!entry.hasMore() || entry.isLoadingMore()) return;
+      entry.isLoadingMore.set(true);
+      if (!entry.isFetching()) void this.fetch(entry);
     });
   }
 
@@ -442,7 +446,6 @@ export class QueryEngine {
             controllers.push(entry.controller);
             entry.controller = undefined;
           }
-          entry.pendingRefetch = false;
           entry.subscribers.clear();
           entry.evicted.set(true);
         }
@@ -460,8 +463,8 @@ export class QueryEngine {
   /**
    * Releases one subscription taken by `subscribe`. If other subscribers remain, immediately
    * recalculates the entry's shortest poll interval; the last one leaving stops polling and idles
-   * the entry, as `release` does. A running fetch carries on either way: an evicted entry is out
-   * of every lookup, so its late result lands where nothing reads it.
+   * the entry, as `release` does, and drops a next page still waiting. A running fetch carries on
+   * either way, until its entry is evicted.
    */
   unsubscribe(entry: CacheEntry<unknown>, subscriber: object): void {
     // Untracked: rescheduling reads entry signals and must not leak into a caller's reactive context.
@@ -471,6 +474,7 @@ export class QueryEngine {
       if (entry.subscribers.size === 0) {
         this.pollingEntries.delete(entry);
         clearTimeout(entry.pollTimer);
+        if (!entry.loadsNextPage) entry.isLoadingMore.set(false);
       } else {
         this.schedulePoll(entry);
       }
@@ -535,39 +539,36 @@ export class QueryEngine {
   }
 
   /**
-   * Runs one request for the entry and never rejects: a refresh or, when `more`, the next page of a
-   * paginated list, which leaves staleness and the poll countdown alone. If the entry was evicted
-   * before settlement, the result or error is discarded completely. Otherwise the settlement lands
-   * in the entry, whatever subscribers moved on to meanwhile. If a `pendingRefetch` was queued
-   * mid-fetch, settlement refreshes when subscribers remain, or marks the entry `stale` otherwise.
+   * Runs one load for the entry and never rejects: the next page of a paginated list if one is
+   * waiting, which leaves staleness and the poll countdown alone, otherwise a refresh. If the entry
+   * was evicted before settlement, the result or error is discarded completely. Otherwise the
+   * settlement lands in the entry, whatever subscribers moved on to meanwhile, and what was queued
+   * mid-fetch follows: a waiting next page first, then the `pendingRefetch`, whose refresh covers that
+   * page too. With no subscribers left, a `pendingRefetch` marks the entry `stale` instead.
    */
-  private async fetch(entry: CacheEntry<unknown>, more = false) {
+  private async fetch(entry: CacheEntry<unknown>) {
     clearTimeout(entry.pollTimer);
-    if (!more) entry.stale = false;
-    entry.isLoadingMore.set(more);
+    const more = (entry.loadsNextPage = entry.isLoadingMore());
+    if (!more) entry.stale = entry.pendingRefetch = false;
     entry.isFetching.set(true);
     const controller = new AbortController();
     entry.controller = controller;
-    const load = entry.prepareLoad(more);
     try {
-      const result = await entry.run({ signal: controller.signal, page: load.page });
+      const data = await entry.load(controller.signal);
       if (entry.evicted()) return;
-      entry.land(result, load);
+      entry.land(data);
     } catch (error) {
       if (entry.evicted()) return;
-      entry.fail(error, load);
+      entry.fail(error);
     }
     entry.controller = undefined;
-    entry.isLoadingMore.set(false);
     if (!more) entry.lastSettledAt = Date.now();
-    if (entry.pendingRefetch) {
-      entry.pendingRefetch = false;
-      if (entry.subscribers.size > 0) {
-        void this.fetch(entry);
-        return;
-      }
-      entry.stale = true;
+    if (more || !entry.hasMore()) entry.isLoadingMore.set(false);
+    if (entry.subscribers.size > 0 && (entry.isLoadingMore() || entry.pendingRefetch)) {
+      void this.fetch(entry);
+      return;
     }
+    if (entry.pendingRefetch) entry.stale = true;
     entry.isFetching.set(false);
     this.schedulePoll(entry);
   }

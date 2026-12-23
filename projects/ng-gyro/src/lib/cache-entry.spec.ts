@@ -427,14 +427,14 @@ function createPagedEntry(results: Record<number, string[]>, itemId?: (item: unk
       itemId,
     },
   );
-  /** Loads as the engine does, with `during` run before the result lands. */
+  /** Loads the next page or refreshes, as the engine does, with `during` run before the result lands. */
   const load = async (more: boolean, during?: () => void) => {
     entry.isFetching.set(true);
-    const planned = entry.prepareLoad(more);
-    const { page } = planned;
-    const result = await entry.run({ signal: new AbortController().signal, page });
+    entry.loadsNextPage = more;
+    const data = await entry.load(new AbortController().signal);
     during?.();
-    entry.land(result, planned);
+    // Safe: it lists the items of `results`, which are strings.
+    entry.land(data as string[]);
     entry.isFetching.set(false);
   };
   const update = (fn: (data: string[]) => string[]) =>
@@ -453,7 +453,7 @@ describe('CacheEntry of a paginated query', () => {
 
     await load(true);
     expect(entry.serverData()).toEqual(['a', 'b', 'c']);
-    expect(entry.paging()).toEqual({ nextPage: undefined, lastResult: ['c'] });
+    expect(entry.paging()).toEqual({ pageCount: 2, nextPage: undefined, lastResult: ['c'] });
     expect(entry.hasMore()).toBe(false);
     expect(asked).toEqual([1, 2]);
   });
@@ -478,6 +478,73 @@ describe('CacheEntry of a paginated query', () => {
     await load(true, () => update((data) => data.map((item) => `${item}!`)));
 
     expect(entry.serverData()).toEqual(['a!', 'b!', 'c!', 'd!']);
+  });
+
+  it('refreshes as many pages as the list has, in order, and changes nothing before it lands', async () => {
+    const results: Record<number, string[]> = { 1: ['a', 'b'], 2: ['c', 'd'], 3: ['e', 'f'] };
+    const { entry, asked, load } = createPagedEntry(results);
+    await load(false);
+    await load(true);
+    const before = entry.paging();
+    results[1] = ['new', 'a'];
+    results[2] = ['b', 'c'];
+
+    await load(false, () => {
+      expect(entry.serverData()).toEqual(['a', 'b', 'c', 'd']);
+      expect(entry.paging()).toBe(before);
+    });
+
+    expect(entry.serverData()).toEqual(['new', 'a', 'b', 'c']);
+    expect(entry.paging()).toEqual({ pageCount: 2, nextPage: 3, lastResult: ['b', 'c'] });
+    expect(asked).toEqual([1, 2, 1, 2]);
+  });
+
+  it('ends a refresh where the list now ends, and has fewer pages from then on', async () => {
+    const results: Record<number, string[]> = { 1: ['a', 'b'], 2: ['c', 'd'] };
+    const { entry, asked, load } = createPagedEntry(results);
+    await load(false);
+    await load(true);
+    results[1] = ['a'];
+
+    await load(false);
+
+    expect(entry.serverData()).toEqual(['a']);
+    expect(entry.paging()).toEqual({ pageCount: 1, nextPage: undefined, lastResult: ['a'] });
+    expect(asked).toEqual([1, 2, 1]);
+  });
+
+  it('asks for no further page of a refresh once it is evicted', async () => {
+    const { entry, asked, load } = createPagedEntry({ 1: ['a', 'b'], 2: ['c', 'd'] });
+    await load(false);
+    await load(true);
+
+    const refresh = load(false);
+    entry.evicted.set(true);
+    await refresh;
+
+    expect(asked).toEqual([1, 2, 1]);
+  });
+
+  it('drops an item that a refresh brings on two pages, keeping the first', async () => {
+    const results: Record<number, string[]> = { 1: ['a1', 'b1'], 2: ['c1', 'd1'] };
+    const { entry, load } = createPagedEntry(results, (item) => String(item)[0]);
+    await load(false);
+    await load(true);
+    results[2] = ['b2', 'c2'];
+
+    await load(false);
+
+    expect(entry.serverData()).toEqual(['a1', 'b1', 'c2']);
+  });
+
+  it('applies an update made during a refresh once to the refreshed list', async () => {
+    const { entry, load, update } = createPagedEntry({ 1: ['a', 'b'], 2: ['c', 'd'] });
+    await load(false);
+    await load(true);
+
+    await load(false, () => update((data) => ['new', ...data]));
+
+    expect(entry.serverData()).toEqual(['new', 'a', 'b', 'c', 'd']);
   });
 
   it('keeps where the list stands when an update changes its items', async () => {

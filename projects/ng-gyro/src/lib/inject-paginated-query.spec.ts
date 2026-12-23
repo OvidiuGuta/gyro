@@ -12,6 +12,7 @@ import {
   queuedPaginatedQuery,
   settled,
 } from './spec-helpers';
+import { defineTag } from './tag';
 
 const snapshot = <TItem, TResult>(ref: PaginatedQueryRef<TItem, TResult>) => ({
   data: ref.data(),
@@ -405,5 +406,448 @@ describe('injectPaginatedQuery', () => {
     TestBed.tick();
 
     expect(runs).toHaveBeenCalledTimes(1);
+  });
+});
+
+/** The two items of page `number`, as the server had them at `version`. */
+const pageOf = (number: number, version = '') => [`${number}a${version}`, `${number}b${version}`];
+/** The items of pages 1 to `count`. */
+const pagesUpTo = (count: number, version?: string) =>
+  Array.from({ length: count }, (_value, index) => pageOf(index + 1, version)).flat();
+/** The skip of each request of a refresh of `count` pages. */
+const skipsUpTo = (count: number) => Array.from({ length: count }, (_value, index) => index * 2);
+const letters = defineTag<string[]>('letters');
+
+/**
+ * Mounts a queued paginated query with `count` full pages loaded. `answer` settles the oldest
+ * request not yet answered, and `skips` gives what was asked for after those `count` pages.
+ */
+async function mountPages(
+  count: number,
+  options?: Parameters<typeof queuedPaginatedQuery>[0],
+  settle: () => Promise<unknown> = settled,
+) {
+  const queued = queuedPaginatedQuery({ tags: [letters()], ...options });
+  const mounted = mountPaginated(queued.query, undefined);
+  let answered = 0;
+  const answer = async (result: readonly string[] | Error) => {
+    const call = queued.calls[answered++];
+    if (result instanceof Error) call.reject(result);
+    else call.resolve({ items: result });
+    await settle();
+  };
+  const answerPages = async (last: number, version?: string) => {
+    for (let number = 1; number <= last; number++) await answer(pageOf(number, version));
+  };
+  await answer(pageOf(1));
+  for (let number = 2; number <= count; number++) {
+    mounted.ref.loadMore();
+    await answer(pageOf(number));
+  }
+  const skips = () => queued.pages.slice(count).map(({ skip }) => skip);
+  return { ...queued, ...mounted, answer, answerPages, skips };
+}
+
+describe('injectPaginatedQuery refreshing', () => {
+  it('requests every loaded page in order, one at a time, and changes the whole list once at the end', async () => {
+    const { ref, answer, skips } = await mountPages(3);
+    const shown = [ref.data(), ref.lastResult()];
+
+    getGyro().invalidate(letters());
+    for (const number of [1, 2]) {
+      expect(skips()).toEqual(skipsUpTo(number));
+      await answer(pageOf(number, '*'));
+      expect([ref.data(), ref.lastResult()]).toEqual(shown);
+      expect(ref.data()).toBe(shown[0]);
+      expect(snapshot(ref)).toEqual({ ...showing(...pagesUpTo(3)), isFetching: true });
+    }
+    await answer(pageOf(3, '*'));
+
+    expect(snapshot(ref)).toEqual(showing(...pagesUpTo(3, '*')));
+    expect(ref.lastResult()).toEqual({ items: pageOf(3, '*') });
+    expect(skips()).toEqual([0, 2, 4]);
+  });
+
+  it('works each next Page out from the new result before it', async () => {
+    let version = 'old';
+    const asked: (string | undefined)[] = [];
+    const query = definePaginatedQuery({
+      firstPage: undefined as string | undefined,
+      handler: async (_args: unknown, { page }) => {
+        asked.push(page);
+        return { items: [page ?? 'first'], next: `after ${page ?? version}` };
+      },
+      items: ({ items }) => items,
+      nextPage: ({ next }) => next,
+    });
+    const { ref } = mountPaginated(query, undefined);
+    await settled();
+    ref.loadMore();
+    await settled();
+    version = 'new';
+
+    ref.invalidate();
+    await settled();
+    ref.loadMore();
+    await settled();
+
+    expect(asked).toEqual([undefined, 'after old', undefined, 'after new', 'after after new']);
+  });
+
+  it('repeats and misses no item after an insert or a delete on the server', async () => {
+    let server = ['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h'];
+    const query = definePaginatedQuery({
+      firstPage: 0,
+      handler: async (_args: unknown, { page }) => server.slice(page, page + 2),
+      items: (result) => result,
+      nextPage: (result, skip) => (result.length < 2 ? undefined : skip + 2),
+    });
+    const { ref } = mountPaginated(query, undefined);
+    await settled();
+    for (let more = 0; more < 2; more++) {
+      ref.loadMore();
+      await settled();
+    }
+
+    server = ['new', ...server];
+    ref.invalidate();
+    await settled();
+    expect(ref.data()).toEqual(['new', 'a', 'b', 'c', 'd', 'e']);
+
+    server = server.filter((item) => item !== 'b');
+    ref.invalidate();
+    await settled();
+    expect(ref.data()).toEqual(['new', 'a', 'c', 'd', 'e', 'f']);
+  });
+
+  it.each([1, 2, 3])(
+    'keeps the whole old list and shows the error when page %i fails, then recovers all of it',
+    async (failing) => {
+      const { ref, answer, answerPages, skips } = await mountPages(3);
+      const shown = ref.data();
+      const failure = new Error('Server error');
+
+      ref.invalidate();
+      await answerPages(failing - 1, '*');
+      await answer(failure);
+
+      expect(ref.data()).toBe(shown);
+      expect(ref.lastResult()).toEqual({ items: pageOf(3) });
+      expect(snapshot(ref)).toEqual({
+        ...showing(...pagesUpTo(3)),
+        error: failure,
+        status: 'error',
+      });
+      expect(skips()).toEqual(skipsUpTo(failing));
+
+      ref.invalidate();
+      await answerPages(3, '*');
+      expect(snapshot(ref)).toEqual(showing(...pagesUpTo(3, '*')));
+      expect(skips()).toEqual([...skipsUpTo(failing), 0, 2, 4]);
+    },
+  );
+
+  it('stops at the new end of a list that became shorter, and asks for no more pages than that after', async () => {
+    const { ref, answer, skips } = await mountPages(3);
+
+    ref.invalidate();
+    await answer(pageOf(1, '*'));
+    await answer(['last']);
+
+    expect(snapshot(ref)).toEqual({ ...showing('1a*', '1b*', 'last'), hasMore: false });
+    expect(skips()).toEqual([0, 2]);
+
+    ref.invalidate();
+    await answer(pageOf(1));
+    await answer(pageOf(2));
+    // It has grown again since, so there is more to load.
+    expect(snapshot(ref)).toEqual(showing(...pagesUpTo(2)));
+    expect(skips()).toEqual([0, 2, 0, 2]);
+  });
+
+  it.each(['succeeds', 'fails'])(
+    'makes a loadMore() during a refresh wait, and loads the page once the refresh %s',
+    async (outcome) => {
+      const { ref, answer, answerPages, skips } = await mountPages(2);
+      const failure = new Error('Server error');
+      ref.invalidate();
+
+      ref.loadMore();
+      expect(ref.isLoadingMore()).toBe(true);
+      await answer(pageOf(1, '*'));
+      ref.loadMore();
+      expect(skips()).toEqual([0, 2]);
+      expect(ref.isLoadingMore()).toBe(true);
+      await answer(outcome === 'fails' ? failure : pageOf(2, '*'));
+
+      const after =
+        outcome === 'fails'
+          ? { ...showing(...pagesUpTo(2)), error: failure, status: 'error' }
+          : showing(...pagesUpTo(2, '*'));
+      expect(snapshot(ref)).toEqual({ ...after, isFetching: true, isLoadingMore: true });
+      expect(skips()).toEqual([0, 2, 4]);
+      await answer(pageOf(3, '*'));
+      expect(snapshot(ref)).toEqual({ ...after, data: [...after.data, ...pageOf(3, '*')] });
+      expect(skips()).toHaveLength(3);
+
+      // The new page counts as loaded.
+      ref.invalidate();
+      await answerPages(3);
+      expect(snapshot(ref)).toEqual(showing(...pagesUpTo(3)));
+      expect(skips()).toEqual([0, 2, 4, 0, 2, 4]);
+    },
+  );
+
+  it('drops a waiting next page when the refresh finds the end of the list', async () => {
+    const { ref, answer, skips } = await mountPages(2);
+    ref.invalidate();
+    ref.loadMore();
+
+    await answer(['last']);
+
+    expect(snapshot(ref)).toEqual({ ...showing('last'), hasMore: false });
+    expect(skips()).toEqual([0]);
+  });
+
+  it('lands a next page that was invalidated while it loaded, then refreshes every page once, the new one included', async () => {
+    const { ref, answer, answerPages, skips } = await mountPages(2);
+    ref.loadMore();
+    getGyro().invalidate(letters());
+    getGyro().invalidate(letters());
+    expect(skips()).toEqual([4]);
+
+    await answer(pageOf(3));
+    expect(snapshot(ref)).toEqual({ ...showing(...pagesUpTo(3)), isFetching: true });
+    await answerPages(3, '*');
+
+    expect(snapshot(ref)).toEqual(showing(...pagesUpTo(3, '*')));
+    expect(skips()).toEqual([4, 0, 2, 4]);
+  });
+
+  it('still refreshes the loaded pages when the next page that was invalidated fails', async () => {
+    TestBed.configureTestingModule({
+      providers: [{ provide: ErrorHandler, useValue: { handleError: vi.fn() } }],
+    });
+    const { ref, answer, answerPages, skips } = await mountPages(2);
+    ref.loadMore();
+    ref.invalidate();
+
+    await answer(new Error('Server error'));
+    await answerPages(2, '*');
+
+    expect(snapshot(ref)).toEqual(showing(...pagesUpTo(2, '*')));
+    expect(skips()).toEqual([4, 0, 2]);
+  });
+
+  it.each(['loadMore() first', 'the invalidation first'])(
+    'loads the next page before the Trailing Refetch, which then covers it, with %s',
+    async (order) => {
+      const { ref, answer, answerPages, skips } = await mountPages(2);
+      ref.invalidate();
+      const both = [() => ref.loadMore(), () => ref.invalidate()];
+      for (const run of order === 'loadMore() first' ? both : both.reverse()) run();
+
+      await answerPages(2, '*');
+      expect(skips()).toEqual([0, 2, 4]);
+      await answer(pageOf(3, '*'));
+      expect(snapshot(ref)).toEqual({ ...showing(...pagesUpTo(3, '*')), isFetching: true });
+      await answerPages(3, '!');
+
+      expect(snapshot(ref)).toEqual(showing(...pagesUpTo(3, '!')));
+      expect(skips()).toEqual([0, 2, 4, 0, 2, 4]);
+    },
+  );
+
+  it('marks a list nobody shows stale with no request, then shows it at once on return and refreshes every page', async () => {
+    const { query, fixture, answerPages, skips } = await mountPages(3);
+    fixture.destroy();
+    getGyro().invalidate(letters());
+    await settled();
+    expect(skips()).toEqual([]);
+
+    const { ref } = mountPaginated(query, undefined);
+    expect(snapshot(ref)).toEqual({ ...showing(...pagesUpTo(3)), isFetching: true });
+    await answerPages(3, '*');
+
+    expect(snapshot(ref)).toEqual(showing(...pagesUpTo(3, '*')));
+    expect(skips()).toEqual([0, 2, 4]);
+  });
+
+  it('finishes a refresh the last component left, and drops the next page waiting for it', async () => {
+    const { query, fixture, ref: left, answerPages, skips } = await mountPages(2);
+    left.invalidate();
+    left.loadMore();
+    fixture.destroy();
+    // Back before the refresh is done: what was waiting stays dropped.
+    const { ref } = mountPaginated(query, undefined);
+    expect(ref.isLoadingMore()).toBe(false);
+
+    await answerPages(2, '*');
+
+    expect(snapshot(ref)).toEqual(showing(...pagesUpTo(2, '*')));
+    expect(skips()).toEqual([0, 2]);
+  });
+
+  it('keeps a next page waiting while another component still shows the list', async () => {
+    const { query, fixture, ref: left, answerPages, skips } = await mountPages(2);
+    const { ref } = mountPaginated(query, undefined);
+    left.invalidate();
+    left.loadMore();
+    fixture.destroy();
+
+    await answerPages(2, '*');
+
+    expect(ref.isLoadingMore()).toBe(true);
+    expect(skips()).toEqual([0, 2, 4]);
+  });
+
+  it('lands a next page the last component left, and leaves the list stale if it was invalidated meanwhile', async () => {
+    const { query, fixture, ref: left, answer, skips } = await mountPages(1);
+    left.loadMore();
+    fixture.destroy();
+    getGyro().invalidate(letters());
+    await answer(pageOf(2));
+    expect(skips()).toEqual([2]);
+
+    const { ref } = mountPaginated(query, undefined);
+
+    expect(snapshot(ref)).toEqual({ ...showing(...pagesUpTo(2)), isFetching: true });
+    expect(skips()).toEqual([2, 0]);
+  });
+
+  it('refreshes a list in error that is reopened while a next page loads, once that page is in', async () => {
+    const { query, fixture, ref: left, answer, answerPages, skips } = await mountPages(2);
+    left.invalidate();
+    await answer(new Error('Server error'));
+    left.loadMore();
+    fixture.destroy();
+
+    const { ref } = mountPaginated(query, undefined);
+    expect(ref.isLoadingMore()).toBe(true);
+    expect(skips()).toEqual([0, 4]);
+    await answer(pageOf(3));
+    await answerPages(3, '*');
+
+    expect(snapshot(ref)).toEqual(showing(...pagesUpTo(3, '*')));
+    expect(skips()).toEqual([0, 4, 0, 2, 4]);
+  });
+
+  it('adds no refresh for a component that joins while a refresh, or the next page of a fresh list, is running', async () => {
+    const { query, ref, answer, answerPages, skips } = await mountPages(2);
+    ref.invalidate();
+    mountPaginated(query, undefined);
+    await answerPages(2, '*');
+    ref.loadMore();
+    mountPaginated(query, undefined);
+    await answer(pageOf(3, '*'));
+
+    expect(snapshot(ref)).toEqual(showing(...pagesUpTo(3, '*')));
+    expect(skips()).toEqual([0, 2, 4]);
+  });
+
+  it('sends no further page request once the list is evicted mid-refresh', async () => {
+    TestBed.configureTestingModule({ providers: [provideGyro({ maxIdleEntries: 0 })] });
+    const { fixture, ref, answer, skips } = await mountPages(3);
+    ref.invalidate();
+    ref.loadMore();
+    fixture.destroy();
+
+    await answer(pageOf(1, '*'));
+
+    expect(skips()).toEqual([0]);
+  });
+
+  it('sends no further page request once reset() ran mid-refresh', async () => {
+    const { ref, answer, signals, skips } = await mountPages(3);
+    ref.invalidate();
+    ref.loadMore();
+    await answer(pageOf(1, '*'));
+
+    getGyro().reset();
+    expect(signals.at(-1)?.aborted).toBe(true);
+    await answer(pageOf(2, '*'));
+
+    expect(skips()).toEqual([0, 2]);
+    expect(snapshot(ref)).toEqual({
+      ...showing(),
+      data: undefined,
+      status: 'idle',
+      hasMore: false,
+    });
+  });
+
+  it('applies each update made mid-refresh exactly once, over the refreshed pages and the next page after them', async () => {
+    const { ref, answer, skips } = await mountPages(2);
+    const add = (item: string) => getGyro().update(letters(), (items) => [item, ...items]);
+    ref.invalidate();
+    ref.loadMore();
+    add('x');
+    await answer(pageOf(1, '*'));
+    add('y');
+    expect(ref.data()).toEqual(['y', 'x', ...pagesUpTo(2)]);
+
+    await answer(pageOf(2, '*'));
+    expect(ref.data()).toEqual(['y', 'x', ...pagesUpTo(2, '*')]);
+    add('z');
+    await answer(pageOf(3, '*'));
+
+    expect(ref.data()).toEqual(['z', 'y', 'x', ...pagesUpTo(3, '*')]);
+    expect(skips()).toEqual([0, 2, 4]);
+  });
+});
+
+describe('injectPaginatedQuery polling', () => {
+  const settle = () => vi.advanceTimersByTimeAsync(0);
+  beforeEach(() => vi.useFakeTimers());
+  afterEach(() => vi.useRealTimers());
+
+  it('refreshes every loaded page, then counts a full interval from the last one', async () => {
+    const { ref, answerPages, skips } = await mountPages(3, { pollIntervalMs: 1000 }, settle);
+
+    await vi.advanceTimersByTimeAsync(1000);
+    await answerPages(3, '*');
+    expect(snapshot(ref)).toEqual(showing(...pagesUpTo(3, '*')));
+    expect(skips()).toEqual([0, 2, 4]);
+
+    await vi.advanceTimersByTimeAsync(999);
+    expect(skips()).toHaveLength(3);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(skips()).toEqual([0, 2, 4, 0]);
+  });
+
+  it('runs a poll that comes due while a next page loads right after it, covering that page', async () => {
+    const { ref, answer, answerPages, skips } = await mountPages(
+      2,
+      { pollIntervalMs: 1000 },
+      settle,
+    );
+    ref.loadMore();
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(skips()).toEqual([4]);
+
+    await answer(pageOf(3));
+    await answerPages(3, '*');
+
+    expect(snapshot(ref)).toEqual(showing(...pagesUpTo(3, '*')));
+    expect(skips()).toEqual([4, 0, 2, 4]);
+  });
+
+  it('counts from the refresh, not from the next page that waited for it', async () => {
+    const { ref, answer, answerPages, skips } = await mountPages(
+      1,
+      { pollIntervalMs: 1000 },
+      settle,
+    );
+    ref.invalidate();
+    ref.loadMore();
+    await answerPages(1, '*');
+    await vi.advanceTimersByTimeAsync(600);
+    await answer(pageOf(2, '*'));
+
+    await vi.advanceTimersByTimeAsync(399);
+    expect(skips()).toEqual([0, 2]);
+    await vi.advanceTimersByTimeAsync(1);
+
+    expect(skips()).toEqual([0, 2, 0]);
   });
 });

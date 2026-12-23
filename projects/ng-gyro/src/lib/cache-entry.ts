@@ -20,19 +20,11 @@ export type CacheUpdate = EntryUpdate & {
 
 /** Where a paginated list stands. It comes from server results only, so a Cache Update never changes it. */
 interface Paging {
+  /** How many pages the list is made of, which is how many a refresh asks for. */
+  readonly pageCount: number;
   /** The Page to load next, or `undefined` or `null` once the list has ended. */
   readonly nextPage: unknown;
   readonly lastResult: unknown;
-}
-
-/** One request for an entry's data. */
-interface Load {
-  /** Whether it is for the next page of a paginated list, and not for the data afresh. */
-  readonly more: boolean;
-  /** The Page to ask for, on a paginated query. */
-  readonly page: unknown;
-  /** The items a paginated query's result goes after: the server's list as this load started. */
-  readonly list: readonly unknown[];
 }
 
 /**
@@ -51,19 +43,21 @@ export class CacheEntry<TData> {
   });
   readonly error = signal<unknown>(undefined);
   readonly status = signal<QueryStatus>('pending');
-  /** True while a request runs, for a next page too. */
+  /** True while a load runs: a refresh, or a next page. */
   readonly isFetching = signal(false);
   /** Where a paginated query's list stands, `undefined` until its first page has loaded. */
   readonly paging = signal<Paging | undefined>(undefined);
-  /** True while a paginated query's next page loads. */
+  /** True while a paginated query's next page loads, or waits for the running refresh to end. */
   readonly isLoadingMore = signal(false);
+  /** Whether the running load is for the next page, and not a refresh. Of no meaning between loads. */
+  loadsNextPage = false;
   /** Set once the entry leaves the cache, so a ref still holding it looks its args up afresh. */
   readonly evicted = signal(false);
   /** Active subscribers mapped to their effective positive finite poll interval, or `undefined` when not polling. */
   readonly subscribers = new Map<object, number | undefined>();
-  /** Set when invalidated while unsubscribed; cleared by the next fetch start or `write`. */
+  /** Set when invalidated while unsubscribed; cleared by the next refresh start or `write`. */
   stale = false;
-  /** Collapses invalidations arriving mid-fetch into at most one Trailing Refetch on settlement. */
+  /** Collapses invalidations arriving mid-fetch into at most one Trailing Refetch on settlement. Cleared as the next refresh starts. */
   pendingRefetch = false;
   /** The controller whose `signal` the in-flight fetch's handler holds; unset once it settles. */
   controller: AbortController | undefined;
@@ -71,6 +65,8 @@ export class CacheEntry<TData> {
   lastSettledAt: number | undefined;
   /** Handle of the last fixed-delay poll timer, cancelled on fetch start, zero subscribers, a hidden tab, reset, or the app's destruction. */
   pollTimer: ReturnType<typeof setTimeout> | undefined;
+  /** Where the list of the running load stands, for `paging` once it lands. */
+  private loadedPaging: Paging | undefined;
   /** The confirmed updates made since the running fetch started, oldest first, to apply to its result. */
   private updatesSinceFetch: EntryUpdate[] = [];
 
@@ -87,7 +83,7 @@ export class CacheEntry<TData> {
    */
   constructor(
     readonly args: unknown,
-    readonly run: (ctx: QueryContext | PageContext<unknown>) => Promise<unknown>,
+    private readonly run: (ctx: QueryContext | PageContext<unknown>) => Promise<unknown>,
     readonly tags: readonly Tag[],
     readonly pollIntervalMs: number | undefined,
     readonly removeFromDefinition: () => void,
@@ -101,14 +97,12 @@ export class CacheEntry<TData> {
     return this.paging()?.nextPage != null;
   }
 
-  /** The load to run now: the next page of a paginated list when `more`, otherwise the data afresh. */
-  prepareLoad(more: boolean): Load {
-    return {
-      more,
-      page: more ? this.paging()?.nextPage : this.pageRules?.firstPage,
-      // Safe: a paginated query caches a list, and has loaded one when there is `more` of it.
-      list: more ? (this.serverData() as readonly unknown[]) : [],
-    };
+  /**
+   * Fetches the next page of a paginated list when `loadsNextPage`, otherwise the data afresh.
+   * Resolves what `land` takes and shows nothing itself.
+   */
+  load(signal: AbortSignal): Promise<unknown> {
+    return this.pageRules ? this.loadPages(this.pageRules, signal) : this.run({ signal });
   }
 
   /**
@@ -143,31 +137,20 @@ export class CacheEntry<TData> {
   }
 
   /**
-   * Stores the running fetch's result, with the confirmed updates made since it started on top. On a
-   * paginated query it is a Page Result, whose items go after the list that `load` started from.
-   * An update that throws on that result is skipped. If a mutation's update changed it, a Trailing
-   * Refetch replaces that guess. A next page leaves `status` and `error` as they were.
+   * Shows the data of the running fetch, all its pages at once, with the confirmed updates made since
+   * it started on top. An update that throws on that data is skipped. If a mutation's update changed
+   * it, a Trailing Refetch replaces that guess. A next page leaves `status` and `error` as they were.
    */
-  land(result: unknown, load?: Load): void {
-    let data = result;
-    if (load && this.pageRules) {
-      const { items, nextPage, itemId } = this.pageRules;
-      const ids = new Set();
-      // With an `itemId`, an item stays only if its id makes the set of ids grow.
-      data = [...load.list, ...items(result)].filter(
-        (item) => !itemId || ids.size < ids.add(itemId(item)).size,
-      );
-      this.paging.set({ nextPage: nextPage(result, load.page), lastResult: result });
-    }
+  land(data: TData): void {
     // Read for the reason `change` gives.
     this.data();
-    // Safe: the handler's result, or the list of its items, is what this entry's query caches.
-    this.serverData.set(this.applyAll(data as TData, this.updatesSinceFetch));
+    this.paging.set(this.loadedPaging);
+    this.serverData.set(this.applyAll(data, this.updatesSinceFetch));
     if (this.updatesSinceFetch.some(({ affected }) => affected?.has(this))) {
       this.pendingRefetch = true;
     }
     this.updatesSinceFetch = [];
-    if (load?.more) return;
+    if (this.loadsNextPage) return;
     this.error.set(undefined);
     this.status.set('success');
   }
@@ -176,14 +159,52 @@ export class CacheEntry<TData> {
    * Reports the running fetch's error. Data already shown stays, updates made since it started
    * included. A next page leaves `status` and `error` as they were too.
    */
-  fail(error: unknown, load?: Load): void {
+  fail(error: unknown): void {
     this.updatesSinceFetch = [];
-    if (load?.more) {
+    if (this.loadsNextPage) {
       this.reportError(error);
       return;
     }
     this.error.set(error);
     this.status.set('error');
+  }
+
+  /**
+   * The list with its next page added, or refreshed: as many pages as it has, asked for one at a
+   * time from the first, each Page worked out from the result before it. Stops early where the list
+   * now ends, or once the entry is evicted.
+   */
+  private async loadPages(
+    { firstPage, items, nextPage, itemId }: AnyPageRules,
+    signal: AbortSignal,
+  ) {
+    const shown = this.paging();
+    let list: readonly unknown[] = [];
+    let paging: Paging = { pageCount: 0, nextPage: firstPage, lastResult: undefined };
+    if (shown && this.loadsNextPage) {
+      // Safe: a paginated query caches a list, and has loaded one when it has a next page.
+      list = this.serverData() as readonly unknown[];
+      paging = shown;
+    }
+    do {
+      const page = paging.nextPage;
+      const lastResult = await this.run({ signal, page });
+      list = [...list, ...items(lastResult)];
+      paging = {
+        pageCount: paging.pageCount + 1,
+        nextPage: nextPage(lastResult, page),
+        lastResult,
+      };
+      // A next page makes the list longer than it was, so it ends here at once.
+    } while (
+      paging.pageCount < (shown?.pageCount ?? 1) &&
+      paging.nextPage != null &&
+      !this.evicted()
+    );
+    this.loadedPaging = paging;
+    const ids = new Set();
+    // With an `itemId`, an item stays only if its id makes the set of ids grow.
+    return list.filter((item) => !itemId || ids.size < ids.add(itemId(item)).size);
   }
 
   /** Shows `next`. If a fetch is running, `reapply` also runs on its result when it lands. */

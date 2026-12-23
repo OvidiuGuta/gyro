@@ -67,6 +67,19 @@ async function open(added: number, prepare?: () => Promise<unknown>) {
   };
 }
 
+/** Opens the feed over 63 tasks with 3 pages loaded and the bottom out of view. */
+async function openThreePages() {
+  const feed = await open(60);
+  for (const shown of [20, 40]) {
+    await feed.shows(`${shown} of 63`);
+    feed.setInView(true);
+  }
+  await feed.shows('60 of 63');
+  feed.setInView(false);
+  const { mutateAsync } = TestBed.runInInjectionContext(() => injectMutation(tasks.addTasks));
+  return { ...feed, addTasks: (count: number) => mutateAsync({ count }) };
+}
+
 /** The ids of the tasks from `newest` down to `oldest`, as the feed lists them. */
 const idsDown = (newest: number, oldest: number) =>
   Array.from({ length: newest - oldest + 1 }, (_value, index) => String(newest - index));
@@ -145,6 +158,39 @@ describe('TaskFeed', () => {
     await addTasks.mutateAsync({ count: 100 });
 
     await feed.shows('20 of 103');
+  });
+
+  it('refreshes all 3 loaded pages in order after tasks are added or deleted, repeating and missing none', async () => {
+    const feed = await openThreePages();
+    const refresh = ['skip=0', 'skip=20', 'skip=40'].map((skip) => `/api/tasks?${skip}&take=20`);
+
+    await feed.addTasks(5);
+    await feed.shows('60 of 68');
+    expect(feed.ids()).toEqual(idsDown(68, 9));
+    expect(feed.reads.slice(3)).toEqual(refresh);
+
+    feed.element().querySelector<HTMLElement>('[aria-label^="Delete"]')?.click();
+    await feed.shows('60 of 67');
+    expect(feed.ids()).toEqual(idsDown(67, 8));
+    expect(feed.reads.slice(6)).toEqual(refresh);
+  });
+
+  it('shows the loading sign at once at the bottom during a refresh, and loads the next page after it', async () => {
+    const feed = await openThreePages();
+    await feed.addTasks(5);
+    feed.harness.detectChanges();
+    expect(feed.text()).not.toContain('Loading');
+
+    feed.setInView(true);
+    feed.harness.detectChanges();
+    expect(feed.text()).toContain('Loading more');
+    expect(feed.ids()).toEqual(idsDown(63, 4));
+
+    await feed.shows('68 of 68');
+    expect(feed.ids()).toEqual(idsDown(68, 1));
+    expect(
+      feed.reads.slice(3).map((url) => new URL(url, 'http://x').searchParams.get('skip')),
+    ).toEqual(['0', '20', '40', '60']);
   });
 
   it('keeps the tasks when the next page fails, and tries again only once the bottom comes back into view', async () => {
