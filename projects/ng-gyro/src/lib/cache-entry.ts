@@ -1,13 +1,21 @@
-import { signal } from '@angular/core';
-import type { QueryContext, QueryStatus } from './query';
+import { computed, type Signal, signal, untracked } from '@angular/core';
+import type { QueryContext, QueryDefinition, QueryStatus } from './query';
 import type { Tag } from './tag';
 
-/**
- * A change to data the server has confirmed. It can run more than once, so it must be pure.
- * Typed as a method, whose parameter TypeScript checks loosely, so the engine can still hold every
- * entry as a `CacheEntry<unknown>`. Safe: an entry only runs its updates on its own data.
- */
-type ConfirmedUpdate<TData> = { apply(data: TData): TData }['apply'];
+/** The entries a mutation call refetches once it settles. The set also identifies the call. */
+export type AffectedEntries = Set<CacheEntry<unknown>>;
+
+/** A change to one entry's data, `undefined` while it has none. It can run more than once. */
+type EntryUpdate = ((data: unknown, entry: CacheEntry<unknown>) => unknown) & {
+  /** Set on a mutation's update only, the same for every update of one call. */
+  readonly affected?: AffectedEntries;
+};
+
+/** A Cache Update, runnable on each entry of its `target`. Built by `toCacheUpdate`. */
+export type CacheUpdate = EntryUpdate & {
+  /** The query definition or Typed Tag whose entries it changes. */
+  readonly target: QueryDefinition<never, unknown> | Tag;
+};
 
 /**
  * The shared record behind every ref to one definition and args. It holds the server's data and
@@ -16,6 +24,13 @@ type ConfirmedUpdate<TData> = { apply(data: TData): TData }['apply'];
 export class CacheEntry<TData> {
   /** The authoritative data: the last successful fetch or `write`, with later confirmed updates applied. */
   readonly serverData = signal<TData | undefined>(undefined);
+  /** The data a query shows: `serverData` with the pending updates on top, oldest first. */
+  readonly data = computed(() => {
+    const data = this.serverData();
+    const updates = this.pendingUpdates();
+    // Untracked: an update is the app's code, and its signal reads and writes are not this computed's.
+    return untracked(() => this.applyAll(data, updates));
+  });
   readonly error = signal<unknown>(undefined);
   readonly status = signal<QueryStatus>('pending');
   readonly isFetching = signal(false);
@@ -34,7 +49,7 @@ export class CacheEntry<TData> {
   /** Pending fixed-delay poll timer handle, cleared on fetch start, zero subscribers, eviction, or reset. */
   pollTimer: ReturnType<typeof setTimeout> | undefined;
   /** The confirmed updates made since the running fetch started, oldest first, to apply to its result. */
-  private updatesSinceFetch: ConfirmedUpdate<TData | undefined>[] = [];
+  private updatesSinceFetch: EntryUpdate[] = [];
 
   /**
    * @param args the args this entry was created for
@@ -42,6 +57,8 @@ export class CacheEntry<TData> {
    * @param tags the tags resolved from this entry's args
    * @param pollIntervalMs normalized positive finite default polling interval, or `undefined` when disabled
    * @param removeFromDefinition drops this entry from its definition's entries, on eviction
+   * @param pendingUpdates the pending updates that target this entry, oldest first
+   * @param reportError receives each error thrown by an update that is skipped because of it
    */
   constructor(
     readonly args: unknown,
@@ -49,6 +66,8 @@ export class CacheEntry<TData> {
     readonly tags: readonly Tag[],
     readonly pollIntervalMs: number | undefined,
     readonly removeFromDefinition: () => void,
+    readonly pendingUpdates: Signal<readonly CacheUpdate[]>,
+    private readonly reportError: (error: unknown) => void,
   ) {}
 
   /**
@@ -56,8 +75,7 @@ export class CacheEntry<TData> {
    * its result when it lands.
    */
   write(value: TData): void {
-    if (this.isFetching()) this.updatesSinceFetch.push(() => value);
-    this.serverData.set(value);
+    this.change(value, () => value);
     this.stale = false;
     this.error.set(undefined);
     this.status.set('success');
@@ -69,34 +87,33 @@ export class CacheEntry<TData> {
    * can prepare several entries before changing any. Changes data only. If a fetch is running,
    * `update` also runs on its result when it lands. Missing data is left missing.
    */
-  prepareUpdate(update: ConfirmedUpdate<TData>): () => void {
-    const reapply = (data: TData | undefined) => applyToData(data, update);
-    const next = reapply(this.serverData());
-    return () => {
-      if (this.isFetching()) this.updatesSinceFetch.push(reapply);
-      this.serverData.set(next);
-    };
+  prepareUpdate(update: EntryUpdate): () => void {
+    // Safe: an entry only gets updates that target it, and those return its `TData`.
+    const next = update(this.serverData(), this) as TData | undefined;
+    return () => this.change(next, update);
+  }
+
+  /**
+   * Makes a mutation's update part of the server data. If a fetch is running, `update` also runs
+   * on its result. A run that throws is skipped.
+   */
+  confirm(update: EntryUpdate): void {
+    this.change(this.applyAll(this.serverData(), [update]), update);
   }
 
   /**
    * Stores the running fetch's result, with the confirmed updates made since it started on top.
-   * An update that throws on that result is skipped. Returns the errors thrown, for the caller to report.
+   * An update that throws on that result is skipped. If a mutation's update changed it, a Trailing
+   * Refetch replaces that guess.
    */
-  land(data: TData): unknown[] {
-    const errors: unknown[] = [];
-    let current: TData | undefined = data;
-    for (const update of this.updatesSinceFetch) {
-      try {
-        current = update(current);
-      } catch (error) {
-        errors.push(error);
-      }
+  land(data: TData): void {
+    this.serverData.set(this.applyAll(data, this.updatesSinceFetch));
+    if (this.updatesSinceFetch.some(({ affected }) => affected?.has(this))) {
+      this.pendingRefetch = true;
     }
-    this.serverData.set(current);
     this.updatesSinceFetch = [];
     this.error.set(undefined);
     this.status.set('success');
-    return errors;
   }
 
   /** Reports the running fetch's error. Data already shown stays, updates made since it started included. */
@@ -105,20 +122,51 @@ export class CacheEntry<TData> {
     this.error.set(error);
     this.status.set('error');
   }
+
+  /** Shows `next`. If a fetch is running, `reapply` also runs on its result when it lands. */
+  private change(next: TData | undefined, reapply: EntryUpdate) {
+    if (this.isFetching()) this.updatesSinceFetch.push(reapply);
+    this.serverData.set(next);
+  }
+
+  /** Runs `updates` on `data` in order, skipping and reporting each one that throws. */
+  private applyAll(data: TData | undefined, updates: readonly EntryUpdate[]) {
+    for (const update of updates) {
+      try {
+        // Safe: an entry only gets updates that target it, and those return its `TData`.
+        data = update(data, this) as TData | undefined;
+      } catch (error) {
+        this.reportError(error);
+      }
+    }
+    return data;
+  }
 }
 
-/** Runs `update` on `data`, keeping the old reference when nothing changed. Missing data stays missing. */
-function applyToData<TData>(
-  data: TData | undefined,
-  update: ConfirmedUpdate<TData>,
-): TData | undefined {
-  if (data === undefined) return data;
-  const next = update(data);
-  return holdsSameItems(data, next) ? data : next;
+/**
+ * Builds the update that runs `fn` with an entry's data and args, keeping the old reference when
+ * nothing changed. A Typed Tag's `fn` takes no args, so it gets none. Missing data stays missing.
+ * Each entry it changes joins `affected`.
+ */
+export function toCacheUpdate<TArgs, TData>(
+  target: CacheUpdate['target'],
+  fn: (data: TData, args: TArgs) => TData,
+  affected?: AffectedEntries,
+): CacheUpdate {
+  const update = (data: unknown, entry: CacheEntry<unknown>) => {
+    if (data === undefined) return data;
+    const args = typeof target === 'string' ? undefined : entry.args;
+    // Safe, both casts: `target`'s entries carry its data type, and the args they were created with.
+    const next = fn(data as TData, args as TArgs);
+    if (next === data || holdsSameItems(data, next)) return data;
+    affected?.add(entry);
+    return next;
+  };
+  return Object.assign(update, { target, affected });
 }
 
 /** True for two arrays of the same length whose items are all the same references. */
-function holdsSameItems(a: unknown, b: unknown): boolean {
+export function holdsSameItems(a: unknown, b: unknown): boolean {
   return (
     Array.isArray(a) &&
     Array.isArray(b) &&

@@ -40,12 +40,21 @@ export const byId = defineQuery(() => {
   };
 });
 
-/** Updates a task's title and/or status via `PATCH /api/tasks/:id`, invalidating list and detail. */
+/**
+ * Updates a task's title and/or status via `PATCH /api/tasks/:id`, invalidating list and detail.
+ * The edit shows on every view at once, and is undone if the save fails.
+ */
 export const update = defineMutation(() => {
   const http = inject(HttpClient);
   return {
     handler: ({ id, ...patch }: UpdateTaskArgs) =>
       http.patch(`/api/tasks/${encodeURIComponent(id)}`, patch),
+    optimistic: ({ id, ...patch }, ctx) => {
+      ctx.update(taskTags.byId(id), (task) => ({ ...task, ...patch }));
+      ctx.update(taskTags.all(), (tasks) =>
+        tasks.map((task) => (task.id === id ? { ...task, ...patch } : task)),
+      );
+    },
     invalidates: ({ id }) => [taskTags.all(), taskTags.byId(id)],
     schema: TaskSchema,
   };

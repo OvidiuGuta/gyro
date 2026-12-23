@@ -1,7 +1,11 @@
 import type { QueryDefinition } from './query';
 import type { TypedTag } from './tag';
 
-/** Reads and changes cached data directly, the same way from `injectGyro()` and a channel's `onEvent`. */
+/**
+ * Reads and changes cached data directly, the same way from `injectGyro()` and a channel's
+ * `onEvent`. A mutation's `optimistic` hook gets `update` and `getQueryData`, working on data the
+ * server has not confirmed, as `OptimisticContext` describes.
+ */
 export interface GyroCache {
   /**
    * Runs `fn` with the data and args of every cached entry of `def`, and shows each result at once

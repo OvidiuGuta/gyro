@@ -102,12 +102,12 @@ export function injectQuery<TArgs, TData>(
   });
 
   return {
-    data: computed(() => entry()?.serverData()),
+    data: computed(() => entry()?.data()),
     error: computed(() => entry()?.error()),
     status: computed(() => entry()?.status() ?? 'idle'),
     isLoading: computed(() => {
       const current = entry();
-      return !!current && current.isFetching() && current.serverData() === undefined;
+      return !!current && current.isFetching() && current.data() === undefined;
     }),
     isFetching: computed(() => entry()?.isFetching() ?? false),
     invalidate: () => {

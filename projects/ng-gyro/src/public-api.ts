@@ -19,6 +19,7 @@ export type {
   MutationDefinition,
   MutationRef,
   MutationStatus,
+  OptimisticContext,
 } from './lib/mutation';
 export { defineQuery } from './lib/query';
 export type {

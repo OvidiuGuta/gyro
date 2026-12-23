@@ -1,26 +1,47 @@
-import { CacheEntry } from './cache-entry';
+import { computed, signal } from '@angular/core';
+import { type AffectedEntries, CacheEntry, type CacheUpdate, toCacheUpdate } from './cache-entry';
+import { defineQuery } from './query';
+import { defineTag } from './tag';
 
-/** An entry whose fetches the test starts and lands by hand, as the engine would. */
-function createEntry<TData>() {
+/** Any query definition: matching targets to entries is the engine's job, not the entry's. */
+const target = defineQuery({ handler: async () => undefined });
+
+/**
+ * An entry whose fetches the test starts and lands by hand, as the engine would, with the pending
+ * updates that target it and the errors it reports.
+ */
+function createEntry<TData>(args?: unknown) {
+  const pending = signal<readonly CacheUpdate[]>([]);
+  const errors: unknown[] = [];
   const entry = new CacheEntry<TData>(
-    undefined,
+    args,
     () => Promise.reject(new Error("run is the engine's to call")),
     [],
     undefined,
     () => undefined,
+    pending,
+    (error) => errors.push(error),
   );
+  /** Adds a pending update, as a mutation call of its own would. */
+  const addPending = (fn: (data: TData, args: unknown) => TData) => {
+    const affected: AffectedEntries = new Set();
+    const cacheUpdate = toCacheUpdate(target, fn, affected);
+    pending.update((updates) => [...updates, cacheUpdate]);
+    return Object.assign(cacheUpdate, { affected });
+  };
+  const removePending = (cacheUpdate: CacheUpdate) =>
+    pending.update((updates) => updates.filter((other) => other !== cacheUpdate));
   const startFetch = () => entry.isFetching.set(true);
   const landFetch = (data: TData) => {
-    const errors = entry.land(data);
+    entry.land(data);
     entry.isFetching.set(false);
-    return errors;
   };
-  const update = (fn: (data: TData) => TData) => entry.prepareUpdate(fn)();
+  const update = (fn: (data: TData) => TData) => entry.prepareUpdate(toCacheUpdate(target, fn))();
   const failFetch = (error: unknown) => {
     entry.fail(error);
     entry.isFetching.set(false);
   };
-  return { entry, startFetch, landFetch, failFetch, update };
+  return { entry, errors, startFetch, landFetch, failFetch, update, addPending, removePending };
 }
 
 describe('CacheEntry', () => {
@@ -63,7 +84,7 @@ describe('CacheEntry', () => {
     update((data) => [...data, 'second']);
     expect(entry.serverData()).toEqual(['cached', 'first', 'second']);
 
-    expect(landFetch(['fetched'])).toEqual([]);
+    landFetch(['fetched']);
 
     expect(entry.serverData()).toEqual(['fetched', 'first', 'second']);
   });
@@ -86,7 +107,7 @@ describe('CacheEntry', () => {
     entry.write('cached');
     startFetch();
 
-    const commit = entry.prepareUpdate((data) => `${data} updated`);
+    const commit = entry.prepareUpdate(toCacheUpdate(target, (data: string) => `${data} updated`));
     expect(entry.serverData()).toBe('cached');
 
     commit();
@@ -143,7 +164,7 @@ describe('CacheEntry', () => {
 
     entry.write(null);
     update(seen);
-    expect(seen).toHaveBeenCalledExactlyOnceWith(null);
+    expect(seen).toHaveBeenCalledExactlyOnceWith(null, undefined);
     expect(entry.serverData()).toBe('null updated');
   });
 
@@ -157,8 +178,8 @@ describe('CacheEntry', () => {
     expect(entry.serverData()).toBe('fetched');
   });
 
-  it('skips an update that throws on the landing data, applies the others, and returns its error', () => {
-    const { entry, startFetch, landFetch, update } = createEntry<string[]>();
+  it('skips an update that throws on the landing data, applies the others, and reports its error', () => {
+    const { entry, errors, startFetch, landFetch, update } = createEntry<string[]>();
     const bug = new Error('unexpected data');
     startFetch();
     update((data) => [...data, 'first']);
@@ -167,8 +188,9 @@ describe('CacheEntry', () => {
     });
     update((data) => [...data, 'third']);
 
-    expect(landFetch(['fetched'])).toEqual([bug]);
+    landFetch(['fetched']);
 
+    expect(errors).toEqual([bug]);
     expect(entry.serverData()).toEqual(['fetched', 'first', 'third']);
     expect(entry.status()).toBe('success');
     expect(entry.error()).toBeUndefined();
@@ -213,5 +235,137 @@ describe('CacheEntry', () => {
     expect(entry.serverData()).toBe('recovered');
     expect(entry.status()).toBe('success');
     expect(entry.error()).toBeUndefined();
+  });
+
+  it('shows the pending updates over the server data in order, each with the entry args, and leaves the server data as it was', () => {
+    const { entry, addPending, removePending } = createEntry<string[]>('args');
+    addPending((data) => [...data, 'too early']);
+    expect(entry.data()).toBeUndefined();
+    entry.write(['server']);
+
+    const second = addPending((data, args) => [...data, `second ${args}`]);
+    expect(entry.data()).toEqual(['server', 'too early', 'second args']);
+    expect(entry.serverData()).toEqual(['server']);
+
+    entry.write(['newer']);
+    expect(entry.data()).toEqual(['newer', 'too early', 'second args']);
+    removePending(second);
+    expect(entry.data()).toEqual(['newer', 'too early']);
+  });
+
+  it('notes itself as affected only by the pending updates that change its data, keeping the reference otherwise', () => {
+    const { entry, addPending } = createEntry<{ id: string }[]>();
+    const cached = [{ id: '1' }];
+    entry.write(cached);
+
+    const unchanged = addPending((data) => data.map((item) => item));
+    expect(entry.data()).toBe(cached);
+    expect(unchanged.affected).toEqual(new Set());
+
+    const changed = addPending((data) => [...data, { id: '2' }]);
+    expect(entry.data()).toHaveLength(2);
+    expect(changed.affected).toEqual(new Set([entry]));
+    expect(unchanged.affected).toEqual(new Set());
+  });
+
+  it('skips a pending update that throws and reports it once, however often the data is read', () => {
+    const { entry, errors, addPending } = createEntry<string[]>();
+    const bug = new Error('unexpected data');
+    entry.write(['server']);
+    const broken = addPending(() => {
+      throw bug;
+    });
+    addPending((data) => [...data, 'second']);
+
+    expect([entry.data(), entry.data()]).toEqual([
+      ['server', 'second'],
+      ['server', 'second'],
+    ]);
+    expect(errors).toEqual([bug]);
+    expect(broken.affected).toEqual(new Set());
+  });
+
+  it('runs pending updates outside the reactive context that reads the data', () => {
+    const { entry, addPending } = createEntry<string>();
+    const suffix = signal('one');
+    const runs = signal(0);
+    entry.write('server');
+    addPending((data) => {
+      runs.update((n) => n + 1);
+      return `${data} ${suffix()}`;
+    });
+    const view = computed(() => entry.data());
+    expect(view()).toBe('server one');
+
+    suffix.set('two');
+
+    expect(view()).toBe('server one');
+    expect(runs()).toBe(1);
+  });
+
+  it('confirms an update into the server data, and applies it again to the result of a running fetch', () => {
+    const { entry, addPending, removePending, startFetch, landFetch } = createEntry<string[]>();
+    entry.write(['server']);
+    const update = addPending((data) => [...data, 'confirmed']);
+    startFetch();
+
+    removePending(update);
+    entry.confirm(update);
+
+    expect(entry.serverData()).toEqual(['server', 'confirmed']);
+    landFetch(['fetched']);
+    expect(entry.serverData()).toEqual(['fetched', 'confirmed']);
+    startFetch();
+    landFetch(['next']);
+    expect(entry.serverData()).toEqual(['next']);
+  });
+
+  it('asks for a Trailing Refetch only when a confirmed update changes the landing result', () => {
+    const add = (data: string[]) => (data.includes('new') ? data : [...data, 'new']);
+    for (const [fetched, refetches] of [
+      [['new'], false],
+      [['old'], true],
+    ] as const) {
+      const { entry, addPending, startFetch, landFetch } = createEntry<string[]>();
+      startFetch();
+      entry.confirm(addPending(add));
+      landFetch([...fetched]);
+      expect(entry.pendingRefetch).toBe(refetches);
+    }
+  });
+
+  it('skips a confirmed update that throws on the current data, reports it, and still runs it on the landing result', () => {
+    const { entry, errors, addPending, removePending, startFetch, landFetch } =
+      createEntry<string>();
+    const bug = new Error('unexpected data');
+    const update = addPending((data) => {
+      if (data === 'odd') throw bug;
+      return `${data} confirmed`;
+    });
+    removePending(update);
+    entry.write('odd');
+    startFetch();
+
+    entry.confirm(update);
+
+    expect(entry.serverData()).toBe('odd');
+    expect(errors).toEqual([bug]);
+    landFetch('fetched');
+    expect(entry.serverData()).toBe('fetched confirmed');
+  });
+
+  it('runs an update by query definition with the entry args, and one by Typed Tag with the data alone', () => {
+    const { entry } = createEntry<string>('args');
+    entry.write('data');
+    const tag = defineTag<string>('tag');
+
+    for (const [updateTarget, args] of [
+      [target, 'args'],
+      [tag(), undefined],
+    ] as const) {
+      const fn = vi.fn((data: string, _args: unknown) => data);
+      entry.prepareUpdate(toCacheUpdate(updateTarget, fn));
+      expect(fn).toHaveBeenCalledExactlyOnceWith('data', args);
+    }
   });
 });

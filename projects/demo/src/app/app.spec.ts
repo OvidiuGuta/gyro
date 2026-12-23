@@ -112,6 +112,62 @@ describe('App', () => {
     });
   });
 
+  it.each(['saved', 'failed'] as const)(
+    'shows an edit in the detail, the header and the list while the save is pending, whether it is then %s',
+    async (outcome) => {
+      TestBed.configureTestingModule({
+        providers: [...appConfig.providers, provideGyroTesting()],
+      });
+      const fixture = TestBed.createComponent(App);
+      const router = TestBed.inject(Router);
+      const gyro = TestBed.inject(GyroTestingController);
+      const element: HTMLElement = fixture.nativeElement;
+      const count = (status: string) =>
+        element.querySelector(`header [data-status-count="${status}"]`)?.textContent?.trim();
+      const listed = () =>
+        [...element.querySelectorAll('li')].map((li) => [
+          li.textContent?.trim(),
+          li.querySelector('[role="img"]')?.getAttribute('aria-label'),
+        ]);
+      await router.navigateByUrl('/tasks/2');
+      fixture.detectChanges();
+      gyro.expectOne(tasksApi.list).flush([...tasks]);
+      gyro.expectOne(tasksApi.byId, '2').flush(tasks[1]);
+      const toggle = () =>
+        [...element.querySelectorAll('button')].find(
+          (button) => button.textContent?.trim() === 'Mark done',
+        );
+      await vi.waitFor(async () => {
+        await fixture.whenStable();
+        expect(count('open')).toBe('2');
+        expect(toggle()).toBeDefined();
+      });
+
+      toggle()?.click();
+      fixture.detectChanges();
+      expect(element.textContent).toContain('Mark open');
+      expect([count('open'), count('done')]).toEqual(['1', '2']);
+      const save = gyro.expectOne(tasksApi.update, { id: '2', status: 'done' });
+      await router.navigateByUrl('/');
+      await fixture.whenStable();
+      expect(listed()[1]).toEqual([tasks[1].title, 'done']);
+
+      // The list is on screen and the detail is not, so only the list is refetched.
+      const done: Task = { ...tasks[1], status: 'done', version: 2 };
+      if (outcome === 'saved') save.flush(done);
+      else save.error(new Error('Server error'));
+      await vi.waitFor(() =>
+        gyro
+          .expectOne(tasksApi.list)
+          .flush(tasks.map((task) => (task.id === '2' && outcome === 'saved' ? done : task))),
+      );
+      await fixture.whenStable();
+      expect(listed()[1]).toEqual([tasks[1].title, outcome === 'saved' ? 'done' : 'open']);
+      expect(count('done')).toBe(outcome === 'saved' ? '2' : '1');
+      gyro.verify();
+    },
+  );
+
   it('displays realtime simulation controls on both list and detail routes and posts to /api/sim/*', async () => {
     TestBed.configureTestingModule({
       providers: [

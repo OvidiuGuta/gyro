@@ -7,7 +7,10 @@ import type { Tag } from './tag';
 export interface GyroHandle extends GyroCache {
   /** Refreshes subscribed entries carrying any of `tags` and marks unsubscribed ones stale. */
   invalidate(...tags: readonly Tag[]): void;
-  /** Drops all cached entries, aborts in-flight fetches and writes, disconnects active channels, and resets mounted refs to `idle`. */
+  /**
+   * Drops all cached entries and pending optimistic changes, aborts in-flight fetches and writes,
+   * disconnects active channels, and resets mounted refs to `idle`.
+   */
   reset(): void;
 }
 

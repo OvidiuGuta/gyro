@@ -1,5 +1,6 @@
 import { isPlatformServer } from '@angular/common';
 import {
+  computed,
   DestroyRef,
   DOCUMENT,
   EnvironmentInjector,
@@ -11,8 +12,14 @@ import {
   signal,
   untracked,
 } from '@angular/core';
-import type { ActionDefinition } from './action';
-import { CacheEntry } from './cache-entry';
+import type { ResolvedAction } from './action';
+import {
+  type AffectedEntries,
+  CacheEntry,
+  type CacheUpdate,
+  holdsSameItems,
+  toCacheUpdate,
+} from './cache-entry';
 import type {
   ChannelControls,
   ChannelDefinition,
@@ -22,20 +29,18 @@ import type {
 import { GYRO_CONFIG } from './config-token';
 import type { GyroCache } from './gyro-cache';
 import { ɵGYRO_CHANNEL_INTERCEPTOR, ɵGYRO_HANDLER_INTERCEPTOR } from './interceptor';
-import type { MutationDefinition } from './mutation';
+import type { OptimisticContext, ResolvedMutation } from './mutation';
 import {
   normalizePollInterval,
   type PollIntervalInput,
   type QueryContext,
   type QueryDefinition,
-  type ResolvedQuery,
 } from './query';
 import { bothTagForms, type Tag, type TypedTag } from './tag';
 
-/** What the engine keeps per definition: its Setup Factory's result and its entries by args key. */
-interface DefinitionCache {
-  readonly query: ResolvedQuery<never, unknown>;
-  readonly entries: Map<string, CacheEntry<unknown>>;
+/** A mutation or an action definition; an action is a mutation without its cache hooks. */
+export interface WriteDefinition<TArgs, TData> {
+  readonly setup: () => ResolvedAction<TArgs, TData> & Partial<ResolvedMutation<TArgs, TData>>;
 }
 
 /** Per-channel runtime state owned by `QueryEngine` for one root injector. */
@@ -65,15 +70,25 @@ export class QueryEngine {
   private readonly document = inject(DOCUMENT, { optional: true });
   readonly isServer = isPlatformServer(inject(PLATFORM_ID));
   private readonly _epoch = signal(0);
-  /** Monotonic generation bumped on `reset()`, so refs detach and pre-reset work can be distinguished. */
+  /** Monotonic generation bumped on `reset()`, so refs detach. */
   readonly epoch = this._epoch.asReadonly();
-  // Keyed by the definition object itself, a definition's identity being its module export.
-  // `never` args admit every definition.
-  private readonly definitions = new Map<QueryDefinition<never, unknown>, DefinitionCache>();
-  /** Resolved Setup Factory results for mutations, actions, and channels, cached once per root injector. */
+  /**
+   * Each query definition's entries, by args key. Keyed by the definition object itself, a
+   * definition's identity being its module export. `never` args admit every definition.
+   */
+  private readonly definitions = new Map<
+    QueryDefinition<never, unknown>,
+    Map<string, CacheEntry<unknown>>
+  >();
+  /** Resolved Setup Factory results for queries, mutations, actions, and channels, cached once per root injector. */
   private readonly setups = new Map<object, unknown>();
   /** Controllers for in-flight mutations and actions, aborted only by `reset()`. */
   private readonly activeWrites = new Set<AbortController>();
+  /**
+   * The updates of every unsettled mutation, oldest first. Kept here and not on the entries, so an
+   * entry created while a mutation is pending shows its change too.
+   */
+  private readonly pendingUpdates = signal<readonly CacheUpdate[]>([]);
   /**
    * Tag to the entries that carry it, filled as entries are created, for invalidation and updates
    * to resolve. An invalidation-only tag is a key of its own, which `update` never looks up.
@@ -133,12 +148,12 @@ export class QueryEngine {
    * `evicted` and looks up again when it flips, never subscribing to an entry out of the cache.
    */
   entryFor<TArgs, TData>(def: QueryDefinition<TArgs, TData>, args: TArgs): CacheEntry<TData> {
-    const cache = this.definitions.get(def) ?? this.setUp(def);
-    // Safe, both casts: `cache` was created by `setUp` from `def`, so its query and every entry
-    // under it carry `def`'s args and data types.
-    const query = cache.query as ResolvedQuery<TArgs, TData>;
+    const query = this.resolveSetup(def);
+    const entries = this.definitions.get(def) ?? new Map<string, CacheEntry<unknown>>();
+    this.definitions.set(def, entries);
     const key = ɵcanonicalArgsKey(args);
-    const existing = cache.entries.get(key) as CacheEntry<TData> | undefined;
+    // Safe: entries stored under `def` carry `def`'s `TData`.
+    const existing = entries.get(key) as CacheEntry<TData> | undefined;
     if (existing) {
       this.idle.delete(existing);
       return existing;
@@ -149,10 +164,23 @@ export class QueryEngine {
       ? // Safe: the interceptor returns `TData` for `def`, bypassing the real handler and schema.
         (ctx: QueryContext) => interceptor.execute(def, args, ctx) as Promise<TData>
       : (ctx: QueryContext) => query.handler(args, ctx);
-    const entry = new CacheEntry(args, run, query.tags(args), query.pollIntervalMs, () =>
-      cache.entries.delete(key),
+    const tags = query.tags(args);
+    const targets: readonly unknown[] = [def, ...tags];
+    const entry = new CacheEntry<TData>(
+      args,
+      run,
+      tags,
+      query.pollIntervalMs,
+      () => entries.delete(key),
+      // Compared by item, so an update of other entries neither runs this one's again nor re-renders it.
+      computed(() => this.pendingUpdates().filter(({ target }) => targets.includes(target)), {
+        equal: holdsSameItems,
+      }),
+      this.reportUpdateError,
     );
-    cache.entries.set(key, entry);
+    entries.set(key, entry);
+    // Created while these mutations are pending: its first load may read the server too early.
+    for (const { affected } of untracked(entry.pendingUpdates)) affected?.add(entry);
     for (const tag of entry.tags) {
       const tagged = this.tagIndex.get(tag) ?? new Set();
       this.tagIndex.set(tag, tagged.add(entry));
@@ -235,17 +263,12 @@ export class QueryEngine {
 
   /**
    * Resolves all entries carrying any of `tags`, as invalidation only or not, in one deduped pass
-   * and invalidates each once.
+   * and invalidates each once, along with the entries already in `matched`.
    * No-op on the server platform.
    */
-  invalidateTags(tags: readonly Tag[]): void {
-    if (this.isServer || tags.length === 0) return;
-    const matched = new Set<CacheEntry<unknown>>();
+  invalidateTags(tags: readonly Tag[], matched = new Set<CacheEntry<unknown>>()): void {
     for (const tag of tags.flatMap(bothTagForms)) {
-      const entries = this.tagIndex.get(tag);
-      if (entries) {
-        for (const entry of entries) matched.add(entry);
-      }
+      for (const entry of this.entriesOf(tag)) matched.add(entry);
     }
     for (const entry of matched) this.invalidateEntry(entry);
   }
@@ -257,8 +280,8 @@ export class QueryEngine {
    */
   invalidateAllEntries(): void {
     if (this.isServer) return;
-    for (const cache of this.definitions.values()) {
-      for (const entry of cache.entries.values()) {
+    for (const entries of this.definitions.values()) {
+      for (const entry of entries.values()) {
         this.invalidateEntry(entry);
       }
     }
@@ -275,28 +298,27 @@ export class QueryEngine {
   ): void {
     // Untracked: reading and writing entry signals must not leak into a caller's reactive context.
     untracked(() => {
-      const isTag = typeof target === 'string';
-      const entries = isTag
-        ? this.tagIndex.get(target)
-        : this.definitions.get(target)?.entries.values();
-      const commits = [...(entries ?? [])].map((entry) =>
-        // Safe, both casts: entries carry the data type of their definition and Typed Tags, and the
-        // args they were created with. A Typed Tag's `fn` takes no args, so it gets none.
-        entry.prepareUpdate((data) => fn(data as TData, (isTag ? undefined : entry.args) as TArgs)),
-      );
+      const update = toCacheUpdate(target, fn);
+      const commits = this.entriesOf(target).map((entry) => entry.prepareUpdate(update));
       for (const commit of commits) commit();
     });
   }
 
   /**
-   * The server data cached for `(def, args)`, or `undefined`. Leaves the cache as it was: no Setup
-   * Factory run, no entry, no fetch, and the same idle order.
+   * The server data cached for `(def, args)`, or `undefined`, with pending updates on top when
+   * `includePending`. Leaves the cache as it was: no Setup Factory run, no entry, no fetch, and the
+   * same idle order.
    */
-  getQueryData<TArgs, TData>(def: QueryDefinition<TArgs, TData>, args: TArgs): TData | undefined {
-    const entry = this.definitions.get(def)?.entries.get(ɵcanonicalArgsKey(args));
+  getQueryData<TArgs, TData>(
+    def: QueryDefinition<TArgs, TData>,
+    args: TArgs,
+    includePending = false,
+  ): TData | undefined {
+    const entry = this.definitions.get(def)?.get(ɵcanonicalArgsKey(args));
     // Untracked: a one-off read must not subscribe a caller's reactive context to the entry.
     // Safe: entries stored under `def` carry `def`'s `TData`.
-    return untracked(() => entry?.serverData()) as TData | undefined;
+    return untracked(() => (includePending ? entry?.data() : entry?.serverData())) as
+      TData | undefined;
   }
 
   /**
@@ -319,54 +341,80 @@ export class QueryEngine {
   }
 
   /**
-   * Runs a mutation's handler (resolving its Setup Factory once per root injector on first use),
-   * tracking its `AbortController` for `reset()`. On success, triggers background tag invalidation
-   * without awaiting refetches, unless `reset()` advanced `epoch` while the call was in flight.
+   * Runs a mutation or an action: the `optimistic` hook, then the handler. Its Setup Factory runs
+   * once per root injector on first use, and its `AbortController` is tracked for `reset()`.
+   * Before the returned promise settles, a mutation's updates leave the pending list and the
+   * refetches start, without being awaited; neither happens once `reset()` has aborted the call.
+   * An action declares no hook and no tags, so it never touches a Cache Entry.
    */
-  async runMutation<TArgs, TData>(
-    def: MutationDefinition<TArgs, TData>,
-    args: TArgs,
-  ): Promise<TData> {
-    const mutation = this.resolveSetup(def);
-    const startEpoch = untracked(this.epoch);
+  async runWrite<TArgs, TData>(def: WriteDefinition<TArgs, TData>, args: TArgs): Promise<TData> {
+    const { optimistic, handler, invalidates } = this.resolveSetup(def);
     const controller = new AbortController();
+    const { signal } = controller;
+    const affected: AffectedEntries = new Set();
+    let sent = false;
+    let confirmed = false;
+    let tags: readonly Tag[] = [];
     this.activeWrites.add(controller);
+    const ctx: OptimisticContext = {
+      update: <TEntryArgs, TEntryData>(
+        target: QueryDefinition<TEntryArgs, TEntryData> | TypedTag<TEntryData>,
+        fn: (data: TEntryData, args: TEntryArgs) => TEntryData,
+      ) => {
+        // Not active: the hook threw, or reset the cache itself.
+        if (sent || !this.activeWrites.has(controller)) {
+          throw new Error('update() called after the optimistic hook');
+        }
+        const entries = this.entriesOf(target);
+        // Run on every entry before it is added, so a throw leaves no change behind.
+        for (const entry of entries) toCacheUpdate(target, fn)(entry.data(), entry);
+        const update = toCacheUpdate(target, fn, affected);
+        this.pendingUpdates.update((updates) => [...updates, update]);
+        // Read now, so an entry it changes counts as affected even if nothing shows it.
+        for (const entry of entries) entry.data();
+      },
+      // Safe: only the zero-arg overload omits `args`, and its args are `void`.
+      getQueryData: <TEntryArgs, TEntryData>(
+        query: QueryDefinition<TEntryArgs, TEntryData>,
+        entryArgs?: TEntryArgs,
+      ) => this.getQueryData(query, entryArgs as TEntryArgs, true),
+    };
     try {
+      // Untracked: the hook's signal reads and writes must not leak into a caller's reactive context.
+      untracked(() => optimistic?.(args, ctx));
+      sent = true;
       const result = this.interceptor
         ? // Safe: the interceptor returns `TData` for `def`, bypassing the real handler and schema.
-          ((await this.interceptor.execute(def, args, { signal: controller.signal })) as TData)
-        : await mutation.handler(args, { signal: controller.signal });
-      if (untracked(this.epoch) === startEpoch) {
-        this.invalidateTags(mutation.invalidates(args, result));
-      }
+          ((await this.interceptor.execute(def, args, { signal })) as TData)
+        : await handler(args, { signal });
+      if (invalidates && !signal.aborted) tags = invalidates(args, result);
+      confirmed = true;
       return result;
     } finally {
       this.activeWrites.delete(controller);
+      // One synchronous step, so no read sees the updates neither pending nor confirmed. After a
+      // `reset()` the list no longer holds them and their entries are evicted, so it does nothing.
+      untracked(() => {
+        const updates = this.pendingUpdates().filter((update) => update.affected === affected);
+        this.pendingUpdates.update((all) => all.filter((update) => !updates.includes(update)));
+        if (!sent) return;
+        for (const update of updates) {
+          for (const entry of this.entriesOf(update.target)) {
+            // Still in its first load, which may have read the server before the mutation's work.
+            if (entry.isFetching() && entry.serverData() === undefined) affected.add(entry);
+            if (confirmed) entry.confirm(update);
+          }
+        }
+        this.invalidateTags(tags, affected);
+      });
     }
   }
 
   /**
-   * Runs an action's handler (resolving its Setup Factory once per root injector on first use),
-   * tracking its `AbortController` for `reset()`. Never reads, writes, or invalidates any Cache Entry.
-   */
-  async runAction<TArgs, TData>(def: ActionDefinition<TArgs, TData>, args: TArgs): Promise<TData> {
-    const action = this.resolveSetup(def);
-    const controller = new AbortController();
-    this.activeWrites.add(controller);
-    try {
-      return this.interceptor
-        ? // Safe: the interceptor returns `TData` for `def`, bypassing the real handler and schema.
-          ((await this.interceptor.execute(def, args, { signal: controller.signal })) as TData)
-        : await action.handler(args, { signal: controller.signal });
-    } finally {
-      this.activeWrites.delete(controller);
-    }
-  }
-
-  /**
-   * Drops every cached entry, clears the Tag Index and idle set, bumps the monotonic epoch,
-   * disconnects every active Change Channel (cancelling pending coalescing timers), and aborts
-   * every in-flight query fetch and write. Safe when empty or on the server platform.
+   * Drops every cached entry and pending update, clears the Tag Index and idle set, bumps the
+   * monotonic epoch, disconnects every active Change Channel (cancelling pending coalescing
+   * timers), and aborts every in-flight query fetch and write. Safe when empty or on the server
+   * platform.
    */
   reset(): void {
     const controllers: AbortController[] = [...this.activeWrites];
@@ -374,8 +422,9 @@ export class QueryEngine {
     // Untracked: resetting writes entry and epoch signals and must not leak into a caller's reactive context.
     untracked(() => {
       this._epoch.update((n) => n + 1);
-      for (const cache of this.definitions.values()) {
-        for (const entry of cache.entries.values()) {
+      this.pendingUpdates.set([]);
+      for (const entries of this.definitions.values()) {
+        for (const entry of entries.values()) {
           this.clearPollTimer(entry);
           if (entry.controller) {
             controllers.push(entry.controller);
@@ -385,7 +434,7 @@ export class QueryEngine {
           entry.subscribers.clear();
           entry.evicted.set(true);
         }
-        cache.entries.clear();
+        entries.clear();
       }
       this.tagIndex.clear();
       this.idle.clear();
@@ -451,27 +500,27 @@ export class QueryEngine {
     }
   }
 
-  /**
-   * Runs `def`'s Setup Factory in this root injector, outside any caller's reactive context, so
-   * it may `inject()` and its signal reads track nothing.
-   */
-  private setUp(def: QueryDefinition<never, unknown>): DefinitionCache {
-    const query = untracked(() => runInInjectionContext(this.injector, def.setup));
-    const cache = { query, entries: new Map() };
-    this.definitions.set(def, cache);
-    return cache;
+  /** Every cached entry of a query definition or carrying a Typed Tag. */
+  private entriesOf(target: CacheUpdate['target']): CacheEntry<unknown>[] {
+    const entries =
+      typeof target === 'string'
+        ? this.tagIndex.get(target)
+        : this.definitions.get(target)?.values();
+    return [...(entries ?? [])];
   }
 
-  /** Runs a mutation's, action's, or channel's Setup Factory once in this root injector and caches the result. */
+  /**
+   * Runs any definition's Setup Factory once in this root injector and caches the result. Runs it
+   * outside any caller's reactive context, so it may `inject()` and its signal reads track nothing.
+   */
   private resolveSetup<T>(def: { readonly setup: () => T }): T {
-    const existing = this.setups.get(def);
-    if (existing !== undefined) {
-      // Safe: `setups` only stores the result returned by `def.setup()`.
-      return existing as T;
+    // Safe: `setups` only stores the result returned by `def.setup()`.
+    let setup = this.setups.get(def) as T | undefined;
+    if (!setup) {
+      setup = untracked(() => runInInjectionContext(this.injector, def.setup));
+      this.setups.set(def, setup);
     }
-    const resolved = untracked(() => runInInjectionContext(this.injector, def.setup));
-    this.setups.set(def, resolved);
-    return resolved;
+    return setup;
   }
 
   /**
@@ -489,7 +538,7 @@ export class QueryEngine {
     try {
       const data = await entry.run({ signal: controller.signal });
       if (entry.evicted()) return;
-      for (const error of entry.land(data)) this.reportUpdateError(error);
+      entry.land(data);
     } catch (error) {
       if (entry.evicted()) return;
       entry.fail(error);
@@ -509,13 +558,13 @@ export class QueryEngine {
   }
 
   /**
-   * Hands an error thrown by a confirmed update on landing data to Angular's `ErrorHandler`.
-   * In a microtask, so a handler that throws or resets the cache cannot disturb the settling fetch.
+   * Hands an error thrown by an update that ran again on newer data to Angular's `ErrorHandler`.
+   * In a microtask, so a handler that throws, writes signals or resets the cache cannot disturb the
+   * settlement or the read that ran the update.
    */
-  private reportUpdateError(error: unknown) {
+  private readonly reportUpdateError = (error: unknown) =>
     // Looked up here, not injected: an app's `ErrorHandler` may itself depend on this engine.
     queueMicrotask(() => this.injector.get(ErrorHandler).handleError(error));
-  }
 
   /** Returns the shortest active poll interval across all subscribers of `entry`, or `undefined`. */
   private effectivePollInterval(entry: CacheEntry<unknown>): number | undefined {

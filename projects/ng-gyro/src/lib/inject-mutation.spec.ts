@@ -1,8 +1,7 @@
-import { Component, inject, Injectable, PLATFORM_ID, type Signal } from '@angular/core';
+import { inject, Injectable, PLATFORM_ID, type Signal } from '@angular/core';
 import { TestBed } from '@angular/core/testing';
 import { type } from 'arktype';
 import { injectGyro } from './inject-gyro';
-import { injectMutation } from './inject-mutation';
 import {
   defineMutation,
   type MutationDefinition,
@@ -13,6 +12,7 @@ import { SchemaValidationError } from './schema-validation';
 import {
   controlledSubscribable,
   deferred,
+  mountMutation,
   mountQuery,
   queuedQuery,
   syncSubscribable,
@@ -29,17 +29,6 @@ interface Task {
 interface UpdateTaskInput {
   id: string;
   title: string;
-}
-
-/** Mounts a host component holding `injectMutation(def)`, returning its fixture and ref. */
-function mountMutation<TArgs, TData>(def: MutationDefinition<TArgs, TData>) {
-  @Component({ selector: 'lib-mutation-host', template: '' })
-  class Host {
-    readonly mutation = injectMutation(def);
-  }
-  const fixture = TestBed.createComponent(Host);
-  fixture.detectChanges();
-  return { fixture, ref: fixture.componentInstance.mutation };
 }
 
 /** Captures the four state signals of a `MutationRef` for concise assertions. */
