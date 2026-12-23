@@ -30,6 +30,7 @@ import { GYRO_CONFIG } from './config-token';
 import type { GyroCache } from './gyro-cache';
 import { ɵGYRO_CHANNEL_INTERCEPTOR, ɵGYRO_HANDLER_INTERCEPTOR } from './interceptor';
 import type { OptimisticContext, ResolvedMutation } from './mutation';
+import type { CacheableDefinition } from './paginated-query';
 import {
   normalizePollInterval,
   type PollIntervalInput,
@@ -59,7 +60,7 @@ interface ChannelRuntime {
  * Tag Index and the idle set, and runs fetches.
  * On the server platform it never calls a handler, so every entry stays `pending`; Setup
  * Factories still run, so definitions and their tags resolve the same on both platforms.
- * Internal; components reach it only through `injectQuery`, `injectMutation`, `injectAction` and `injectGyro`.
+ * Internal; components reach it only through `injectQuery`, `injectPaginatedQuery`, `injectMutation`, `injectAction` and `injectGyro`.
  */
 @Injectable({ providedIn: 'root' })
 export class QueryEngine {
@@ -73,13 +74,10 @@ export class QueryEngine {
   /** Monotonic generation bumped on `reset()`, so refs detach. */
   readonly epoch = this._epoch.asReadonly();
   /**
-   * Each query definition's entries, by args key. Keyed by the definition object itself, a
-   * definition's identity being its module export. `never` args admit every definition.
+   * Each query definition's entries, by args key, paginated or not. Keyed by the definition object
+   * itself, a definition's identity being its module export.
    */
-  private readonly definitions = new Map<
-    QueryDefinition<never, unknown>,
-    Map<string, CacheEntry<unknown>>
-  >();
+  private readonly definitions = new Map<object, Map<string, CacheEntry<unknown>>>();
   /** Resolved Setup Factory results for queries, mutations, actions, and channels, cached once per root injector. */
   private readonly setups = new Map<object, unknown>();
   /** Controllers for in-flight mutations and actions, aborted only by `reset()`. */
@@ -147,7 +145,7 @@ export class QueryEngine {
    * leaving can still put it back and evict it before this one subscribes: a caller tracks
    * `evicted` and looks up again when it flips, never subscribing to an entry out of the cache.
    */
-  entryFor<TArgs, TData>(def: QueryDefinition<TArgs, TData>, args: TArgs): CacheEntry<TData> {
+  entryFor<TArgs, TData>(def: CacheableDefinition<TArgs, TData>, args: TArgs): CacheEntry<TData> {
     const query = this.resolveSetup(def);
     const entries = this.definitions.get(def) ?? new Map<string, CacheEntry<unknown>>();
     this.definitions.set(def, entries);
@@ -160,10 +158,10 @@ export class QueryEngine {
     }
 
     const interceptor = this.interceptor;
-    const run = interceptor
-      ? // Safe: the interceptor returns `TData` for `def`, bypassing the real handler and schema.
-        (ctx: QueryContext) => interceptor.execute(def, args, ctx) as Promise<TData>
-      : (ctx: QueryContext) => query.handler(args, ctx);
+    // Safe: the entry passes a Page beside the signal whenever it has `pageRules`.
+    const handler = query.handler as (args: TArgs, ctx: QueryContext) => Promise<unknown>;
+    const run = (ctx: QueryContext) =>
+      interceptor ? interceptor.execute(def, args, ctx) : handler(args, ctx);
     const tags = query.tags(args);
     const targets: readonly unknown[] = [def, ...tags];
     const entry = new CacheEntry<TData>(
@@ -176,7 +174,8 @@ export class QueryEngine {
       computed(() => this.pendingUpdates().filter(({ target }) => targets.includes(target)), {
         equal: holdsSameItems,
       }),
-      this.reportUpdateError,
+      this.reportError,
+      'items' in query ? query : undefined,
     );
     entries.set(key, entry);
     // Created while these mutations are pending: its first load may read the server too early.
@@ -237,6 +236,17 @@ export class QueryEngine {
       if (entry.subscribers.get(subscriber) === next) return;
       entry.subscribers.set(subscriber, next);
       this.schedulePoll(entry);
+    });
+  }
+
+  /**
+   * Loads the next page of a paginated entry. Does nothing when there is none, which is always so on
+   * the server platform, or while a request for the entry is running.
+   */
+  loadMore(entry: CacheEntry<unknown>): void {
+    // Untracked: loading reads and writes entry signals, and must not leak into a caller's reactive context.
+    untracked(() => {
+      if (entry.hasMore() && !entry.isFetching()) void this.fetch(entry, true);
     });
   }
 
@@ -525,27 +535,31 @@ export class QueryEngine {
   }
 
   /**
-   * Runs the entry's handler once and never rejects. If the entry was evicted before settlement,
-   * the result or error is discarded completely. Otherwise the settlement lands in the entry,
-   * whatever subscribers moved on to meanwhile. If a `pendingRefetch` was queued mid-fetch,
-   * settlement re-enters `fetch` when subscribers remain, or marks the entry `stale` otherwise.
+   * Runs one request for the entry and never rejects: a refresh or, when `more`, the next page of a
+   * paginated list, which leaves staleness and the poll countdown alone. If the entry was evicted
+   * before settlement, the result or error is discarded completely. Otherwise the settlement lands
+   * in the entry, whatever subscribers moved on to meanwhile. If a `pendingRefetch` was queued
+   * mid-fetch, settlement refreshes when subscribers remain, or marks the entry `stale` otherwise.
    */
-  private async fetch<TData>(entry: CacheEntry<TData>) {
+  private async fetch(entry: CacheEntry<unknown>, more = false) {
     clearTimeout(entry.pollTimer);
-    entry.stale = false;
+    if (!more) entry.stale = false;
+    entry.isLoadingMore.set(more);
     entry.isFetching.set(true);
     const controller = new AbortController();
     entry.controller = controller;
+    const load = entry.prepareLoad(more);
     try {
-      const data = await entry.run({ signal: controller.signal });
+      const result = await entry.run({ signal: controller.signal, page: load.page });
       if (entry.evicted()) return;
-      entry.land(data);
+      entry.land(result, load);
     } catch (error) {
       if (entry.evicted()) return;
-      entry.fail(error);
+      entry.fail(error, load);
     }
     entry.controller = undefined;
-    entry.lastSettledAt = Date.now();
+    entry.isLoadingMore.set(false);
+    if (!more) entry.lastSettledAt = Date.now();
     if (entry.pendingRefetch) {
       entry.pendingRefetch = false;
       if (entry.subscribers.size > 0) {
@@ -559,11 +573,11 @@ export class QueryEngine {
   }
 
   /**
-   * Hands an error thrown by an update that ran again on newer data to Angular's `ErrorHandler`.
-   * In a microtask, so a handler that throws, writes signals or resets the cache cannot disturb the
-   * settlement or the read that ran the update.
+   * Hands an error no ref shows to Angular's `ErrorHandler`: one thrown by an update that ran again
+   * on newer data, or a next page's failure. In a microtask, so a handler that throws, writes
+   * signals or resets the cache cannot disturb the settlement or the read it came from.
    */
-  private readonly reportUpdateError = (error: unknown) =>
+  private readonly reportError = (error: unknown) =>
     // Looked up here, not injected: an app's `ErrorHandler` may itself depend on this engine.
     queueMicrotask(() => this.injector.get(ErrorHandler).handleError(error));
 

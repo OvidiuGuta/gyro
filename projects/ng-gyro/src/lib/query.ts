@@ -8,30 +8,40 @@ export interface QueryContext {
   readonly signal: AbortSignal;
 }
 
-/** What a Setup Factory returns, and what `defineQuery` takes directly when nothing needs injecting. */
-interface QueryConfig<
-  TArgs,
-  TReturn extends HandlerResult<unknown>,
-  TSchema extends StandardSchemaV1 | undefined,
-> {
-  readonly handler: (args: TArgs, ctx: QueryContext) => TReturn;
-  readonly tags?:
-    | readonly QueryTag<NoInfer<QueryData<TReturn, TSchema>>>[]
-    | ((args: NoInfer<TArgs>) => readonly QueryTag<NoInfer<QueryData<TReturn, TSchema>>>[]);
+/** The config fields every kind of query has, as `resolveConfig` reads them. */
+interface SharedConfig<TArgs, TContext> {
+  readonly handler: (args: TArgs, ctx: TContext) => HandlerResult<unknown>;
+  readonly tags?: readonly Tag[] | ((args: TArgs) => readonly Tag[]);
   /** Validates the handler's result before it reaches the cache; its output becomes `data`. */
-  readonly schema?: TSchema;
+  readonly schema?: StandardSchemaV1;
   /** Default fixed-delay polling interval in milliseconds; non-positive or non-finite values disable polling. */
   readonly pollIntervalMs?: number;
 }
 
-/** A query's data: the schema's output when it has one, otherwise what the handler resolves to. */
-type QueryData<TReturn, TSchema> = TSchema extends StandardSchemaV1
+/**
+ * What a Setup Factory returns, and what `defineQuery` takes directly when nothing needs injecting.
+ * `definePaginatedQuery` takes the same with a `TTag` and `TContext` of its own.
+ */
+export interface QueryConfig<
+  TArgs,
+  TReturn extends HandlerResult<unknown>,
+  TSchema extends StandardSchemaV1 | undefined,
+  TTag extends Tag = QueryTag<NoInfer<QueryData<TReturn, TSchema>>>,
+  TContext = QueryContext,
+> extends SharedConfig<TArgs, TContext> {
+  readonly handler: (args: TArgs, ctx: TContext) => TReturn;
+  readonly tags?: readonly TTag[] | ((args: NoInfer<TArgs>) => readonly TTag[]);
+  readonly schema?: TSchema;
+}
+
+/** What a query's request gives: the schema's output when it has one, otherwise what the handler resolves to. */
+export type QueryData<TReturn, TSchema> = TSchema extends StandardSchemaV1
   ? StandardSchemaV1.InferOutput<TSchema>
   : InferHandlerResult<TReturn>;
 
 /** A definition's config with its tags resolved to a function of the args. */
-export interface ResolvedQuery<TArgs, TData> {
-  readonly handler: (args: TArgs, ctx: QueryContext) => Promise<TData>;
+export interface ResolvedQuery<TArgs, TData, TContext = QueryContext> {
+  readonly handler: (args: TArgs, ctx: TContext) => Promise<TData>;
   /** The tags the entry for `args` belongs to. */
   readonly tags: (args: TArgs) => readonly Tag[];
   /** Normalized positive finite default polling interval in milliseconds, or `undefined` when disabled. */
@@ -50,7 +60,7 @@ export interface QueryDefinition<TArgs, TData> {
 /** Raw per-subscriber poll interval value before normalization. */
 export type PollIntervalInput = number | false | undefined;
 
-/** Options passed to `injectQuery` to configure per-subscriber behavior. */
+/** Options passed to `injectQuery` and `injectPaginatedQuery` to configure per-subscriber behavior. */
 export interface QueryOptions {
   /**
    * Fixed-delay polling interval in milliseconds for this subscriber, or a reactive getter/signal.
@@ -83,13 +93,35 @@ export interface QueryRef<TData> {
 }
 
 /** A handler's first parameter left untyped infers `unknown`, which means the query takes no args. */
-type InferredArgs<TArgs> = unknown extends TArgs ? void : TArgs;
+export type InferredArgs<TArgs> = unknown extends TArgs ? void : TArgs;
 
 /** Normalizes a poll interval to a positive finite number of milliseconds, or `undefined` when disabled. */
 export function normalizePollInterval(interval: PollIntervalInput): number | undefined {
   return typeof interval === 'number' && Number.isFinite(interval) && interval > 0
     ? interval
     : undefined;
+}
+
+/**
+ * Runs `config` if it is a Setup Factory, and resolves the fields both kinds of query share. The
+ * ones only a paginated query has pass through.
+ */
+export function resolveConfig<TArgs, TContext extends QueryContext>(
+  config: SharedConfig<TArgs, TContext> | (() => SharedConfig<TArgs, TContext>),
+) {
+  const {
+    handler,
+    tags = [],
+    schema,
+    pollIntervalMs,
+    ...rest
+  } = typeof config === 'function' ? config() : config;
+  return {
+    ...rest,
+    handler: wrapHandler(handler, schema),
+    tags: typeof tags === 'function' ? tags : () => tags,
+    pollIntervalMs: normalizePollInterval(pollIntervalMs),
+  };
 }
 
 /**
@@ -119,21 +151,10 @@ export function defineQuery<
   config: QueryConfig<TArgs, TReturn, TSchema> | (() => QueryConfig<TArgs, TReturn, TSchema>),
 ): QueryDefinition<InferredArgs<TArgs>, QueryData<TReturn, TSchema>> {
   return {
-    setup: () => {
-      const {
-        handler,
-        tags = [],
-        schema,
-        pollIntervalMs,
-      } = typeof config === 'function' ? config() : config;
-      // Safe: functions typed for `unknown` args accept the `undefined` a zero-arg query passes,
-      // and the wrapped handler resolves `QueryData`: the schema's output when there is a schema,
-      // the handler's own result otherwise.
-      return {
-        handler: wrapHandler(handler, schema),
-        tags: typeof tags === 'function' ? tags : () => tags,
-        pollIntervalMs: normalizePollInterval(pollIntervalMs),
-      } as ResolvedQuery<InferredArgs<TArgs>, QueryData<TReturn, TSchema>>;
-    },
+    // Safe: functions typed for `unknown` args accept the `undefined` a zero-arg query passes, and
+    // the wrapped handler resolves `QueryData`: the schema's output when there is a schema, the
+    // handler's own result otherwise.
+    setup: () =>
+      resolveConfig(config) as ResolvedQuery<InferredArgs<TArgs>, QueryData<TReturn, TSchema>>,
   };
 }

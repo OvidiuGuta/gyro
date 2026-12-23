@@ -39,6 +39,7 @@ export class App {
 
   protected readonly links = [
     { label: 'Tasks', path: '/' },
+    { label: 'Feed', path: '/feed' },
     { label: 'Table', path: '/table' },
   ];
   /** Marks a header link on its own path only, whatever filter or page number the URL carries. */

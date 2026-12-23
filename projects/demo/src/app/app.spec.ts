@@ -10,6 +10,7 @@ import { App } from './app';
 import { appConfig } from './app.config';
 import { routes } from './app.routes';
 import { TaskDetail } from './tasks/task-detail/task-detail';
+import { TaskFeed } from './tasks/task-feed/task-feed';
 import { TaskList } from './tasks/task-list/task-list';
 import { TaskTable } from './tasks/task-table/task-table';
 import * as tasksApi from './tasks/tasks.api';
@@ -62,9 +63,10 @@ describe('App', () => {
   it.each([
     { url: '/', current: 'Tasks' },
     { url: '/?status=open', current: 'Tasks' },
+    { url: '/feed', current: 'Feed' },
     { url: '/table?page=2', current: 'Table' },
   ])(
-    'links to the task list and the table in the header, marking $current at $url',
+    'links to the task list, the feed and the table in the header, marking $current at $url',
     async ({ url, current }) => {
       TestBed.configureTestingModule({ providers: [...appConfig.providers, provideGyroTesting()] });
       const fixture = TestBed.createComponent(App);
@@ -76,6 +78,7 @@ describe('App', () => {
       const links = [...element.querySelectorAll('header nav a')];
       expect(links.map((link) => [link.textContent?.trim(), link.getAttribute('href')])).toEqual([
         ['Tasks', '/'],
+        ['Feed', '/feed'],
         ['Table', '/table'],
       ]);
       const marked = links.filter((link) => link.hasAttribute('aria-current'));
@@ -600,6 +603,13 @@ describe('App routes', () => {
     const harness = await RouterTestingHarness.create();
 
     await harness.navigateByUrl('/', TaskList);
+  });
+
+  it('shows the task feed at /feed', async () => {
+    TestBed.configureTestingModule({ providers: [...appConfig.providers, provideGyroTesting()] });
+    const harness = await RouterTestingHarness.create();
+
+    await harness.navigateByUrl('/feed', TaskFeed);
   });
 
   it('shows the task table at /table, with the page bound from the URL', async () => {

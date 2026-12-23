@@ -1,0 +1,62 @@
+<main class="mx-auto max-w-2xl px-4 py-8">
+  <div class="mb-4 flex items-center justify-between gap-4">
+    <h1 class="text-lg font-semibold tracking-tight">Task feed</h1>
+    @if (tasks.lastResult(); as last) {
+      <span
+        class="rounded-md bg-violet-500/10 px-2 py-1 text-xs font-medium text-violet-300 tabular-nums"
+      >
+        {{ tasks.data()?.length }} of {{ last.total }}
+      </span>
+    }
+  </div>
+
+  @if (removeTask.status() === 'error') {
+    <p
+      role="alert"
+      class="mb-4 rounded-md border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-sm text-rose-300"
+    >
+      Could not delete the task.
+    </p>
+  }
+  @if (tasks.status() === 'error') {
+    <p
+      role="alert"
+      class="mb-4 rounded-md border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-sm text-rose-300"
+    >
+      Could not load tasks.
+    </p>
+  }
+
+  @if (tasks.data(); as list) {
+    <ul
+      class="divide-y divide-zinc-800 overflow-hidden rounded-lg border border-zinc-800 bg-zinc-900"
+    >
+      @for (task of list; track task.id) {
+        <li class="text-sm">
+          <app-task-row [task]="task" (remove)="removeTask.mutate(task.id)" />
+        </li>
+      } @empty {
+        <li class="px-3 py-2 text-sm">No tasks here.</li>
+      }
+    </ul>
+  } @else if (tasks.isLoading()) {
+    <p class="text-sm text-zinc-400">Loading tasks…</p>
+  }
+
+  @if (tasks.hasMore()) {
+    <div
+      [appInView]="tasks.lastResult()"
+      (inView)="tasks.loadMore()"
+      role="status"
+      class="flex h-12 items-center justify-center gap-2 text-sm font-medium text-violet-300"
+    >
+      @if (tasks.isLoadingMore()) {
+        <span
+          aria-hidden="true"
+          class="size-4 animate-spin rounded-full border-2 border-violet-500/25 border-t-violet-400"
+        ></span>
+        Loading more…
+      }
+    </div>
+  }
+</main>

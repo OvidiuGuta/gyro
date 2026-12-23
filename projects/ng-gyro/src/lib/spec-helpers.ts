@@ -2,8 +2,10 @@ import { Component, signal } from '@angular/core';
 import { TestBed } from '@angular/core/testing';
 import { type GyroHandle, injectGyro } from './inject-gyro';
 import { injectMutation } from './inject-mutation';
+import { injectPaginatedQuery } from './inject-paginated-query';
 import { injectQuery, type SKIP } from './inject-query';
 import type { MutationDefinition } from './mutation';
+import { definePaginatedQuery, type PaginatedQueryDefinition } from './paginated-query';
 import { defineQuery, type QueryDefinition, type QueryOptions } from './query';
 import type { Tag } from './tag';
 
@@ -87,6 +89,62 @@ export function mountWithArgs<TArgs, TData>(
   @Component({ selector: 'lib-query-args-host', template: '' })
   class Host {
     readonly query = injectQuery(def, args, options);
+  }
+  const fixture = TestBed.createComponent(Host);
+  fixture.detectChanges();
+  const setArgs = (next: TArgs | typeof SKIP) => {
+    args.set(next);
+    fixture.detectChanges();
+  };
+  return { fixture, ref: fixture.componentInstance.query, args, setArgs };
+}
+
+/** A Page Result of `queuedPaginatedQuery`. */
+export interface Letters {
+  readonly items: readonly string[];
+  readonly total?: number;
+}
+
+/**
+ * Builds a query paginated by skip/take, two items a page, that a short page ends. Its handler
+ * creates a controllable deferred per call and records the Page asked for.
+ */
+export function queuedPaginatedQuery<TArgs = void>(
+  options: {
+    readonly itemId?: (item: string) => unknown;
+    readonly pollIntervalMs?: number;
+  } = {},
+) {
+  const calls: ReturnType<typeof deferred<Letters>>[] = [];
+  const pages: { skip: number; take: number }[] = [];
+  const signals: AbortSignal[] = [];
+  const query = definePaginatedQuery({
+    ...options,
+    firstPage: { skip: 0, take: 2 },
+    handler: (_args: TArgs, { page, signal }) => {
+      const call = deferred<Letters>();
+      calls.push(call);
+      pages.push(page);
+      signals.push(signal);
+      return call.promise;
+    },
+    items: ({ items }) => items,
+    nextPage: ({ items }, { skip, take }) =>
+      items.length < take ? undefined : { skip: skip + take, take },
+  });
+  return { query, calls, pages, signals };
+}
+
+/** Mounts a host component reading a paginated `def` with reactive args, as `mountWithArgs` does. */
+export function mountPaginated<TArgs, TItem, TPage, TResult>(
+  def: PaginatedQueryDefinition<TArgs, TItem, TPage, TResult>,
+  initial: NoInfer<TArgs> | typeof SKIP,
+  options?: QueryOptions,
+) {
+  const args = signal<TArgs | typeof SKIP>(initial);
+  @Component({ selector: 'lib-paginated-query-host', template: '' })
+  class Host {
+    readonly query = injectPaginatedQuery(def, args, options);
   }
   const fixture = TestBed.createComponent(Host);
   fixture.detectChanges();

@@ -5,7 +5,13 @@
 import { HttpClient } from '@angular/common/http';
 import { inject } from '@angular/core';
 import type { AddTasksRequest, NewTask, SlowSetting, Task, TaskPage, TaskPatch } from '@gyro/mocks';
-import { defineAction, defineMutation, defineQuery, invalidationOnly } from 'ng-gyro';
+import {
+  defineAction,
+  defineMutation,
+  definePaginatedQuery,
+  defineQuery,
+  invalidationOnly,
+} from 'ng-gyro';
 import { placeTask } from './place-task';
 import { taskTags } from './task-tags';
 import { TaskSchema } from './task.schema';
@@ -49,6 +55,24 @@ export const page = defineQuery(() => {
       http.get<TaskPage>('/api/tasks', {
         params: { skip: (page - 1) * TABLE_PAGE_SIZE, take: TABLE_PAGE_SIZE },
       }),
+  };
+});
+
+/**
+ * Every task in one growing list, 20 more at a time, newest first, from `GET /api/tasks?skip=&take=`.
+ */
+export const feed = definePaginatedQuery(() => {
+  const http = inject(HttpClient);
+  return {
+    firstPage: { skip: 0, take: 20 },
+    tags: [taskTags.all()],
+    handler: (_args, { page }) => http.get<TaskPage>('/api/tasks', { params: page }),
+    items: ({ items }) => items,
+    // A short page is the last one.
+    nextPage: ({ items }, { skip, take }) =>
+      items.length < take ? undefined : { skip: skip + take, take },
+    // A task created meanwhile pushes one that is already loaded down into the next page.
+    itemId: ({ id }) => id,
   };
 });
 

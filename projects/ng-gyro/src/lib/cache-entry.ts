@@ -1,4 +1,5 @@
 import { computed, type Signal, signal, untracked } from '@angular/core';
+import type { AnyPageRules, PageContext } from './paginated-query';
 import type { QueryContext, QueryDefinition, QueryStatus } from './query';
 import type { Tag } from './tag';
 
@@ -17,6 +18,23 @@ export type CacheUpdate = EntryUpdate & {
   readonly target: QueryDefinition<never, unknown> | Tag;
 };
 
+/** Where a paginated list stands. It comes from server results only, so a Cache Update never changes it. */
+interface Paging {
+  /** The Page to load next, or `undefined` or `null` once the list has ended. */
+  readonly nextPage: unknown;
+  readonly lastResult: unknown;
+}
+
+/** One request for an entry's data. */
+interface Load {
+  /** Whether it is for the next page of a paginated list, and not for the data afresh. */
+  readonly more: boolean;
+  /** The Page to ask for, on a paginated query. */
+  readonly page: unknown;
+  /** The items a paginated query's result goes after: the server's list as this load started. */
+  readonly list: readonly unknown[];
+}
+
 /**
  * The shared record behind every ref to one definition and args. It holds the server's data and
  * owns the rules for changing it; the engine decides when to fetch, poll and evict.
@@ -33,7 +51,12 @@ export class CacheEntry<TData> {
   });
   readonly error = signal<unknown>(undefined);
   readonly status = signal<QueryStatus>('pending');
+  /** True while a request runs, for a next page too. */
   readonly isFetching = signal(false);
+  /** Where a paginated query's list stands, `undefined` until its first page has loaded. */
+  readonly paging = signal<Paging | undefined>(undefined);
+  /** True while a paginated query's next page loads. */
+  readonly isLoadingMore = signal(false);
   /** Set once the entry leaves the cache, so a ref still holding it looks its args up afresh. */
   readonly evicted = signal(false);
   /** Active subscribers mapped to their effective positive finite poll interval, or `undefined` when not polling. */
@@ -53,22 +76,40 @@ export class CacheEntry<TData> {
 
   /**
    * @param args the args this entry was created for
-   * @param run the definition's handler bound to this entry's args
+   * @param run the definition's handler bound to this entry's args. A paginated query's needs a Page
    * @param tags the tags resolved from this entry's args
    * @param pollIntervalMs normalized positive finite default polling interval, or `undefined` when disabled
    * @param removeFromDefinition drops this entry from its definition's entries, on eviction
    * @param pendingUpdates the pending updates that target this entry, oldest first
-   * @param reportError receives each error thrown by an update that is skipped because of it
+   * @param reportError receives each error thrown by an update that is skipped because of it, and
+   * each failure to load a next page
+   * @param pageRules how pages make this entry's list, on a paginated query only
    */
   constructor(
     readonly args: unknown,
-    readonly run: (ctx: QueryContext) => Promise<TData>,
+    readonly run: (ctx: QueryContext | PageContext<unknown>) => Promise<unknown>,
     readonly tags: readonly Tag[],
     readonly pollIntervalMs: number | undefined,
     readonly removeFromDefinition: () => void,
     readonly pendingUpdates: Signal<readonly CacheUpdate[]>,
     private readonly reportError: (error: unknown) => void,
+    private readonly pageRules?: AnyPageRules,
   ) {}
+
+  /** Whether a paginated list has a next page to load. False until its first page has loaded. */
+  hasMore(): boolean {
+    return this.paging()?.nextPage != null;
+  }
+
+  /** The load to run now: the next page of a paginated list when `more`, otherwise the data afresh. */
+  prepareLoad(more: boolean): Load {
+    return {
+      more,
+      page: more ? this.paging()?.nextPage : this.pageRules?.firstPage,
+      // Safe: a paginated query caches a list, and has loaded one when there is `more` of it.
+      list: more ? (this.serverData() as readonly unknown[]) : [],
+    };
+  }
 
   /**
    * Shows `value` at once as fresh, successful data. If a fetch is running, `value` also replaces
@@ -102,25 +143,45 @@ export class CacheEntry<TData> {
   }
 
   /**
-   * Stores the running fetch's result, with the confirmed updates made since it started on top.
+   * Stores the running fetch's result, with the confirmed updates made since it started on top. On a
+   * paginated query it is a Page Result, whose items go after the list that `load` started from.
    * An update that throws on that result is skipped. If a mutation's update changed it, a Trailing
-   * Refetch replaces that guess.
+   * Refetch replaces that guess. A next page leaves `status` and `error` as they were.
    */
-  land(data: TData): void {
+  land(result: unknown, load?: Load): void {
+    let data = result;
+    if (load && this.pageRules) {
+      const { items, nextPage, itemId } = this.pageRules;
+      const ids = new Set();
+      // With an `itemId`, an item stays only if its id makes the set of ids grow.
+      data = [...load.list, ...items(result)].filter(
+        (item) => !itemId || ids.size < ids.add(itemId(item)).size,
+      );
+      this.paging.set({ nextPage: nextPage(result, load.page), lastResult: result });
+    }
     // Read for the reason `change` gives.
     this.data();
-    this.serverData.set(this.applyAll(data, this.updatesSinceFetch));
+    // Safe: the handler's result, or the list of its items, is what this entry's query caches.
+    this.serverData.set(this.applyAll(data as TData, this.updatesSinceFetch));
     if (this.updatesSinceFetch.some(({ affected }) => affected?.has(this))) {
       this.pendingRefetch = true;
     }
     this.updatesSinceFetch = [];
+    if (load?.more) return;
     this.error.set(undefined);
     this.status.set('success');
   }
 
-  /** Reports the running fetch's error. Data already shown stays, updates made since it started included. */
-  fail(error: unknown): void {
+  /**
+   * Reports the running fetch's error. Data already shown stays, updates made since it started
+   * included. A next page leaves `status` and `error` as they were too.
+   */
+  fail(error: unknown, load?: Load): void {
     this.updatesSinceFetch = [];
+    if (load?.more) {
+      this.reportError(error);
+      return;
+    }
     this.error.set(error);
     this.status.set('error');
   }
