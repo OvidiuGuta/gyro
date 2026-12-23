@@ -581,6 +581,7 @@ describe('injectPaginatedQuery refreshing', () => {
     let version = 'old';
     const asked: (string | undefined)[] = [];
     const query = definePaginatedQuery({
+      // The cast says what a later cursor is, as the first one is missing.
       firstPage: undefined as string | undefined,
       handler: async (_args: unknown, { page }) => {
         asked.push(page);

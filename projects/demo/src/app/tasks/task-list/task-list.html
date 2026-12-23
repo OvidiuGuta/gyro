@@ -7,18 +7,11 @@
   <app-new-task-form [(title)]="newTitle" (add)="add($event)" class="mb-4 block" />
 
   @if (saveError(); as message) {
-    <p
-      role="alert"
-      class="mb-4 rounded-md border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-sm text-rose-300"
-    >
-      {{ message }}
-    </p>
+    <app-alert class="mb-4">{{ message }}</app-alert>
   }
 
   @if (tasks.status() === 'error') {
-    <p class="rounded-md border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-sm text-rose-300">
-      Could not load tasks.
-    </p>
+    <app-alert>Could not load tasks.</app-alert>
   } @else if (tasks.data(); as list) {
     <ul
       class="divide-y divide-zinc-800 overflow-hidden rounded-lg border border-zinc-800 bg-zinc-900"

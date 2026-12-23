@@ -11,12 +11,7 @@
   </div>
 
   @if (tasks.status() === 'error') {
-    <p
-      role="alert"
-      class="rounded-md border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-sm text-rose-300"
-    >
-      Could not load this page.
-    </p>
+    <app-alert>Could not load this page.</app-alert>
   } @else if (tasks.data(); as loaded) {
     <div class="overflow-hidden rounded-lg border border-zinc-800 bg-zinc-900">
       <table
@@ -42,16 +37,7 @@
                 }}</a>
               </td>
               <td class="px-3 py-2">
-                <span
-                  class="inline-flex items-center gap-1.5 rounded-md px-2 py-0.5 text-xs font-medium"
-                  [class.bg-emerald-500/10]="task.status === 'done'"
-                  [class.text-emerald-300]="task.status === 'done'"
-                  [class.bg-amber-500/10]="task.status === 'open'"
-                  [class.text-amber-300]="task.status === 'open'"
-                >
-                  <app-status-dot [status]="task.status" />
-                  {{ task.status }}
-                </span>
+                <app-status-badge [status]="task.status" [compact]="true" />
               </td>
               <td class="px-3 py-2 whitespace-nowrap text-zinc-400 tabular-nums">
                 {{ task.updatedAt | date: 'MMM d, HH:mm' }}

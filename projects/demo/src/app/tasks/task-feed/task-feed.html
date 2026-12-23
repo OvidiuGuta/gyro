@@ -11,20 +11,10 @@
   </div>
 
   @if (removeTask.status() === 'error') {
-    <p
-      role="alert"
-      class="mb-4 rounded-md border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-sm text-rose-300"
-    >
-      Could not delete the task.
-    </p>
+    <app-alert class="mb-4">Could not delete the task.</app-alert>
   }
   @if (tasks.status() === 'error') {
-    <p
-      role="alert"
-      class="mb-4 rounded-md border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-sm text-rose-300"
-    >
-      Could not load tasks.
-    </p>
+    <app-alert class="mb-4">Could not load tasks.</app-alert>
   }
 
   @if (tasks.data(); as list) {
@@ -45,13 +35,10 @@
 
   @if (tasks.loadMoreError()) {
     <!-- In place of the trigger, so scrolling does not ask for the page again. -->
-    <div
-      role="alert"
-      class="mt-4 flex items-center justify-between gap-4 rounded-md border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-sm text-rose-300"
-    >
+    <app-alert class="mt-4">
       Could not load more.
       <app-outline-button (click)="tasks.loadMore()">Retry</app-outline-button>
-    </div>
+    </app-alert>
   } @else if (tasks.hasMore()) {
     <div
       [appInView]="tasks.lastResult()"

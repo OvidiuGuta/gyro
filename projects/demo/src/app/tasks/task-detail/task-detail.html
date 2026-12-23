@@ -12,23 +12,13 @@
   </div>
 
   @if (task.status() === 'error') {
-    <p class="rounded-md border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-sm text-rose-300">
-      Could not load this task.
-    </p>
+    <app-alert>Could not load this task.</app-alert>
   } @else if (task.data(); as current) {
     <article class="rounded-lg border border-zinc-800 bg-zinc-900 p-4">
       <header class="mb-3 flex items-center justify-between gap-4">
         <h1 class="text-lg font-semibold tracking-tight">{{ current.title }}</h1>
         <div class="flex items-center gap-2">
-          <span
-            class="rounded-md px-2 py-1 text-xs font-medium"
-            [class.bg-emerald-500/10]="current.status === 'done'"
-            [class.text-emerald-300]="current.status === 'done'"
-            [class.bg-amber-500/10]="current.status === 'open'"
-            [class.text-amber-300]="current.status === 'open'"
-          >
-            {{ current.status }}
-          </span>
+          <app-status-badge [status]="current.status" />
           <app-outline-button (click)="toggleStatus()" [disabled]="update.isPending()">
             {{ current.status === 'done' ? 'Mark open' : 'Mark done' }}
           </app-outline-button>
@@ -63,11 +53,7 @@
       </form>
 
       @if (update.status() === 'error') {
-        <p
-          class="mt-3 rounded-md border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-sm text-rose-300"
-        >
-          Could not save changes.
-        </p>
+        <app-alert class="mt-3">Could not save changes.</app-alert>
       }
     </article>
   } @else {

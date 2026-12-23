@@ -3,7 +3,8 @@ import { Component, input, linkedSignal } from '@angular/core';
 import { RouterLink } from '@angular/router';
 import type { TaskPage } from '@gyro/mocks';
 import { injectQuery } from 'ng-gyro';
-import { StatusDot } from '../task-list/status-dot/status-dot';
+import { Alert } from '../../alert/alert';
+import { StatusBadge } from '../status-badge/status-badge';
 import * as tasks from '../tasks.api';
 import { PageLinks } from './page-links/page-links';
 
@@ -16,7 +17,7 @@ function parsePage(value: unknown): number {
 /** The `/table` page: every task, newest first, in numbered pages. */
 @Component({
   selector: 'app-task-table',
-  imports: [DatePipe, PageLinks, RouterLink, StatusDot],
+  imports: [Alert, DatePipe, PageLinks, RouterLink, StatusBadge],
   styleUrl: './task-table.css',
   templateUrl: './task-table.html',
 })

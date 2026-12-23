@@ -62,6 +62,7 @@ describe('definePaginatedQuery', () => {
 
   it('infers a cursor whose first Page is undefined', () => {
     const query = definePaginatedQuery({
+      // The cast says what a later cursor is, as the first one is missing.
       firstPage: undefined as string | undefined,
       handler: async (_args: void, { page }) => ({
         rows: rows(1),

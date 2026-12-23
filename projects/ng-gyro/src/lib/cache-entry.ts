@@ -63,7 +63,10 @@ export class CacheEntry<TData> {
   pendingRefetch = false;
   /** The controller whose `signal` the in-flight fetch's handler holds; unset once it settles. */
   controller: AbortController | undefined;
-  /** Timestamp (`Date.now()`) of the last fetch settlement (success or error) or `write`, for fixed-delay polling. */
+  /**
+   * Timestamp (`Date.now()`) of the last refresh settlement (success or error) or `write`, for
+   * fixed-delay polling. A next page does not change it.
+   */
   lastSettledAt: number | undefined;
   /** Handle of the last fixed-delay poll timer, cancelled on fetch start, zero subscribers, a hidden tab, reset, or the app's destruction. */
   pollTimer: ReturnType<typeof setTimeout> | undefined;

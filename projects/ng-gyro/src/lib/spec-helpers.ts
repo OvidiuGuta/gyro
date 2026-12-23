@@ -79,16 +79,18 @@ export function queuedQueryByArgs<TArgs, TData>(tags?: (args: TArgs) => readonly
   return { query: defineQuery({ handler, tags }), handler, calls, signals };
 }
 
-/** Mounts a host component reading `def` with reactive args, returning its fixture, ref, args and setter. */
-export function mountWithArgs<TArgs, TData>(
-  def: QueryDefinition<TArgs, TData>,
-  initial: NoInfer<TArgs> | typeof SKIP,
-  options?: QueryOptions,
+/**
+ * Mounts a host component whose ref `read` makes from reactive args, returning its fixture, ref,
+ * args and setter.
+ */
+function mountReading<TArgs, TRef>(
+  initial: TArgs | typeof SKIP,
+  read: (args: () => TArgs | typeof SKIP) => TRef,
 ) {
-  const args = signal<TArgs | typeof SKIP>(initial);
+  const args = signal(initial);
   @Component({ selector: 'lib-query-args-host', template: '' })
   class Host {
-    readonly query = injectQuery(def, args, options);
+    readonly query = read(args);
   }
   const fixture = TestBed.createComponent(Host);
   fixture.detectChanges();
@@ -97,6 +99,15 @@ export function mountWithArgs<TArgs, TData>(
     fixture.detectChanges();
   };
   return { fixture, ref: fixture.componentInstance.query, args, setArgs };
+}
+
+/** Mounts a host component reading `def` with reactive args, returning what `mountReading` does. */
+export function mountWithArgs<TArgs, TData>(
+  def: QueryDefinition<TArgs, TData>,
+  initial: NoInfer<TArgs> | typeof SKIP,
+  options?: QueryOptions,
+) {
+  return mountReading(initial, (args) => injectQuery(def, args, options));
 }
 
 /** A Page Result of `queuedPaginatedQuery`. */
@@ -142,18 +153,7 @@ export function mountPaginated<TArgs, TItem, TPage, TResult>(
   initial: NoInfer<TArgs> | typeof SKIP,
   options?: QueryOptions,
 ) {
-  const args = signal<TArgs | typeof SKIP>(initial);
-  @Component({ selector: 'lib-paginated-query-host', template: '' })
-  class Host {
-    readonly query = injectPaginatedQuery(def, args, options);
-  }
-  const fixture = TestBed.createComponent(Host);
-  fixture.detectChanges();
-  const setArgs = (next: TArgs | typeof SKIP) => {
-    args.set(next);
-    fixture.detectChanges();
-  };
-  return { fixture, ref: fixture.componentInstance.query, args, setArgs };
+  return mountReading(initial, (args) => injectPaginatedQuery(def, args, options));
 }
 
 /** A hand-crafted structural Subscribable the test drives by hand (no RxJS). */

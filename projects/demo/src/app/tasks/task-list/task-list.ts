@@ -1,6 +1,7 @@
 import { Component, ErrorHandler, inject, input, signal } from '@angular/core';
 import type { Task } from '@gyro/mocks';
 import { injectGyro, injectMutation, injectQuery } from 'ng-gyro';
+import { Alert } from '../../alert/alert';
 import * as tasks from '../tasks.api';
 import { replaceTemporary, replaceTemporaryInFeed } from '../temporary-task';
 import { NewTaskForm } from './new-task-form/new-task-form';
@@ -15,7 +16,7 @@ function parseStatus(value: unknown): Task['status'] | undefined {
 /** The `/` page: lists the tasks of the chosen status tab, and creates and deletes tasks. */
 @Component({
   selector: 'app-task-list',
-  imports: [NewTaskForm, StatusTabs, TaskRow],
+  imports: [Alert, NewTaskForm, StatusTabs, TaskRow],
   styleUrl: './task-list.css',
   templateUrl: './task-list.html',
 })

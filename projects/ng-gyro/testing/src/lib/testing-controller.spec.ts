@@ -1044,6 +1044,7 @@ describe('provideGyroTesting & GyroTestingController', () => {
 
     it('matches on args in match() and expectNone(), and hands out the first cursor of a zero-arg query', () => {
       const messages = definePaginatedQuery({
+        // The cast says what a later cursor is, as the first one is missing.
         firstPage: undefined as string | undefined,
         handler: (_args, _ctx): Promise<{ ids: number[]; cursor: string | null }> =>
           Promise.reject(new Error('real handler must not run')),
