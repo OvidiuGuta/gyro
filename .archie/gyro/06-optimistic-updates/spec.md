@@ -97,7 +97,7 @@ Exports of `ng-gyro`:
 
 - `defineTag<TData>(name)` and `defineTag<TData, TArgs>(factory)` return a Typed Tag. The existing calls without type arguments still return a plain tag. `Tag` stays the type of any tag, `TypedTag<TData>` is new, and `invalidates`, `invalidate` and `reconnectTags` accept both.
 - `invalidationOnly(tag)` marks a Typed Tag on a query of another shape. It is needed only there.
-- `defineQuery`'s `tags` accepts plain tags, Typed Tags whose data type is exactly the query's, and invalidation-only tags. Existing inference, including a schema's output type, is unchanged.
+- `defineQuery`'s `tags` accepts plain tags, Typed Tags whose data type is exactly the query's (an extra optional field inside a `Map`'s or `Set`'s values is not caught), and invalidation-only tags. Existing inference, including a schema's output type, is unchanged.
 - One shared cache interface, extended by `GyroHandle` and `ChannelEventContext`:
   - `update(query, (data, args) => data)` and `update(typedTag, (data) => data)`
   - `getQueryData(query, args)`, or `getQueryData(query)` for a zero-arg query, returning the data or `undefined`

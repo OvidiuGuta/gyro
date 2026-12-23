@@ -1,5 +1,14 @@
-import { Component, DOCUMENT, PLATFORM_ID, signal, type Signal } from '@angular/core';
+import {
+  Component,
+  createComponent,
+  DOCUMENT,
+  PLATFORM_ID,
+  provideZonelessChangeDetection,
+  signal,
+  type Signal,
+} from '@angular/core';
 import { TestBed } from '@angular/core/testing';
+import { createApplication } from '@angular/platform-browser';
 import { type } from 'arktype';
 import { type QueryOptions } from '../public-api';
 import { provideGyro } from './config';
@@ -376,6 +385,36 @@ describe('defineQuery polling and core fixed-delay lifecycle', () => {
     await vi.advanceTimersByTimeAsync(5000);
     expect(handler).toHaveBeenCalledTimes(1);
   });
+
+  it.each([
+    { when: 'the next poll is waiting', running: false },
+    { when: 'a poll is running', running: true },
+  ])(
+    'stops polling when the app is destroyed while $when, even for a component left undestroyed',
+    async ({ running }) => {
+      const { query, handler, calls } = polledQueuedQuery<Task[]>({ pollIntervalMs: 1000 });
+      @Component({ selector: 'lib-left-behind-host', template: '' })
+      class Host {
+        readonly query = injectQuery(query);
+      }
+      const app = await createApplication({ providers: [provideZonelessChangeDetection()] });
+      // Created by hand and never attached to the app, so destroying the app does not destroy it.
+      const host = createComponent(Host, { environmentInjector: app.injector });
+      host.changeDetectorRef.detectChanges();
+      calls[0].resolve([{ id: '1', title: 'v1' }]);
+      await flushMicrotasks();
+      if (running) await vi.advanceTimersByTimeAsync(1000);
+      const requests = handler.mock.calls.length;
+      expect(requests).toBe(running ? 2 : 1);
+
+      app.destroy();
+      if (running) calls[1].resolve([{ id: '1', title: 'v2' }]);
+      await flushMicrotasks();
+
+      await vi.advanceTimersByTimeAsync(5000);
+      expect(handler).toHaveBeenCalledTimes(requests);
+    },
+  );
 
   it('schedules no poll timers and runs no fetches on the server platform (SSR)', async () => {
     TestBed.configureTestingModule({

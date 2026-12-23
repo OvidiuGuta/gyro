@@ -487,11 +487,10 @@ export class QueryEngine {
 
   /**
    * Forgets an idle entry: out of the idle set, its definition's entries and the Tag Index, and
-   * flagged evicted for any ref that looked it up but has not subscribed yet.
+   * flagged evicted for any ref that looked it up but has not subscribed yet. It needs no poll
+   * cleanup, as its last subscriber leaving stopped that.
    */
   private evict(entry: CacheEntry<unknown>) {
-    this.pollingEntries.delete(entry);
-    clearTimeout(entry.pollTimer);
     this.idle.delete(entry);
     entry.removeFromDefinition();
     entry.evicted.set(true);
@@ -603,8 +602,8 @@ export class QueryEngine {
   /**
    * Schedules the next fixed-delay poll tick for `entry` based on `lastSettledAt`.
    * Fetches immediately when overdue (`remaining <= 0`); otherwise schedules a single `setTimeout`.
-   * The tick checks nothing: a fetch starting, the last subscriber leaving, the tab hiding, an
-   * eviction and a reset all clear the timer.
+   * The tick checks nothing: a fetch starting, the last subscriber leaving, the tab hiding, a
+   * reset and the app's destruction all clear the timer.
    */
   private schedulePoll(entry: CacheEntry<unknown>) {
     clearTimeout(entry.pollTimer);
@@ -612,6 +611,7 @@ export class QueryEngine {
     if (
       interval === undefined ||
       this.isServer ||
+      this.destroyed ||
       entry.subscribers.size === 0 ||
       entry.evicted()
     ) {

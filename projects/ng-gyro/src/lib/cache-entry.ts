@@ -46,7 +46,7 @@ export class CacheEntry<TData> {
   controller: AbortController | undefined;
   /** Timestamp (`Date.now()`) of the last fetch settlement (success or error) or `write`, for fixed-delay polling. */
   lastSettledAt: number | undefined;
-  /** Handle of the last fixed-delay poll timer, cancelled on fetch start, zero subscribers, a hidden tab, eviction, or reset. */
+  /** Handle of the last fixed-delay poll timer, cancelled on fetch start, zero subscribers, a hidden tab, reset, or the app's destruction. */
   pollTimer: ReturnType<typeof setTimeout> | undefined;
   /** The confirmed updates made since the running fetch started, oldest first, to apply to its result. */
   private updatesSinceFetch: EntryUpdate[] = [];
