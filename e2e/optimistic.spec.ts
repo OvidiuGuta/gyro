@@ -131,7 +131,7 @@ test('a new task shows in the list before the server answers, then becomes the s
   await tab(page, 'Open').click();
 
   await page.getByLabel('New task').fill('Fresh task');
-  await page.getByRole('button', { name: 'Add' }).click();
+  await page.getByRole('button', { name: 'Add', exact: true }).click();
 
   await expect(rows(page)).toHaveText([...openTitles, 'Fresh task']);
   await expectCounts(page, openTitles.length + 1, doneTitles.length);

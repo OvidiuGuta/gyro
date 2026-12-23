@@ -397,23 +397,26 @@ describe('App', () => {
     });
   });
 
+  /** Mounts the app with the seed tasks and returns ways to reach the buttons of one toolbar group. */
+  function mountToolbarGroup(group: 'Saves' | 'Pages') {
+    TestBed.configureTestingModule({
+      providers: [...appConfig.providers, provideGyroTesting(stub(tasksApi.list, [...tasks]))],
+    });
+    const fixture = TestBed.createComponent(App);
+    fixture.detectChanges();
+    const element: HTMLElement = fixture.nativeElement;
+    const button = (label: string) => {
+      const found = [...element.querySelectorAll(`[aria-label="${group}"] button`)].find(
+        (candidate) => candidate.textContent?.trim() === label,
+      );
+      if (!(found instanceof HTMLButtonElement)) throw new Error(`Expected button "${label}"`);
+      return found;
+    };
+    return { fixture, element, button, gyro: TestBed.inject(GyroTestingController) };
+  }
+
   describe('Saves toolbar group', () => {
-    function mountToolbar() {
-      TestBed.configureTestingModule({
-        providers: [...appConfig.providers, provideGyroTesting(stub(tasksApi.list, [...tasks]))],
-      });
-      const fixture = TestBed.createComponent(App);
-      fixture.detectChanges();
-      const element: HTMLElement = fixture.nativeElement;
-      const button = (label: string) => {
-        const found = [...element.querySelectorAll('[aria-label="Saves"] button')].find(
-          (candidate) => candidate.textContent?.trim() === label,
-        );
-        if (!(found instanceof HTMLButtonElement)) throw new Error(`Expected button "${label}"`);
-        return found;
-      };
-      return { fixture, element, button, gyro: TestBed.inject(GyroTestingController) };
-    }
+    const mountToolbar = () => mountToolbarGroup('Saves');
 
     it('turns slow saves on and off, showing the setting the server confirmed', async () => {
       const { fixture, button, gyro } = mountToolbar();
@@ -470,6 +473,96 @@ describe('App', () => {
         );
       });
       expect(button('Slow saves').getAttribute('aria-pressed')).toBe('false');
+    });
+  });
+
+  describe('Pages toolbar group', () => {
+    const mountToolbar = () => mountToolbarGroup('Pages');
+
+    it('adds 100 tasks, which reach the list and the header count with no reload', async () => {
+      const { fixture, element, button, gyro } = mountToolbar();
+      await TestBed.inject(Router).navigateByUrl('/');
+      await fixture.whenStable();
+      expect(element.querySelectorAll('li')).toHaveLength(tasks.length);
+      const added = Array.from({ length: 100 }, (_, index): Task => ({
+        ...tasks[1],
+        id: String(index + 4),
+        title: `Task ${index + 4}`,
+      }));
+      gyro.clearStub(tasksApi.list);
+
+      button('Add 100 tasks').click();
+      gyro.expectOne(tasksApi.addTasks, { count: 100 }).flush(null);
+      await vi.waitFor(() => gyro.expectOne(tasksApi.list).flush([...tasks, ...added]));
+
+      await vi.waitFor(async () => {
+        await fixture.whenStable();
+        expect(element.querySelectorAll('li')).toHaveLength(103);
+        expect(element.querySelector('[data-status-count="open"]')?.textContent).toBe('102');
+      });
+      gyro.verify();
+    });
+
+    it('turns slow pages on and off, showing the setting the server confirmed', async () => {
+      const { fixture, button, gyro } = mountToolbar();
+      const pressed = () => button('Slow pages').getAttribute('aria-pressed');
+      expect(pressed()).toBe('false');
+
+      button('Slow pages').click();
+      gyro.expectOne(tasksApi.setSlowPages, { enabled: true }).flush({ enabled: true });
+      await vi.waitFor(async () => {
+        await fixture.whenStable();
+        expect(pressed()).toBe('true');
+        expect(button('Slow pages').disabled).toBe(false);
+      });
+
+      button('Slow pages').click();
+      gyro.expectOne(tasksApi.setSlowPages, { enabled: false }).flush({ enabled: false });
+      await vi.waitFor(async () => {
+        await fixture.whenStable();
+        expect(pressed()).toBe('false');
+      });
+      gyro.verify();
+    });
+
+    it('asks the server to fail the next page', () => {
+      const { button, gyro } = mountToolbar();
+
+      button('Fail next page').click();
+
+      gyro.expectOne(tasksApi.failNextPage).flush(null);
+      gyro.verify();
+    });
+
+    it.each([
+      {
+        label: 'Add 100 tasks',
+        fail: (gyro: GyroTestingController) =>
+          gyro.expectOne(tasksApi.addTasks, { count: 100 }).error(new Error('Down')),
+        message: 'Could not add tasks',
+      },
+      {
+        label: 'Slow pages',
+        fail: (gyro: GyroTestingController) =>
+          gyro.expectOne(tasksApi.setSlowPages, { enabled: true }).error(new Error('Down')),
+        message: 'Could not change how pages load',
+      },
+      {
+        label: 'Fail next page',
+        fail: (gyro: GyroTestingController) =>
+          gyro.expectOne(tasksApi.failNextPage).error(new Error('Down')),
+        message: 'Could not change how pages load',
+      },
+    ])('shows an error when "$label" cannot reach the server', async ({ label, fail, message }) => {
+      const { fixture, element, button, gyro } = mountToolbar();
+
+      button(label).click();
+      fail(gyro);
+
+      await vi.waitFor(async () => {
+        await fixture.whenStable();
+        expect(element.querySelector('[role="alert"]')?.textContent).toContain(message);
+      });
     });
   });
 });

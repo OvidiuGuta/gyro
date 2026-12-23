@@ -53,32 +53,50 @@ let taskStore = seededTasks();
 /** The highest task id given out so far. It never goes down on a delete, so no id is used twice. */
 let lastTaskId = tasks.length;
 
-/** How long a save takes while slow saves is on: long enough to see the app wait. */
-const SLOW_SAVE_MS = 1500;
+/** How long a save or a page takes while its slow setting is on: long enough to see the app wait. */
+const SLOW_ANSWER_MS = 1500;
 
-/** How the store answers saves, set through `/api/sim/*`. Reads and realtime simulations ignore it. */
-interface SaveSettings {
+/** What the store can be told to answer late or fail: saves, and skip/take reads of the list. */
+type RequestKind = 'save' | 'page';
+
+/** How the store answers one kind of request, set through `/api/sim/*`. */
+interface AnswerSettings {
   slow: boolean;
   failNext: boolean;
 }
 
-const defaultSaveSettings = (): SaveSettings => ({ slow: false, failNext: false });
+const defaultAnswerSettings = (): Record<RequestKind, AnswerSettings> => ({
+  save: { slow: false, failNext: false },
+  page: { slow: false, failNext: false },
+});
 
-let saveSettings = defaultSaveSettings();
+/** Other reads and realtime simulations ignore these. */
+let answerSettings = defaultAnswerSettings();
 
 /**
- * Puts the store back to the seed tasks and the ids that follow them, and turns its save settings
- * off. The Vitest setup calls it after every test.
+ * Puts the store back to the seed tasks and the ids that follow them, and turns its save and page
+ * settings off. The Vitest setup calls it after every test.
  */
 export function resetTaskStore(): void {
   taskStore = seededTasks();
   lastTaskId = tasks.length;
-  saveSettings = defaultSaveSettings();
+  answerSettings = defaultAnswerSettings();
 }
 
-/** Body of `POST /api/sim/slow-saves`, which answers with the same shape. */
-export interface SlowSavesSetting {
+/** Body of `POST /api/sim/slow-saves` and `/api/sim/slow-pages`, which answer with the same shape. */
+export interface SlowSetting {
   readonly enabled: boolean;
+}
+
+/** Body of `POST /api/sim/add-tasks`: how many tasks to create. */
+export interface AddTasksRequest {
+  readonly count: number;
+}
+
+/** One page of tasks from `GET /api/tasks?skip=&take=`; `total` counts the tasks of every page. */
+export interface TaskPage {
+  readonly items: Task[];
+  readonly total: number;
 }
 
 /** Fields `POST /api/tasks` takes to create a task, which starts open. */
@@ -101,6 +119,11 @@ function createTask({ title }: NewTask): Task {
   };
   taskStore.push(created);
   return created;
+}
+
+/** The tasks with the given status, or every task without one, in store order: oldest first. */
+function tasksWithStatus(status: string | null): readonly Task[] {
+  return status === null ? taskStore : taskStore.filter((task) => task.status === status);
 }
 
 /** Returns false when the store holds no such task. */
@@ -128,27 +151,55 @@ function patchTask(id: string, patch: TaskPatch): Task | undefined {
 }
 
 /**
- * Answers one save under the settings in force when it arrives: late when saves are slow, and with
- * a 500 instead of running `save` when this is the save to fail. Every save handler goes through it.
+ * Answers one request under its kind's settings in force when it arrives: late when they are slow,
+ * and with a 500 instead of running `respond` when this is the request to fail. Every save and every
+ * skip/take read goes through it.
  */
-async function answerSave<TResponse extends Response>(
-  save: () => TResponse,
+async function answerAs<TResponse extends Response>(
+  kind: RequestKind,
+  respond: () => TResponse,
 ): Promise<TResponse | HttpResponse<null>> {
-  const { slow, failNext } = saveSettings;
-  saveSettings.failNext = false;
-  if (slow) await delay(SLOW_SAVE_MS);
-  return failNext ? new HttpResponse(null, { status: 500 }) : save();
+  const settings = answerSettings[kind];
+  const { slow, failNext } = settings;
+  settings.failNext = false;
+  if (slow) await delay(SLOW_ANSWER_MS);
+  return failNext ? new HttpResponse(null, { status: 500 }) : respond();
 }
+
+/** The two simulation endpoints that change how one kind of request is answered. */
+const answerSettingHandlers = (kind: RequestKind) => [
+  http.post<never, SlowSetting>(`/api/sim/slow-${kind}s`, async ({ request }) => {
+    const { enabled } = await request.json();
+    answerSettings[kind].slow = enabled;
+    return HttpResponse.json({ enabled });
+  }),
+  http.post(`/api/sim/fail-next-${kind}`, () => {
+    answerSettings[kind].failNext = true;
+    return new HttpResponse(null, { status: 204 });
+  }),
+];
 
 /** HTTP-only request handlers of the fake API, safe for Node Vitest (`msw/node`). */
 export const handlers = [
-  // In store order, which is id order: a new task goes last and an edit keeps a task's place.
-  // `?status=` filters the list.
+  // `?status=` filters the list. Without `?skip=&take=` it comes whole, in store order, which is id
+  // order: a new task goes last and an edit keeps a task's place. With them it is a `TaskPage`,
+  // newest first.
   http.get('/api/tasks', ({ request }) => {
-    const status = new URL(request.url).searchParams.get('status');
-    return HttpResponse.json(
-      status === null ? taskStore : taskStore.filter((task) => task.status === status),
-    );
+    const query = new URL(request.url).searchParams;
+    const status = query.get('status');
+    const skip = query.get('skip');
+    const take = query.get('take');
+    if (skip === null || take === null) return HttpResponse.json(tasksWithStatus(status));
+
+    return answerAs('page', () => {
+      const newestFirst = [...tasksWithStatus(status)].reverse();
+      const start = Number(skip);
+      const page: TaskPage = {
+        items: newestFirst.slice(start, start + Number(take)),
+        total: newestFirst.length,
+      };
+      return HttpResponse.json(page);
+    });
   }),
   http.get<{ id: string }>('/api/tasks/:id', ({ params }) => {
     const task = findTaskById(params.id);
@@ -156,27 +207,25 @@ export const handlers = [
   }),
   http.patch<{ id: string }, TaskPatch>('/api/tasks/:id', async ({ params, request }) => {
     const patch = await request.json();
-    return answerSave(() => {
+    return answerAs('save', () => {
       const updated = patchTask(params.id, patch);
       return updated ? HttpResponse.json(updated) : new HttpResponse(null, { status: 404 });
     });
   }),
   http.post<never, NewTask>('/api/tasks', async ({ request }) => {
     const newTask = await request.json();
-    return answerSave(() => HttpResponse.json(createTask(newTask), { status: 201 }));
+    return answerAs('save', () => HttpResponse.json(createTask(newTask), { status: 201 }));
   }),
   http.delete<{ id: string }>('/api/tasks/:id', ({ params }) =>
-    answerSave(() => new HttpResponse(null, { status: deleteTask(params.id) ? 204 : 404 })),
+    answerAs('save', () => new HttpResponse(null, { status: deleteTask(params.id) ? 204 : 404 })),
   ),
-  http.post<never, SlowSavesSetting>('/api/sim/slow-saves', async ({ request }) => {
-    const { enabled } = await request.json();
-    saveSettings.slow = enabled;
-    return HttpResponse.json({ enabled });
-  }),
-  http.post('/api/sim/fail-next-save', () => {
-    saveSettings.failNext = true;
+  http.post<never, AddTasksRequest>('/api/sim/add-tasks', async ({ request }) => {
+    const { count } = await request.json();
+    for (let added = 0; added < count; added++) createTask({ title: `Task ${lastTaskId + 1}` });
     return new HttpResponse(null, { status: 204 });
   }),
+  ...answerSettingHandlers('save'),
+  ...answerSettingHandlers('page'),
 ];
 
 /** Builds browser-only realtime MSW handlers against the shared in-memory `taskStore`. */

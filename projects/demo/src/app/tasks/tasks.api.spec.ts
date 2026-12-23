@@ -465,3 +465,60 @@ describe('tasks.failNextSave', () => {
     httpTesting.verify();
   });
 });
+
+describe('tasks.addTasks', () => {
+  it('adds as many tasks as asked to the list the mocks serve', async () => {
+    TestBed.configureTestingModule({ providers: [provideHttpClient(withFetch())] });
+
+    await testDefinition(tasks.addTasks).run({ count: 100 });
+
+    const all = await testDefinition(tasks.list).run(undefined);
+    expect(all.slice(0, seed.length)).toEqual(seed);
+    expect(all).toHaveLength(seed.length + 100);
+  });
+
+  it('invalidates the task lists', () => {
+    TestBed.configureTestingModule({
+      providers: [provideHttpClient(), provideHttpClientTesting()],
+    });
+
+    expect(testDefinition(tasks.addTasks).invalidates({ count: 100 }, null)).toEqual([
+      taskTags.all(),
+    ]);
+  });
+});
+
+describe('tasks.setSlowPages', () => {
+  it('posts the wanted setting to /api/sim/slow-pages and resolves the one in force', async () => {
+    TestBed.configureTestingModule({
+      providers: [provideHttpClient(), provideHttpClientTesting()],
+    });
+    const httpTesting = TestBed.inject(HttpTestingController);
+
+    const pending = testDefinition(tasks.setSlowPages).run({ enabled: true });
+    const req = httpTesting.expectOne('/api/sim/slow-pages');
+    expect(req.request.method).toBe('POST');
+    expect(req.request.body).toEqual({ enabled: true });
+    req.flush({ enabled: true });
+
+    await expect(pending).resolves.toEqual({ enabled: true });
+    httpTesting.verify();
+  });
+});
+
+describe('tasks.failNextPage', () => {
+  it('posts to /api/sim/fail-next-page', async () => {
+    TestBed.configureTestingModule({
+      providers: [provideHttpClient(), provideHttpClientTesting()],
+    });
+    const httpTesting = TestBed.inject(HttpTestingController);
+
+    const pending = testDefinition(tasks.failNextPage).run();
+    const req = httpTesting.expectOne('/api/sim/fail-next-page');
+    expect(req.request.method).toBe('POST');
+    req.flush(null, { status: 204, statusText: 'No Content' });
+
+    await expect(pending).resolves.toBeNull();
+    httpTesting.verify();
+  });
+});

@@ -4,7 +4,7 @@
  */
 import { HttpClient } from '@angular/common/http';
 import { inject } from '@angular/core';
-import type { NewTask, SlowSavesSetting, Task, TaskPatch } from '@gyro/mocks';
+import type { AddTasksRequest, NewTask, SlowSetting, Task, TaskPatch } from '@gyro/mocks';
 import { defineAction, defineMutation, defineQuery } from 'ng-gyro';
 import { placeTask } from './place-task';
 import { taskTags } from './task-tags';
@@ -116,19 +116,37 @@ export const simulateRealtime = defineAction(() => {
   };
 });
 
-/** Turns the mock server's slow saves on or off (`POST /api/sim/slow-saves`), resolving the setting now in force. */
-export const setSlowSaves = defineAction(() => {
+/** Adds many tasks at once to the mock server (`POST /api/sim/add-tasks`), refreshing every list. */
+export const addTasks = defineMutation(() => {
   const http = inject(HttpClient);
   return {
-    handler: (setting: SlowSavesSetting) =>
-      http.post<SlowSavesSetting>('/api/sim/slow-saves', setting),
+    handler: (request: AddTasksRequest) => http.post<null>('/api/sim/add-tasks', request),
+    invalidates: [taskTags.all()],
   };
 });
 
-/** Makes the mock server answer the next save with a 500 (`POST /api/sim/fail-next-save`). */
-export const failNextSave = defineAction(() => {
-  const http = inject(HttpClient);
-  return {
-    handler: () => http.post<null>('/api/sim/fail-next-save', null),
-  };
-});
+/** An action that turns one of the mock server's slow settings on or off, resolving the setting now in force. */
+const defineSlowSetting = (path: string) =>
+  defineAction(() => {
+    const http = inject(HttpClient);
+    return { handler: (setting: SlowSetting) => http.post<SlowSetting>(path, setting) };
+  });
+
+/** An action that makes the mock server answer the next request of one kind with a 500. */
+const defineFailNext = (path: string) =>
+  defineAction(() => {
+    const http = inject(HttpClient);
+    return { handler: () => http.post<null>(path, null) };
+  });
+
+/** Turns slow saves on or off. */
+export const setSlowSaves = defineSlowSetting('/api/sim/slow-saves');
+
+/** Fails the next save. */
+export const failNextSave = defineFailNext('/api/sim/fail-next-save');
+
+/** Turns slow skip/take reads of the task list on or off. */
+export const setSlowPages = defineSlowSetting('/api/sim/slow-pages');
+
+/** Fails the next skip/take read of the task list. */
+export const failNextPage = defineFailNext('/api/sim/fail-next-page');

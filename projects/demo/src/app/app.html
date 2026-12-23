@@ -37,9 +37,9 @@
     <div role="group" aria-label="Saves" class="flex flex-wrap items-center gap-2">
       <span class="mr-1 text-xs font-medium tracking-wide text-zinc-400 uppercase">Saves</span>
       <app-outline-button
-        (click)="toggleSlowSaves()"
-        [disabled]="setSlowSaves.isPending()"
-        [pressed]="slowSavesOn()"
+        (click)="slowSaves.toggle()"
+        [disabled]="slowSaves.isPending()"
+        [pressed]="slowSaves.isOn()"
       >
         Slow saves
       </app-outline-button>
@@ -47,11 +47,36 @@
         Fail next save
       </app-outline-button>
     </div>
+    <div role="group" aria-label="Pages" class="flex flex-wrap items-center gap-2">
+      <span class="mr-1 text-xs font-medium tracking-wide text-zinc-400 uppercase">Pages</span>
+      <app-outline-button
+        (click)="addTasks.mutate({ count: 100 })"
+        [disabled]="addTasks.isPending()"
+      >
+        Add 100 tasks
+      </app-outline-button>
+      <app-outline-button
+        (click)="slowPages.toggle()"
+        [disabled]="slowPages.isPending()"
+        [pressed]="slowPages.isOn()"
+      >
+        Slow pages
+      </app-outline-button>
+      <app-outline-button (click)="failNextPage.run()" [disabled]="failNextPage.isPending()">
+        Fail next page
+      </app-outline-button>
+    </div>
     @if (simulation.status() === 'error') {
       <p role="alert" class="w-full text-xs text-rose-300">Could not trigger realtime simulation.</p>
     }
-    @if (setSlowSaves.status() === 'error' || failNextSave.status() === 'error') {
+    @if (slowSaves.status() === 'error' || failNextSave.status() === 'error') {
       <p role="alert" class="w-full text-xs text-rose-300">Could not change how saves behave.</p>
+    }
+    @if (addTasks.status() === 'error') {
+      <p role="alert" class="w-full text-xs text-rose-300">Could not add tasks.</p>
+    }
+    @if (slowPages.status() === 'error' || failNextPage.status() === 'error') {
+      <p role="alert" class="w-full text-xs text-rose-300">Could not change how pages load.</p>
     }
   </div>
 </section>
