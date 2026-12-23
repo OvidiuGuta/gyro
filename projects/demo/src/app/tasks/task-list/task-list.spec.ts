@@ -4,6 +4,7 @@ import { provideRouter, withComponentInputBinding } from '@angular/router';
 import { RouterTestingHarness } from '@angular/router/testing';
 import { tasks as seed, type Task } from '@gyro/mocks';
 import { GyroTestingController, provideGyroTesting, stub } from 'ng-gyro/testing';
+import type { MockInstance } from 'vitest';
 import * as tasks from '../tasks.api';
 import { TaskList } from './task-list';
 
@@ -155,6 +156,12 @@ describe('TaskList saves', () => {
     };
   }
 
+  let reported: MockInstance<typeof console.error>;
+  beforeEach(() => {
+    reported = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+  });
+  afterEach(() => reported.mockRestore());
+
   const seedTitles = seed.map(({ title }) => title);
   const seedLinks = seed.map(({ id }) => `/tasks/${id}`);
 
@@ -175,6 +182,7 @@ describe('TaskList saves', () => {
     expect(titles()).toEqual([...seedTitles, 'Created']);
     expect(links()).toEqual([...seedLinks, '/tasks/4']);
     expect(alert()).toBeUndefined();
+    expect(reported).not.toHaveBeenCalled();
     gyro.verify();
   });
 
@@ -230,16 +238,37 @@ describe('TaskList saves', () => {
     const { gyro, settle, titles, input, alert, add } = await mount();
     await add('Created');
     expect(input().value).toBe('');
+    const failure = new Error('Server error');
 
-    gyro.expectOne(tasks.create, { title: 'Created' }).error(new Error('Server error'));
+    gyro.expectOne(tasks.create, { title: 'Created' }).error(failure);
     await settle();
 
     expect(titles()).toEqual(seedTitles);
     expect(alert()).toBe('Could not add "Created".');
     expect(input().value).toBe('Created');
+    expect(reported).toHaveBeenCalledExactlyOnceWith('Could not add "Created".', failure);
 
     await add('Created');
     expect(alert()).toBeUndefined();
+  });
+
+  it('does not blame the save when showing the saved task fails, and lets that error through', async () => {
+    const { gyro, fixture, settle, input, alert } = await mount();
+    const bug = new Error('unexpected data');
+    const saved: Task = {
+      ...third,
+      get id(): string {
+        throw bug;
+      },
+    };
+
+    const added = fixture.componentInstance['add']('Created');
+    gyro.expectOne(tasks.create, { title: 'Created' }).flush(saved);
+
+    await expect(added).rejects.toBe(bug);
+    await settle();
+    expect(alert()).toBeUndefined();
+    expect(input().value).toBe('');
   });
 
   it('reports a failed create even when another one started after it, keeping what is typed since', async () => {
@@ -263,10 +292,13 @@ describe('TaskList saves', () => {
     await remove(second.title);
     expect(titles()).toEqual([first.title, third.title]);
 
-    gyro.expectOne(tasks.remove, '2').error(new Error('Server error'));
+    const failure = new Error('Server error');
+    gyro.expectOne(tasks.remove, '2').error(failure);
     await settle();
     expect(titles()).toEqual(seedTitles);
-    expect(alert()).toBe(`Could not delete "${second.title}".`);
+    const message = `Could not delete "${second.title}".`;
+    expect(alert()).toBe(message);
+    expect(reported).toHaveBeenCalledExactlyOnceWith(message, failure);
 
     await remove(second.title);
     expect(alert()).toBeUndefined();

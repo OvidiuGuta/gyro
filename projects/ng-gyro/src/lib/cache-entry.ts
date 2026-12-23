@@ -46,7 +46,7 @@ export class CacheEntry<TData> {
   controller: AbortController | undefined;
   /** Timestamp (`Date.now()`) of the last fetch settlement (success or error) or `write`, for fixed-delay polling. */
   lastSettledAt: number | undefined;
-  /** Pending fixed-delay poll timer handle, cleared on fetch start, zero subscribers, eviction, or reset. */
+  /** Handle of the last fixed-delay poll timer, cancelled on fetch start, zero subscribers, a hidden tab, eviction, or reset. */
   pollTimer: ReturnType<typeof setTimeout> | undefined;
   /** The confirmed updates made since the running fetch started, oldest first, to apply to its result. */
   private updatesSinceFetch: EntryUpdate[] = [];
@@ -107,6 +107,8 @@ export class CacheEntry<TData> {
    * Refetch replaces that guess.
    */
   land(data: TData): void {
+    // Read for the reason `change` gives.
+    this.data();
     this.serverData.set(this.applyAll(data, this.updatesSinceFetch));
     if (this.updatesSinceFetch.some(({ affected }) => affected?.has(this))) {
       this.pendingRefetch = true;
@@ -125,19 +127,27 @@ export class CacheEntry<TData> {
 
   /** Shows `next`. If a fetch is running, `reapply` also runs on its result when it lands. */
   private change(next: TData | undefined, reapply: EntryUpdate) {
+    // Read before it is replaced, so an entry a pending update changed joins its `affected` even if
+    // nothing showed that data. Not for a mutation's update: the engine read it before settling.
+    if (!reapply.affected) this.data();
     if (this.isFetching()) this.updatesSinceFetch.push(reapply);
     this.serverData.set(next);
   }
 
-  /** Runs `updates` on `data` in order, skipping and reporting each one that throws. */
+  /**
+   * Runs `updates` on `data` in order, skipping and reporting each one that throws. The entry joins
+   * the `affected` of each one that changes the data.
+   */
   private applyAll(data: TData | undefined, updates: readonly EntryUpdate[]) {
     for (const update of updates) {
+      const before = data;
       try {
         // Safe: an entry only gets updates that target it, and those return its `TData`.
         data = update(data, this) as TData | undefined;
       } catch (error) {
         this.reportError(error);
       }
+      if (data !== before) update.affected?.add(this);
     }
     return data;
   }
@@ -146,20 +156,24 @@ export class CacheEntry<TData> {
 /**
  * Builds the update that runs `fn` with an entry's data and args, keeping the old reference when
  * nothing changed. A Typed Tag's `fn` takes no args, so it gets none. Missing data stays missing.
- * Each entry it changes joins `affected`.
  */
 export function toCacheUpdate<TArgs, TData>(
   target: CacheUpdate['target'],
   fn: (data: TData, args: TArgs) => TData,
   affected?: AffectedEntries,
 ): CacheUpdate {
+  // Each entry's last run, reused for the same data: another mutation's update that comes and goes
+  // beside this one without changing the entry then leaves the shown reference as it was.
+  const lastRuns = new WeakMap<CacheEntry<unknown>, { data: unknown; next: unknown }>();
   const update = (data: unknown, entry: CacheEntry<unknown>) => {
     if (data === undefined) return data;
+    const last = lastRuns.get(entry);
+    if (last && last.data === data) return last.next;
     const args = typeof target === 'string' ? undefined : entry.args;
     // Safe, both casts: `target`'s entries carry its data type, and the args they were created with.
-    const next = fn(data as TData, args as TArgs);
-    if (next === data || holdsSameItems(data, next)) return data;
-    affected?.add(entry);
+    let next: unknown = fn(data as TData, args as TArgs);
+    if (holdsSameItems(data, next)) next = data;
+    lastRuns.set(entry, { data, next });
     return next;
   };
   return Object.assign(update, { target, affected });

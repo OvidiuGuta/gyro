@@ -22,6 +22,7 @@ describe('TaskRow', () => {
     const link = element.querySelector('a');
     expect(link?.getAttribute('href')).toBe('/tasks/2');
     expect(link?.textContent?.trim()).toBe(seed[1].title);
+    expect(link?.querySelector('[role="img"]')?.getAttribute('aria-label')).toBe(seed[1].status);
     expect(link?.querySelector('button')).toBeNull();
 
     const button = element.querySelector('button');

@@ -379,9 +379,10 @@ describe('optimistic mutations with provideGyroTesting and GyroTestingController
     const fixture = TestBed.createComponent(Host);
     fixture.detectChanges();
     const { rename: ref } = fixture.componentInstance;
+    const element: HTMLElement = fixture.nativeElement;
     const shown = () => {
       fixture.detectChanges();
-      return (fixture.nativeElement as HTMLElement).textContent;
+      return element.textContent;
     };
     controller.expectOne(byId, '1').flush({ id: '1', name: 'Alpha' });
     await vi.waitFor(() => expect(shown()).toBe('Alpha'));

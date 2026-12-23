@@ -1,5 +1,6 @@
 import { Component, signal } from '@angular/core';
 import { TestBed } from '@angular/core/testing';
+import { type GyroHandle, injectGyro } from './inject-gyro';
 import { injectMutation } from './inject-mutation';
 import { injectQuery, type SKIP } from './inject-query';
 import type { MutationDefinition } from './mutation';
@@ -16,6 +17,16 @@ export function deferred<T>() {
     reject = rej;
   });
   return { promise, resolve, reject };
+}
+
+/** Obtains a `GyroHandle` in the current TestBed root injector. */
+export function getGyro(): GyroHandle {
+  return TestBed.runInInjectionContext(() => injectGyro());
+}
+
+/** Lets every settlement already under way finish. */
+export function settled() {
+  return new Promise((done) => setTimeout(done));
 }
 
 /** Builds a zero-arg query whose handler creates a controllable deferred per call. */

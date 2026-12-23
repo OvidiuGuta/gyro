@@ -1,8 +1,20 @@
 declare const tagBrand: unique symbol;
 declare const dataBrand: unique symbol;
 
+/**
+ * `TData` with every optional field required, at any depth. A list's items sit in an object, which
+ * TypeScript expands only when it compares it, so a recursive type such as JSON does not expand
+ * forever.
+ */
+type AllFields<TData> = TData extends readonly unknown[]
+  ? { readonly items: { [TKey in keyof TData]-?: AllFields<TData[TKey]> } }
+  : { [TKey in keyof TData]-?: AllFields<TData[TKey]> };
+
+/** `TData`, and its fields all required, as an extra optional field alone is no mismatch to TypeScript. */
+type ExactData<TData> = [data: TData, allFields: AllFields<TData>];
+
 /** What a Typed Tag declares: both reads and returns `TData`, so only the exact same type matches. */
-type DataBrand<TData> = (data: TData) => TData;
+type DataBrand<TData> = (data: ExactData<TData>) => ExactData<TData>;
 
 /**
  * A branded string naming an invalidation scope, typed or not. Built only by a `defineTag` factory

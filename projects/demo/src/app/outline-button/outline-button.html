@@ -1,0 +1,8 @@
+<button
+  type="button"
+  [disabled]="disabled()"
+  [attr.aria-pressed]="pressed()"
+  class="rounded-md border border-zinc-700 px-2.5 py-1 text-xs font-medium text-zinc-200 hover:bg-zinc-800 disabled:cursor-not-allowed disabled:opacity-50 aria-pressed:border-amber-500/40 aria-pressed:bg-amber-500/10 aria-pressed:text-amber-300"
+>
+  <ng-content />
+</button>

@@ -23,7 +23,7 @@ import {
 import { SchemaValidationError } from './schema-validation';
 import { controlledSubscribable, syncSubscribable } from './spec-helpers';
 import type { StandardSchemaV1 } from './standard-schema';
-import { defineTag, invalidationOnly, type Tag } from './tag';
+import { defineTag, invalidationOnly, type Tag, type TypedTag } from './tag';
 
 interface Task {
   id: string;
@@ -189,6 +189,81 @@ describe('defineQuery with Typed Tags', () => {
     defineQuery({ handler: maybeTask, tags: (id) => [byId(id)] });
     // @ts-expect-error the tag declares a field the query lacks
     defineQuery({ handler: getTask, tags: (id) => [detailed(id)] });
+  });
+
+  it('rejects a Typed Tag on a query caching an optional field more or less, at any depth', () => {
+    interface NotedTask extends Task {
+      notes?: string;
+    }
+    const noted = defineTag<NotedTask, [id: string]>((id) => `task:${id}`);
+    const joined = defineTag<Joined>('joined');
+    const getNoted = async (id: string): Promise<NotedTask> => ({ id, title: '' });
+    const getAllNoted = async (): Promise<NotedTask[]> => [];
+    const getJoinedNoted = async (): Promise<{ task: NotedTask; assignee: string }> => ({
+      task: seed[0],
+      assignee: '',
+    });
+    const schema = type({ id: 'string', title: 'string', 'notes?': 'string' });
+
+    // @ts-expect-error static tags: a Task has no notes
+    defineQuery({ handler: getNoted, tags: [byId('1')] });
+    // @ts-expect-error resolver: a Task has no notes
+    defineQuery({ handler: getNoted, tags: (id) => [byId(id)] });
+    // @ts-expect-error Setup Factory, static tags: a Task has no notes
+    defineQuery(() => ({ handler: getNoted, tags: [byId('1')] }));
+    // @ts-expect-error Setup Factory, resolver: a Task has no notes
+    defineQuery(() => ({ handler: getNoted, tags: (id) => [byId(id)] }));
+    // @ts-expect-error in a list
+    defineQuery({ handler: getAllNoted, tags: [all()] });
+    // @ts-expect-error in a nested object
+    defineQuery({ handler: getJoinedNoted, tags: [joined()] });
+    // @ts-expect-error in a schema's output
+    defineQuery({ handler: getTask, tags: (id) => [byId(id)], schema });
+    // @ts-expect-error the tag declares an optional field the query lacks
+    defineQuery({ handler: getTask, tags: (id) => [noted(id)] });
+
+    defineQuery({ handler: getNoted, tags: (id) => [noted(id)] });
+  });
+
+  it('accepts a Typed Tag of the same type written another way', () => {
+    type Json = string | number | boolean | null | Json[] | { [key: string]: Json };
+    interface Everything {
+      id: string;
+      parent?: Everything;
+      children: readonly Everything[];
+      state: { kind: 'open'; due?: Date } | { kind: 'done'; by: string | undefined };
+      pair: [first: string, second?: number];
+      labels: Map<string, Set<string>>;
+      extra: Record<string, unknown>;
+      payload: Json;
+      format(value: Date): string;
+    }
+    const get =
+      <TData>() =>
+      async (): Promise<TData> =>
+        Promise.reject(new Error('never called'));
+
+    // Interface, literal type, intersection and `readonly` fields.
+    defineQuery({ handler: get<{ id: string; title: string }>(), tags: [byId('1')] });
+    defineQuery({ handler: get<{ id: string } & { title: string }>(), tags: () => [byId('1')] });
+    defineQuery({ handler: get<Readonly<Task>>(), tags: [byId('1')] });
+    defineQuery(() => ({ handler: get<Pick<Task, 'id' | 'title'>[]>(), tags: () => [all()] }));
+    // Schema output.
+    const schema = type({ id: 'string', title: 'string' });
+    defineQuery({ handler: getAll, tags: [all()], schema: schema.array() });
+    // Fields of every kind, and data that is not an object.
+    defineQuery({ handler: get<Everything>(), tags: [defineTag<Everything>('all')()] });
+    defineQuery({
+      handler: get<Omit<Everything, 'id'> & { id: string }>(),
+      tags: () => [defineTag<Everything>('all')()],
+    });
+    defineQuery({ handler: get<Json>(), tags: [defineTag<Json>('json')()] });
+    defineQuery({ handler: get<unknown>(), tags: [defineTag<unknown>('unknown')()] });
+    defineQuery({ handler: get<number | null>(), tags: [defineTag<number | null>('count')()] });
+    // Data named by a type parameter.
+    const generic = <TData extends object>(tag: TypedTag<TData[]>) =>
+      defineQuery({ handler: get<TData[]>(), tags: () => [tag] });
+    expectTypeOf(generic(all())).toEqualTypeOf<QueryDefinition<void, Task[]>>();
   });
 
   it('rejects the mismatch when a plain or an invalidation-only tag sits beside it', () => {

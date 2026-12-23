@@ -2,10 +2,16 @@ import { Component, effect, ErrorHandler, PLATFORM_ID } from '@angular/core';
 import { TestBed } from '@angular/core/testing';
 import { type } from 'arktype';
 import { provideGyro } from './config';
-import { type GyroHandle, injectGyro } from './inject-gyro';
 import { injectQuery, SKIP } from './inject-query';
 import { defineQuery, type QueryRef } from './query';
-import { deferred, mountQuery, mountWithArgs, queuedQuery, queuedQueryByArgs } from './spec-helpers';
+import {
+  deferred,
+  getGyro,
+  mountQuery,
+  mountWithArgs,
+  queuedQuery,
+  queuedQueryByArgs,
+} from './spec-helpers';
 import type { StandardSchemaV1 } from './standard-schema';
 import { defineTag, invalidationOnly } from './tag';
 
@@ -23,11 +29,6 @@ function snapshot<TData>(ref: QueryRef<TData>) {
     isLoading: ref.isLoading(),
     isFetching: ref.isFetching(),
   };
-}
-
-/** Obtains a `GyroHandle` in the current TestBed root injector. */
-function getGyro(): GyroHandle {
-  return TestBed.runInInjectionContext(() => injectGyro());
 }
 
 describe('injectGyro().invalidate', () => {

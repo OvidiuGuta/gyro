@@ -2,6 +2,7 @@ import { Component, computed, inject } from '@angular/core';
 import { Router, RouterLink, RouterOutlet } from '@angular/router';
 import type { Task } from '@gyro/mocks';
 import { injectAction, injectQuery } from 'ng-gyro';
+import { OutlineButton } from './outline-button/outline-button';
 import * as tasks from './tasks/tasks.api';
 import type { RealtimeSimulationKind } from './tasks/tasks.api';
 
@@ -10,7 +11,7 @@ const TASK_DETAIL_ROUTE = /^\/tasks\/([^/?#]+)/;
 /** The demo's shell: renders the persistent task count header, simulation toolbar, and routed page. */
 @Component({
   selector: 'app-root',
-  imports: [RouterLink, RouterOutlet],
+  imports: [OutlineButton, RouterLink, RouterOutlet],
   styleUrl: './app.css',
   templateUrl: './app.html',
 })

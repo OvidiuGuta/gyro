@@ -3,16 +3,17 @@ import { TestBed } from '@angular/core/testing';
 import { defineChannel, type ChannelControls } from './channel';
 import { provideGyro } from './config';
 import type { GyroCache } from './gyro-cache';
-import { type GyroHandle, injectGyro } from './inject-gyro';
 import { SKIP } from './inject-query';
 import { defineMutation, type MutationDefinition, type OptimisticContext } from './mutation';
 import {
   deferred,
+  getGyro,
   mountMutation,
   mountQuery,
   mountWithArgs,
   queuedQuery,
   queuedQueryByArgs,
+  settled,
 } from './spec-helpers';
 import { defineTag, type Tag } from './tag';
 
@@ -28,11 +29,6 @@ interface RenameArgs {
 
 const tasksTag = defineTag<Task[]>('tasks');
 const taskTag = defineTag<Task, [id: string]>((id) => `task:${id}`);
-
-/** Obtains a `GyroHandle` in the current TestBed root injector. */
-function getGyro(): GyroHandle {
-  return TestBed.runInInjectionContext(() => injectGyro());
-}
 
 /** Builds a mutation whose handler creates a controllable deferred per call. */
 function queuedMutation<TArgs = void>(
@@ -61,11 +57,6 @@ function rename({ id, title }: RenameArgs, ctx: OptimisticContext) {
   ctx.update(tasksTag(), (list) =>
     list.map((task) => (task.id === id ? { ...task, title } : task)),
   );
-}
-
-/** Lets every settlement already under way finish. */
-function settled() {
-  return new Promise((done) => setTimeout(done));
 }
 
 /** Runs `act` and returns each distinct value `read` gives in turn, checking after every microtask. */
@@ -408,6 +399,27 @@ describe('defineMutation optimistic — overlapping mutations', () => {
     await settled();
     expect(list.ref.data()).toBe(shown);
   });
+
+  it.each(['success', 'failure'] as const)(
+    'keeps the data reference of an entry with an edit pending when a change that leaves it as it was starts, and ends in %s',
+    async (outcome) => {
+      const list = await mountLoadedList<Task>([{ id: '1', title: 'old' }], [tasksTag()]);
+      const edit = queuedMutation(rename);
+      mountMutation(edit.mutation).ref.mutate({ id: '1', title: 'new' });
+      const shown = list.ref.data();
+      expect(shown).toEqual([{ id: '1', title: 'new' }]);
+      const save = queuedMutation(rename);
+
+      mountMutation(save.mutation).ref.mutate({ id: 'other', title: 'newer' });
+      expect(list.ref.data()).toBe(shown);
+      if (outcome === 'success') save.calls[0].resolve('saved');
+      else save.calls[0].reject(new Error('rejected'));
+      await settled();
+
+      expect(list.ref.data()).toBe(shown);
+      expect(list.handler).toHaveBeenCalledTimes(1);
+    },
+  );
 });
 
 describe('defineMutation optimistic — overlapping server data', () => {
@@ -615,6 +627,58 @@ describe('defineMutation optimistic — entries that come and go', () => {
 
     expect(list.handler).toHaveBeenCalledTimes(1);
   });
+
+  it.each([
+    { does: 'changes', title: 'new', requests: 2 },
+    { does: 'leaves unchanged', title: 'old', requests: 1 },
+  ])(
+    'counts data that landed after the view closed: reopening an entry the failed update $does sends $requests request(s) in all',
+    async ({ title, requests }) => {
+      const list = queuedQuery<Task[]>([tasksTag()]);
+      const { fixture } = mountQuery(list.query);
+      const save = queuedMutation<RenameArgs>((args, ctx) =>
+        ctx.update(tasksTag(), (tasks) =>
+          tasks.map((task) => (task.title === args.title ? task : { ...task, title: args.title })),
+        ),
+      );
+      mountMutation(save.mutation).ref.mutate({ id: '1', title });
+      fixture.destroy();
+      list.calls[0].resolve([{ id: '1', title: 'old' }]);
+      await settled();
+
+      save.calls[0].reject(new Error('rejected'));
+      await settled();
+      expect(list.handler).toHaveBeenCalledTimes(1);
+
+      mountQuery(list.query);
+      expect(list.handler).toHaveBeenCalledTimes(requests);
+    },
+  );
+
+  it.each(['a write', 'an update', 'a refetch'] as const)(
+    'refetches an entry whose data the update changed, though nothing read it before %s replaced it',
+    async (replacement) => {
+      const list = await mountLoadedList<Task>([], [tasksTag()]);
+      const save = queuedMutation(rename);
+      mountMutation(save.mutation).ref.mutate({ id: '1', title: 'new' });
+      const gyro = getGyro();
+      gyro.setQueryData(list.query, [{ id: '1', title: 'old' }]);
+
+      if (replacement === 'a write') gyro.setQueryData(list.query, []);
+      if (replacement === 'an update') gyro.update(list.query, () => []);
+      if (replacement === 'a refetch') {
+        gyro.invalidate(tasksTag());
+        list.calls[1].resolve([]);
+        await settled();
+      }
+      expect(gyro.getQueryData(list.query)).toEqual([]);
+      const requests = list.handler.mock.calls.length;
+      save.calls[0].reject(new Error('rejected'));
+      await settled();
+
+      expect(list.handler).toHaveBeenCalledTimes(requests + 1);
+    },
+  );
 
   it.each(['success', 'failure'] as const)(
     'on %s, queues no refetch for an entry the update left unchanged while a refetch of it runs',

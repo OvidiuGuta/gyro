@@ -40,23 +40,31 @@ export class TaskList {
   /** Creates a task. If that fails, its title goes back to the field unless a new one is being typed. */
   protected async add(title: string): Promise<void> {
     this.saveError.set(undefined);
+    let saved: Task;
     try {
-      const saved = await this.createTask.mutateAsync({ title });
-      // Before the refetch lands, so no list ever shows the temporary task beside the saved one. An
-      // update also runs on the result of a fetch in flight, which may bring the saved one already.
-      this.cache.update(tasks.list, (list, status) => replaceTemporary(list, saved, status));
-    } catch {
-      this.saveError.set(`Could not add "${title}".`);
+      saved = await this.createTask.mutateAsync({ title });
+    } catch (error) {
+      this.reportFailedSave(`Could not add "${title}".`, error);
       this.newTitle.update((current) => current || title);
+      return;
     }
+    // Before the refetch lands, so no list ever shows the temporary task beside the saved one. An
+    // update also runs on the result of a fetch in flight, which may bring the saved one already.
+    this.cache.update(tasks.list, (list, status) => replaceTemporary(list, saved, status));
   }
 
   protected async remove({ id, title }: Task): Promise<void> {
     this.saveError.set(undefined);
     try {
       await this.removeTask.mutateAsync(id);
-    } catch {
-      this.saveError.set(`Could not delete "${title}".`);
+    } catch (error) {
+      this.reportFailedSave(`Could not delete "${title}".`, error);
     }
+  }
+
+  /** Shows `message` on the page, and logs it with its cause. */
+  private reportFailedSave(message: string, error: unknown): void {
+    this.saveError.set(message);
+    console.error(message, error);
   }
 }

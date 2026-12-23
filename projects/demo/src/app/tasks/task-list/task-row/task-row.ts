@@ -2,6 +2,7 @@ import { Component, computed, input, output } from '@angular/core';
 import { RouterLink } from '@angular/router';
 import type { Task } from '@gyro/mocks';
 import { isTemporary } from '../../temporary-task';
+import { StatusDot } from '../status-dot/status-dot';
 
 /**
  * One task in the list: a link to its page and a delete button. A task the server has not created
@@ -9,7 +10,7 @@ import { isTemporary } from '../../temporary-task';
  */
 @Component({
   selector: 'app-task-row',
-  imports: [RouterLink],
+  imports: [RouterLink, StatusDot],
   styleUrl: './task-row.css',
   templateUrl: './task-row.html',
   host: { class: 'flex hover:bg-zinc-800/60' },

@@ -268,6 +268,39 @@ describe('CacheEntry', () => {
     expect(unchanged.affected).toEqual(new Set());
   });
 
+  it('notes itself as affected by a pending update that changes data replaced before anything read it', () => {
+    const replaceWith: [string, (e: ReturnType<typeof createEntry<string[]>>) => void][] = [
+      ['a write', ({ entry }) => entry.write([])],
+      ['an update', ({ update }) => update(() => [])],
+      ['a landing fetch', ({ landFetch }) => landFetch([])],
+    ];
+    for (const [name, replace] of replaceWith) {
+      const created = createEntry<string[]>();
+      const { entry, addPending } = created;
+      const removal = addPending((data) => data.filter((item) => item !== 'a'));
+      entry.write(['a']);
+
+      replace(created);
+
+      expect(entry.serverData(), name).toEqual([]);
+      expect(removal.affected, name).toEqual(new Set([entry]));
+    }
+  });
+
+  it('keeps the reference a pending update made while another one that changes nothing comes and goes', () => {
+    const { entry, addPending, removePending } = createEntry<{ id: string }[]>();
+    entry.write([{ id: '1' }]);
+    addPending((data) => data.map(({ id }) => ({ id: `${id}!` })));
+    const shown = entry.data();
+
+    const unchanged = addPending((data) => data.map((item) => item));
+    expect(entry.data()).toBe(shown);
+    removePending(unchanged);
+    entry.confirm(unchanged);
+
+    expect(entry.data()).toBe(shown);
+  });
+
   it('skips a pending update that throws and reports it once, however often the data is read', () => {
     const { entry, errors, addPending } = createEntry<string[]>();
     const bug = new Error('unexpected data');

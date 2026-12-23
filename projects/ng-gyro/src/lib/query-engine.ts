@@ -132,7 +132,7 @@ export class QueryEngine {
     destroyRef.onDestroy(() => {
       this.destroyed = true;
       for (const entry of this.pollingEntries) {
-        this.clearPollTimer(entry);
+        clearTimeout(entry.pollTimer);
       }
       this.pollingEntries.clear();
       this.disconnectChannels();
@@ -365,13 +365,10 @@ export class QueryEngine {
         if (sent || !this.activeWrites.has(controller)) {
           throw new Error('update() called after the optimistic hook');
         }
-        const entries = this.entriesOf(target);
-        // Run on every entry before it is added, so a throw leaves no change behind.
-        for (const entry of entries) toCacheUpdate(target, fn)(entry.data(), entry);
         const update = toCacheUpdate(target, fn, affected);
+        // Run on every entry before it is added, so a throw leaves no change behind.
+        for (const entry of this.entriesOf(target)) update(entry.data(), entry);
         this.pendingUpdates.update((updates) => [...updates, update]);
-        // Read now, so an entry it changes counts as affected even if nothing shows it.
-        for (const entry of entries) entry.data();
       },
       // Safe: only the zero-arg overload omits `args`, and its args are `void`.
       getQueryData: <TEntryArgs, TEntryData>(
@@ -395,16 +392,21 @@ export class QueryEngine {
       // One synchronous step, so no read sees the updates neither pending nor confirmed. After a
       // `reset()` the list no longer holds them and their entries are evicted, so it does nothing.
       untracked(() => {
-        const updates = this.pendingUpdates().filter((update) => update.affected === affected);
-        this.pendingUpdates.update((all) => all.filter((update) => !updates.includes(update)));
+        const confirms = this.pendingUpdates()
+          .filter((update) => update.affected === affected)
+          .flatMap((update) =>
+            this.entriesOf(update.target).map((entry) => {
+              // Read while the update is still pending, so an entry it changes counts as affected
+              // even if nothing showed it.
+              entry.data();
+              // Still in its first load, which may have read the server before the mutation's work.
+              if (entry.isFetching() && entry.serverData() === undefined) affected.add(entry);
+              return () => entry.confirm(update);
+            }),
+          );
+        this.pendingUpdates.update((all) => all.filter((update) => update.affected !== affected));
         if (!sent) return;
-        for (const update of updates) {
-          for (const entry of this.entriesOf(update.target)) {
-            // Still in its first load, which may have read the server before the mutation's work.
-            if (entry.isFetching() && entry.serverData() === undefined) affected.add(entry);
-            if (confirmed) entry.confirm(update);
-          }
-        }
+        if (confirmed) for (const confirm of confirms) confirm();
         this.invalidateTags(tags, affected);
       });
     }
@@ -425,7 +427,7 @@ export class QueryEngine {
       this.pendingUpdates.set([]);
       for (const entries of this.definitions.values()) {
         for (const entry of entries.values()) {
-          this.clearPollTimer(entry);
+          clearTimeout(entry.pollTimer);
           if (entry.controller) {
             controllers.push(entry.controller);
             entry.controller = undefined;
@@ -458,7 +460,7 @@ export class QueryEngine {
       this.activeSubscriberCount--;
       if (entry.subscribers.size === 0) {
         this.pollingEntries.delete(entry);
-        this.clearPollTimer(entry);
+        clearTimeout(entry.pollTimer);
       } else {
         this.schedulePoll(entry);
       }
@@ -489,7 +491,7 @@ export class QueryEngine {
    */
   private evict(entry: CacheEntry<unknown>) {
     this.pollingEntries.delete(entry);
-    this.clearPollTimer(entry);
+    clearTimeout(entry.pollTimer);
     this.idle.delete(entry);
     entry.removeFromDefinition();
     entry.evicted.set(true);
@@ -530,7 +532,7 @@ export class QueryEngine {
    * settlement re-enters `fetch` when subscribers remain, or marks the entry `stale` otherwise.
    */
   private async fetch<TData>(entry: CacheEntry<TData>) {
-    this.clearPollTimer(entry);
+    clearTimeout(entry.pollTimer);
     entry.stale = false;
     entry.isFetching.set(true);
     const controller = new AbortController();
@@ -577,14 +579,6 @@ export class QueryEngine {
     return shortest;
   }
 
-  /** Clears any pending poll timer on `entry`. */
-  private clearPollTimer(entry: CacheEntry<unknown>) {
-    if (entry.pollTimer !== undefined) {
-      clearTimeout(entry.pollTimer);
-      entry.pollTimer = undefined;
-    }
-  }
-
   /** Returns true when the browser tab is hidden (`document.visibilityState === 'hidden'`). */
   private isHidden(): boolean {
     return this.document?.visibilityState === 'hidden';
@@ -596,7 +590,7 @@ export class QueryEngine {
     untracked(() => {
       if (this.isHidden()) {
         for (const entry of this.pollingEntries) {
-          this.clearPollTimer(entry);
+          clearTimeout(entry.pollTimer);
         }
       } else {
         for (const entry of this.pollingEntries) {
@@ -609,9 +603,11 @@ export class QueryEngine {
   /**
    * Schedules the next fixed-delay poll tick for `entry` based on `lastSettledAt`.
    * Fetches immediately when overdue (`remaining <= 0`); otherwise schedules a single `setTimeout`.
+   * The tick checks nothing: a fetch starting, the last subscriber leaving, the tab hiding, an
+   * eviction and a reset all clear the timer.
    */
   private schedulePoll(entry: CacheEntry<unknown>) {
-    this.clearPollTimer(entry);
+    clearTimeout(entry.pollTimer);
     const interval = this.effectivePollInterval(entry);
     if (
       interval === undefined ||
@@ -632,24 +628,7 @@ export class QueryEngine {
       void this.fetch(entry);
       return;
     }
-    entry.pollTimer = setTimeout(() => {
-      entry.pollTimer = undefined;
-      this.onPollTick(entry);
-    }, remaining);
-  }
-
-  /** Executes a scheduled poll tick, coalescing non-trailing if a fetch is already in flight. */
-  private onPollTick(entry: CacheEntry<unknown>) {
-    if (
-      this.isServer ||
-      this.isHidden() ||
-      entry.evicted() ||
-      entry.subscribers.size === 0 ||
-      entry.isFetching()
-    ) {
-      return;
-    }
-    void this.fetch(entry);
+    entry.pollTimer = setTimeout(() => void this.fetch(entry), remaining);
   }
 
   /** Lazily resolves and connects every disconnected Change Channel (browser-only). */

@@ -21,11 +21,13 @@ import { type } from 'arktype';
 import {
   controlledSubscribable,
   deferred,
+  getGyro,
   mountMutation,
   mountQuery,
   mountWithArgs,
   queuedQuery,
   queuedQueryByArgs,
+  settled,
   syncSubscribable,
 } from './lib/spec-helpers';
 import {
@@ -1233,10 +1235,6 @@ describe('Cache Updates and optimistic mutations at the public API', () => {
     byId: defineTag<Task, [id: string]>((id) => `task:${id}`),
   };
   const [doneTask, openTask, otherOpenTask] = seed;
-
-  const getGyro = () => TestBed.runInInjectionContext(() => injectGyro());
-  /** Lets every settlement already under way finish. */
-  const settled = () => new Promise((done) => setTimeout(done));
 
   /** The list for `status` once it holds `task`, in id order. */
   function placed(tasks: readonly Task[], task: Task, status: Status | undefined): Task[] {
