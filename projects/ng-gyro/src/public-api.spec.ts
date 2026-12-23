@@ -742,7 +742,7 @@ describe('setQueryData and Change Channels at the public API', () => {
     vi.useRealTimers();
   });
 
-  it('proves injectGyro().setQueryData inference, cold seeding + LRU, undefined no-op, schema bypass, in-flight superseding, and poll timer reset', async () => {
+  it('proves injectGyro().setQueryData inference, cold seeding + LRU, undefined no-op, schema bypass, writes over a running fetch, and poll timer reset', async () => {
     vi.useFakeTimers();
 
     const validate = vi.fn((value: unknown) => TaskSchema['~standard'].validate(value));
@@ -844,22 +844,27 @@ describe('setQueryData and Change Channels at the public API', () => {
     expect(detailRef.data()).toEqual(seed[0]);
     expect(validate).not.toHaveBeenCalled();
 
-    // Queue Trailing Refetch while list initial fetch is in flight, then supersede via setQueryData.
+    // Queue a Trailing Refetch while the list's first fetch runs, then write over that fetch.
     expect(listCalls).toHaveLength(1);
     gyro.invalidate(taskTags.all());
     const pushedList = [{ ...seed[0], title: 'Pushed list' }];
     gyro.setQueryData(seamList, pushedList);
 
-    expect(listSignals[0].aborted).toBe(true);
-    expect(listRef.isFetching()).toBe(false);
+    expect(listSignals[0].aborted).toBe(false);
+    expect(listRef.isFetching()).toBe(true);
+    expect(listRef.isLoading()).toBe(false);
     expect(listRef.status()).toBe('success');
     expect(listRef.data()).toEqual(pushedList);
 
-    // Late resolution of superseded fetch is ignored and triggers no spurious Trailing Refetch.
+    // The write survives the fetch it overlapped; the one Trailing Refetch then replaces it.
     listCalls[0].resolve([...seed]);
     await flushMicrotasks();
     expect(listRef.data()).toEqual(pushedList);
-    expect(listCalls).toHaveLength(1);
+    expect(listCalls).toHaveLength(2);
+    listCalls[1].resolve([...seed]);
+    await flushMicrotasks();
+    expect(listRef.data()).toEqual(seed);
+    expect(listRef.isFetching()).toBe(false);
 
     // Poll timer resets from the setQueryData write timestamp (t=600 -> next poll at t=1600).
     await vi.advanceTimersByTimeAsync(600);
@@ -870,15 +875,15 @@ describe('setQueryData and Change Channels at the public API', () => {
     expect(listRef.data()).toEqual(updatedList);
 
     await vi.advanceTimersByTimeAsync(999);
-    expect(listCalls).toHaveLength(1);
-    await vi.advanceTimersByTimeAsync(1);
     expect(listCalls).toHaveLength(2);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(listCalls).toHaveLength(3);
 
     // Subsequent invalidation after direct write fetches normally.
-    listCalls[1].resolve([...seed]);
+    listCalls[2].resolve([...seed]);
     await flushMicrotasks();
     gyro.invalidate(taskTags.all());
-    expect(listCalls).toHaveLength(3);
+    expect(listCalls).toHaveLength(4);
   });
 
   it('proves defineChannel (direct & Setup Factory), provideGyro({ channels }), subscriber-gated lifecycle, reset, destroy, and SSR no-op', async () => {
@@ -1200,10 +1205,14 @@ describe('setQueryData and Change Channels at the public API', () => {
     expect(detailCalls).toHaveLength(5); // only active detail('1') refetched, not idle detail('2')
     expect(summaryCalls).toHaveLength(3);
 
-    // 6. ctx.setQueryData applies synchronously and supersedes in-flight detail('1') fetch.
+    // 6. ctx.setQueryData applies synchronously, over a detail('1') fetch that carries on.
     const pushed: Task = { ...seed[0], title: 'Immediate WS push' };
     immediateControls?.emit(pushed);
-    expect(detailSignals[4].aborted).toBe(true);
+    expect(detailSignals[4].aborted).toBe(false);
+    expect(fixture.componentInstance.detail.data()).toEqual(pushed);
+    expect(fixture.componentInstance.detail.isFetching()).toBe(true);
+    detailCalls[4].resolve(seed[0]);
+    await flushMicrotasks();
     expect(fixture.componentInstance.detail.data()).toEqual(pushed);
     expect(fixture.componentInstance.detail.isFetching()).toBe(false);
 

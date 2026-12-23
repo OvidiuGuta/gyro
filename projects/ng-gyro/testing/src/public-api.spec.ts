@@ -616,14 +616,27 @@ describe('change channels and setQueryData with provideGyroTesting and GyroTesti
     const listCall = controller.expectOne(list);
     const detailCall = controller.expectOne(byId, '1');
 
-    // WS direct push applies immediately (0ms), aborting and superseding the in-flight fetches.
+    // WS direct push applies immediately (0ms) and leaves the running fetches alone.
     ws.emit({ id: '1', name: 'ws-live' });
-    expect(listCall.aborted).toBe(true);
-    expect(detailCall.aborted).toBe(true);
+    expect(listCall.aborted).toBe(false);
+    expect(detailCall.aborted).toBe(false);
     expect(items.data()).toEqual([{ id: '1', name: 'ws-live' }]);
     expect(detail.data()).toEqual({ id: '1', name: 'ws-live' });
     controller.expectNone(list);
     controller.expectNone(byId);
+
+    // The push is applied again as those fetches land, keeping their other changes.
+    listCall.flush([
+      { id: '1', name: 'v2' },
+      { id: '2', name: 'added' },
+    ]);
+    detailCall.flush({ id: '1', name: 'v2' });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(items.data()).toEqual([
+      { id: '1', name: 'ws-live' },
+      { id: '2', name: 'added' },
+    ]);
+    expect(detail.data()).toEqual({ id: '1', name: 'ws-live' });
 
     // reset() disconnects channels; remounting reconnects without re-running Setup Factory.
     gyro.reset();

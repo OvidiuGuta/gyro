@@ -1,6 +1,7 @@
 import { computed, DestroyRef, effect, inject, signal, untracked } from '@angular/core';
+import type { CacheEntry } from './cache-entry';
 import type { PollIntervalInput, QueryDefinition, QueryOptions, QueryRef } from './query';
-import { type CacheEntry, QueryEngine } from './query-engine';
+import { QueryEngine } from './query-engine';
 
 /** Passed as args to hold a query back until its args exist; its ref reports `status` `idle`. */
 export const SKIP: unique symbol = Symbol('SKIP');

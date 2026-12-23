@@ -473,17 +473,17 @@ describe('Change Channel interception & GyroTestingController.channel()', () => 
     controller.expectNone(summaryQuery);
 
     // 4. Direct cache write (setQueryData) via WS channel: applies synchronously (0ms),
-    // supersedes in-flight list refetch (aborting it), and issues zero GETs.
+    // leaves the running list refetch alone, and issues zero GETs.
     ws.emit({ id: '1', title: 'ws-pushed' });
     expect(vi.getTimerCount()).toBe(0);
-    expect(reconnectListCall.aborted).toBe(true);
+    expect(reconnectListCall.aborted).toBe(false);
     expect(host.detail.data()).toEqual({ id: '1', title: 'ws-pushed' });
     expect(host.tasks.data()).toEqual([{ id: '1', title: 'ws-pushed' }]);
     controller.expectNone(listQuery);
     controller.expectNone(detailQuery);
 
-    // Late flush on superseded list call is ignored.
-    reconnectListCall.flush([{ id: '1', title: 'stale-reconnect' }]);
+    // The push is applied again to the list refetch it overlapped.
+    reconnectListCall.flush([{ id: '1', title: 'reconnect' }]);
     await vi.advanceTimersByTimeAsync(0);
     expect(host.tasks.data()).toEqual([{ id: '1', title: 'ws-pushed' }]);
 

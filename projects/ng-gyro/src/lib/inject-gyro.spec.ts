@@ -790,107 +790,159 @@ describe('injectGyro().setQueryData', () => {
     expect(validate).not.toHaveBeenCalled();
   });
 
-  it('aborts and supersedes an in-flight fetch (ignoring late resolution or rejection and clearing pendingRefetch) while allowing later invalidations to fetch normally', async () => {
+  it('shows a write made during a running fetch at once without aborting the fetch, and keeps showing it once the fetch lands', async () => {
     const list = queuedQuery<Task[]>([tasksTag()]);
-    const failing = queuedQuery<Task[]>([tasksTag()]);
-    const listHost = mountQuery(list.query);
-    const failHost = mountQuery(failing.query);
+    const { ref } = mountQuery(list.query);
     const gyro = getGyro();
+    list.calls[0].resolve([{ id: '1', title: 'v1' }]);
+    await vi.waitFor(() => expect(ref.isFetching()).toBe(false));
 
-    // Queue a Trailing Refetch on both entries while their initial fetches are still in flight.
     gyro.invalidate(tasksTag());
-    expect(list.signals[0].aborted).toBe(false);
-    expect(failing.signals[0].aborted).toBe(false);
+    gyro.setQueryData(list.query, [{ id: '1', title: 'written' }]);
 
-    // Direct writes immediately abort and supersede both fetches and clear pendingRefetch.
-    gyro.setQueryData(list.query, [{ id: '1', title: 'pushed-1' }]);
-    gyro.setQueryData(failing.query, [{ id: '2', title: 'pushed-2' }]);
-
-    expect(list.signals[0].aborted).toBe(true);
-    expect(failing.signals[0].aborted).toBe(true);
-    expect(snapshot(listHost.ref)).toEqual({
+    expect(list.signals[1].aborted).toBe(false);
+    expect(snapshot(ref)).toEqual({
       status: 'success',
-      data: [{ id: '1', title: 'pushed-1' }],
+      data: [{ id: '1', title: 'written' }],
+      error: undefined,
+      isLoading: false,
+      isFetching: true,
+    });
+
+    list.calls[1].resolve([{ id: '1', title: 'fetched' }]);
+    await vi.waitFor(() => expect(ref.isFetching()).toBe(false));
+
+    expect(list.signals[1].aborted).toBe(false);
+    expect(snapshot(ref)).toEqual({
+      status: 'success',
+      data: [{ id: '1', title: 'written' }],
       error: undefined,
       isLoading: false,
       isFetching: false,
     });
-    expect(snapshot(failHost.ref)).toEqual({
-      status: 'success',
-      data: [{ id: '2', title: 'pushed-2' }],
-      error: undefined,
-      isLoading: false,
-      isFetching: false,
-    });
-
-    // Late resolution and late rejection from superseded fetches must be completely ignored
-    // and must NOT trigger a spurious Trailing Refetch.
-    list.calls[0].resolve([{ id: '1', title: 'stale-get-result' }]);
-    failing.calls[0].reject(new Error('late-abort-rejection'));
-    await new Promise((settled) => setTimeout(settled));
-
-    expect(snapshot(listHost.ref)).toEqual({
-      status: 'success',
-      data: [{ id: '1', title: 'pushed-1' }],
-      error: undefined,
-      isLoading: false,
-      isFetching: false,
-    });
-    expect(snapshot(failHost.ref)).toEqual({
-      status: 'success',
-      data: [{ id: '2', title: 'pushed-2' }],
-      error: undefined,
-      isLoading: false,
-      isFetching: false,
-    });
-    expect(list.handler).toHaveBeenCalledTimes(1);
-    expect(failing.handler).toHaveBeenCalledTimes(1);
-
-    // A subsequent invalidation after setQueryData triggers a fresh fetch normally.
-    gyro.invalidate(tasksTag());
     expect(list.handler).toHaveBeenCalledTimes(2);
-    expect(failing.handler).toHaveBeenCalledTimes(2);
-    expect(listHost.ref.isFetching()).toBe(true);
-    expect(failHost.ref.isFetching()).toBe(true);
-
-    list.calls[1].resolve([{ id: '1', title: 'fresh-after-invalidate' }]);
-    failing.calls[1].resolve([{ id: '2', title: 'fresh-after-invalidate' }]);
-    await vi.waitFor(() =>
-      expect(listHost.ref.data()).toEqual([{ id: '1', title: 'fresh-after-invalidate' }]),
-    );
-    await vi.waitFor(() =>
-      expect(failHost.ref.data()).toEqual([{ id: '2', title: 'fresh-after-invalidate' }]),
-    );
-    expect(listHost.ref.isFetching()).toBe(false);
-    expect(failHost.ref.isFetching()).toBe(false);
   });
 
-  it('prevents a superseded fetch settling after a subsequent invalidation from disrupting the newer fetch', async () => {
+  it("ends a query's first load at once when written before its fetch lands", async () => {
+    const list = queuedQuery<Task[]>();
+    const { ref } = mountQuery(list.query);
+    expect(ref.isLoading()).toBe(true);
+
+    getGyro().setQueryData(list.query, [{ id: '1', title: 'written' }]);
+
+    expect(snapshot(ref)).toEqual({
+      status: 'success',
+      data: [{ id: '1', title: 'written' }],
+      error: undefined,
+      isLoading: false,
+      isFetching: true,
+    });
+
+    list.calls[0].resolve([{ id: '1', title: 'fetched' }]);
+    await vi.waitFor(() => expect(ref.isFetching()).toBe(false));
+    expect(ref.data()).toEqual([{ id: '1', title: 'written' }]);
+  });
+
+  it('keeps a queued Trailing Refetch across a write, running it once and showing its result', async () => {
     const list = queuedQuery<Task[]>([tasksTag()]);
     const { ref } = mountQuery(list.query);
     const gyro = getGyro();
 
-    // Supersede fetch #1, then immediately invalidate to start fetch #2 before fetch #1 settles.
-    gyro.setQueryData(list.query, [{ id: '1', title: 'pushed' }]);
     gyro.invalidate(tasksTag());
+    gyro.setQueryData(list.query, [{ id: '1', title: 'written' }]);
+    expect(list.handler).toHaveBeenCalledTimes(1);
+
+    list.calls[0].resolve([{ id: '1', title: 'fetched' }]);
+    await vi.waitFor(() => expect(list.handler).toHaveBeenCalledTimes(2));
+    expect(ref.data()).toEqual([{ id: '1', title: 'written' }]);
+    expect(ref.isFetching()).toBe(true);
+
+    list.calls[1].resolve([{ id: '1', title: 'trailing' }]);
+    await vi.waitFor(() => expect(ref.isFetching()).toBe(false));
+    expect(ref.data()).toEqual([{ id: '1', title: 'trailing' }]);
     expect(list.handler).toHaveBeenCalledTimes(2);
-    expect(ref.isFetching()).toBe(true);
-
-    // Fetch #1 settles late while fetch #2 is still running: must not flip isFetching or clobber data.
-    list.calls[0].resolve([{ id: '1', title: 'ancient-fetch-1' }]);
-    await new Promise((settled) => setTimeout(settled));
-
-    expect(ref.isFetching()).toBe(true);
-    expect(ref.data()).toEqual([{ id: '1', title: 'pushed' }]);
-    expect(list.signals[1].aborted).toBe(false);
-
-    // Fetch #2 settles normally.
-    list.calls[1].resolve([{ id: '1', title: 'fresh-fetch-2' }]);
-    await vi.waitFor(() => expect(ref.data()).toEqual([{ id: '1', title: 'fresh-fetch-2' }]));
-    expect(ref.isFetching()).toBe(false);
   });
 
-  it('resets an active poll countdown from the write timestamp and ignores superseded fetch timing and undefined updater no-ops', async () => {
+  it('keeps the written value and reports the error when the running fetch fails, then lets the next fetch replace it', async () => {
+    const list = queuedQuery<Task[]>([tasksTag()]);
+    const { ref } = mountQuery(list.query);
+    const gyro = getGyro();
+    const failure = new Error('network error');
+
+    gyro.setQueryData(list.query, [{ id: '1', title: 'written' }]);
+    list.calls[0].reject(failure);
+    await vi.waitFor(() => expect(ref.isFetching()).toBe(false));
+
+    expect(snapshot(ref)).toEqual({
+      status: 'error',
+      data: [{ id: '1', title: 'written' }],
+      error: failure,
+      isLoading: false,
+      isFetching: false,
+    });
+
+    gyro.invalidate(tasksTag());
+    list.calls[1].resolve([{ id: '1', title: 'refetched' }]);
+    await vi.waitFor(() => expect(ref.isFetching()).toBe(false));
+    expect(ref.data()).toEqual([{ id: '1', title: 'refetched' }]);
+    expect(ref.status()).toBe('success');
+  });
+
+  it('replaces the written value with the result of a fetch started after the write', async () => {
+    const list = queuedQuery<Task[]>([tasksTag()]);
+    const { ref } = mountQuery(list.query);
+    const gyro = getGyro();
+    list.calls[0].resolve([{ id: '1', title: 'v1' }]);
+    await vi.waitFor(() => expect(ref.isFetching()).toBe(false));
+
+    gyro.setQueryData(list.query, [{ id: '1', title: 'written' }]);
+    gyro.invalidate(tasksTag());
+    expect(ref.data()).toEqual([{ id: '1', title: 'written' }]);
+
+    list.calls[1].resolve([{ id: '1', title: 'refetched' }]);
+    await vi.waitFor(() => expect(ref.isFetching()).toBe(false));
+    expect(ref.data()).toEqual([{ id: '1', title: 'refetched' }]);
+  });
+
+  it("runs an updater again on the landing fetch's result, keeping the fetch's other changes", async () => {
+    const list = queuedQuery<Task[]>([tasksTag()]);
+    const { ref } = mountQuery(list.query);
+    const gyro = getGyro();
+    list.calls[0].resolve([{ id: '1', title: 'v1' }]);
+    await vi.waitFor(() => expect(ref.isFetching()).toBe(false));
+
+    gyro.invalidate(tasksTag());
+    gyro.setQueryData(list.query, (prev) =>
+      prev?.map((task) => (task.id === '1' ? { ...task, title: 'pushed' } : task)),
+    );
+    expect(ref.data()).toEqual([{ id: '1', title: 'pushed' }]);
+
+    list.calls[1].resolve([
+      { id: '1', title: 'v1' },
+      { id: '2', title: 'added on the server' },
+    ]);
+    await vi.waitFor(() => expect(ref.isFetching()).toBe(false));
+    expect(ref.data()).toEqual([
+      { id: '1', title: 'pushed' },
+      { id: '2', title: 'added on the server' },
+    ]);
+  });
+
+  it("keeps the landing fetch's data when an updater returns undefined for it", async () => {
+    const detail = queuedQuery<Task>();
+    const { ref } = mountQuery(detail.query);
+
+    getGyro().setQueryData(detail.query, (prev) =>
+      prev ? undefined : { id: '1', title: 'placeholder' },
+    );
+    expect(ref.data()).toEqual({ id: '1', title: 'placeholder' });
+
+    detail.calls[0].resolve({ id: '1', title: 'fetched' });
+    await vi.waitFor(() => expect(ref.isFetching()).toBe(false));
+    expect(ref.data()).toEqual({ id: '1', title: 'fetched' });
+  });
+
+  it('restarts an active poll countdown from the write timestamp, or from the settlement of a fetch running at the write, and ignores undefined updater no-ops', async () => {
     vi.useFakeTimers();
     try {
       const calls: ReturnType<typeof deferred<Task[]>>[] = [];
@@ -922,18 +974,19 @@ describe('injectGyro().setQueryData', () => {
       await vi.advanceTimersByTimeAsync(1);
       expect(handler).toHaveBeenCalledTimes(2);
 
-      // While poll fetch #2 is in flight, push at t=1800 -> aborts fetch #2 and resets countdown to t=2800.
+      // A write at t=1800, while poll fetch #2 runs, leaves the fetch running.
       await vi.advanceTimersByTimeAsync(200);
       gyro.setQueryData(polled, [{ id: '1', title: 'pushed-at-1800' }]);
-      expect(ref.isFetching()).toBe(false);
+      expect(ref.isFetching()).toBe(true);
 
-      // Superseded fetch #2 resolves late at t=2100 -> must NOT overwrite data or shift the t=2800 poll deadline.
+      // Fetch #2 lands at t=2100, so the next poll is due at t=3100.
       await vi.advanceTimersByTimeAsync(300);
-      calls[1].resolve([{ id: '1', title: 'stale-poll-2' }]);
+      calls[1].resolve([{ id: '1', title: 'poll-2' }]);
       await vi.advanceTimersByTimeAsync(0);
+      expect(ref.isFetching()).toBe(false);
       expect(ref.data()).toEqual([{ id: '1', title: 'pushed-at-1800' }]);
 
-      await vi.advanceTimersByTimeAsync(699);
+      await vi.advanceTimersByTimeAsync(999);
       expect(handler).toHaveBeenCalledTimes(2);
 
       await vi.advanceTimersByTimeAsync(1);

@@ -711,7 +711,7 @@ describe('Change Channel ctx.setQueryData — immediate typed direct cache write
     vi.useRealTimers();
   });
 
-  it('applies synchronously and immediately (bypassing coalesceMs), supports zero-arg and parameterized overloads, updater no-op, skips schema, and supersedes in-flight fetches', async () => {
+  it('applies synchronously and immediately (bypassing coalesceMs), supports zero-arg and parameterized overloads, updater no-op, skips schema, and stays on top of the result of a running fetch', async () => {
     const TaskSchema = type({ id: 'string', title: 'string' });
     const schemaCalls = vi.fn();
     const listQuery = defineQuery({
@@ -767,18 +767,19 @@ describe('Change Channel ctx.setQueryData — immediate typed direct cache write
     ch.controls.emit({ task: { id: '1', title: 'ignored' }, noop: true });
     expect(vi.getTimerCount()).toBe(0);
 
-    // Push applies synchronously without waiting for 500ms coalesceMs, supersedes in-flight detail GET, and skips schema.
+    // Push applies synchronously without waiting for 500ms coalesceMs, leaves the running detail GET alone, and skips schema.
     ch.controls.emit({ task: { id: '1', title: 'pushed' } });
     expect(vi.getTimerCount()).toBe(0);
-    expect(detailSignals[0].aborted).toBe(true);
+    expect(detailSignals[0].aborted).toBe(false);
     expect(detailHost.ref.data()).toEqual({ id: '1', title: 'pushed' });
     expect(detailHost.ref.status()).toBe('success');
-    expect(detailHost.ref.isFetching()).toBe(false);
+    expect(detailHost.ref.isFetching()).toBe(true);
     expect(schemaCalls).not.toHaveBeenCalled();
 
-    // Late settlement of superseded GET is ignored.
-    detailCalls[0].resolve({ id: '1', title: 'stale-get' });
+    // The pushed value stays on top of the GET that was running when it arrived.
+    detailCalls[0].resolve({ id: '1', title: 'fetched' });
     await flushMicrotasks();
+    expect(detailHost.ref.isFetching()).toBe(false);
     expect(detailHost.ref.data()).toEqual({ id: '1', title: 'pushed' });
 
     // Cold listQuery was seeded immediately and mounting it requires zero fetches.

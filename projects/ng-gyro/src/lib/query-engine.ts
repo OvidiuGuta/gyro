@@ -11,6 +11,7 @@ import {
   untracked,
 } from '@angular/core';
 import type { ActionDefinition } from './action';
+import { CacheEntry } from './cache-entry';
 import type {
   ChannelControls,
   ChannelDefinition,
@@ -26,48 +27,9 @@ import {
   type QueryContext,
   type QueryDataUpdater,
   type QueryDefinition,
-  type QueryStatus,
   type ResolvedQuery,
 } from './query';
 import type { Tag } from './tag';
-
-/** The shared record behind every ref to one definition and args, holding the server's data. */
-export class CacheEntry<TData> {
-  /** The authoritative data from the last successful fetch or `setQueryData` write. */
-  readonly serverData = signal<TData | undefined>(undefined);
-  /** Bumped on every write to `serverData`, so later writers can tell when it moved on. */
-  serverVersion = 0;
-  readonly error = signal<unknown>(undefined);
-  readonly status = signal<QueryStatus>('pending');
-  readonly isFetching = signal(false);
-  /** Set once the entry leaves the cache, so a ref still holding it looks its args up afresh. */
-  readonly evicted = signal(false);
-  /** Active subscribers mapped to their effective positive finite poll interval, or `undefined` when not polling. */
-  readonly subscribers = new Map<object, number | undefined>();
-  /** Set when invalidated while unsubscribed; cleared when the next fetch starts. */
-  stale = false;
-  /** Collapses invalidations arriving mid-fetch into at most one Trailing Refetch on settlement. */
-  pendingRefetch = false;
-  /** The controller whose `signal` the in-flight fetch's handler holds; unset once it settles. */
-  controller: AbortController | undefined;
-  /** Timestamp (`Date.now()`) of the last fetch settlement (success or error) or `setQueryData` write, for fixed-delay polling. */
-  lastSettledAt: number | undefined;
-  /** Pending fixed-delay poll timer handle, cleared on fetch start, zero subscribers, eviction, or reset. */
-  pollTimer: ReturnType<typeof setTimeout> | undefined;
-
-  /**
-   * @param run the definition's handler bound to this entry's args
-   * @param tags the tags resolved from this entry's args
-   * @param pollIntervalMs normalized positive finite default polling interval, or `undefined` when disabled
-   * @param removeFromDefinition drops this entry from its definition's entries, on eviction
-   */
-  constructor(
-    readonly run: (ctx: QueryContext) => Promise<TData>,
-    readonly tags: readonly Tag[],
-    readonly pollIntervalMs: number | undefined,
-    readonly removeFromDefinition: () => void,
-  ) {}
-}
 
 /** What the engine keeps per definition: its Setup Factory's result and its entries by args key. */
 interface DefinitionCache {
@@ -301,48 +263,43 @@ export class QueryEngine {
    * Synchronously writes or updates cached data for `(def, args)` without fetching or re-running
    * `query.schema`. An updater returning `undefined` is a no-op (never creating cold entries or
    * mutating existing ones). A non-`undefined` result seeds a cold idle entry (subject to
-   * `maxIdleEntries`) or updates an existing entry, aborts and supersedes any in-flight fetch,
-   * clears `stale`, `error`, and `pendingRefetch`, sets `status` to `'success'`, increments
-   * `serverVersion`, and resets any active poll countdown from the write timestamp.
+   * `maxIdleEntries`) or updates an existing entry, clears `stale` and `error`, sets `status` to
+   * `'success'`, and resets any active poll countdown from the write timestamp. A running fetch
+   * and its queued Trailing Refetch carry on, and the write is applied again to the fetch's result.
    */
   setQueryData<TArgs, TData>(
     def: QueryDefinition<TArgs, TData>,
     args: TArgs,
     updater: QueryDataUpdater<TData>,
   ): void {
-    let aborted: AbortController | undefined;
     // Untracked: reading and writing entry signals must not leak into a caller's reactive context.
     untracked(() => {
       const key = ɵcanonicalArgsKey(args);
       // Safe: entries stored under `def` carry `def`'s `TData`.
       const existing = this.definitions.get(def)?.entries.get(key) as CacheEntry<TData> | undefined;
-      const isUpdater = typeof updater === 'function';
-      const next = isUpdater
-        ? // Safe: `updater` is the function branch of `QueryDataUpdater<TData>`.
-          (updater as (prev: TData | undefined) => TData | undefined)(existing?.serverData())
-        : updater;
-      if (isUpdater && next === undefined) return;
+      let value = updater;
+      let reapply: ((data: TData) => TData) | undefined;
+      if (typeof updater === 'function') {
+        // Safe: `updater` is the function branch of `QueryDataUpdater<TData>`.
+        const update = updater as (prev: TData | undefined) => TData | undefined;
+        const next = update(existing?.serverData());
+        if (next === undefined) return;
+        value = next;
+        reapply = (data) => {
+          const updated = update(data);
+          return updated === undefined ? data : updated;
+        };
+      }
 
-      const entry = existing ?? this.entryFor(def, args);
-      if (existing) this.idle.delete(existing);
-      aborted = entry.controller;
-      entry.controller = undefined;
-      entry.pendingRefetch = false;
-      entry.isFetching.set(false);
-      // Safe: `isUpdater` returning `undefined` exited above; any remaining value is `TData`.
-      entry.serverData.set(next as TData);
-      entry.serverVersion++;
-      entry.stale = false;
-      entry.error.set(undefined);
-      entry.status.set('success');
-      entry.lastSettledAt = Date.now();
+      const entry = this.entryFor(def, args);
+      // Safe: an updater was replaced by its result above, so `value` is the direct value.
+      entry.write(value as TData, reapply);
       if (entry.subscribers.size > 0) {
         this.schedulePoll(entry);
       } else {
         this.release(entry);
       }
     });
-    aborted?.abort();
   }
 
   /**
@@ -502,12 +459,10 @@ export class QueryEngine {
   }
 
   /**
-   * Runs the entry's handler once and never rejects. If the entry was evicted or superseded by
-   * `setQueryData` before settlement, the result or error is discarded completely without touching
-   * signals, `pendingRefetch`, or poll timing. Otherwise the settlement lands in the entry,
+   * Runs the entry's handler once and never rejects. If the entry was evicted before settlement,
+   * the result or error is discarded completely. Otherwise the settlement lands in the entry,
    * whatever subscribers moved on to meanwhile. If a `pendingRefetch` was queued mid-fetch,
-   * settlement re-enters `fetch` when subscribers remain (and the entry is not evicted on a
-   * non-server platform), or marks the entry `stale` otherwise.
+   * settlement re-enters `fetch` when subscribers remain, or marks the entry `stale` otherwise.
    */
   private async fetch<TData>(entry: CacheEntry<TData>) {
     this.clearPollTimer(entry);
@@ -517,33 +472,24 @@ export class QueryEngine {
     entry.controller = controller;
     try {
       const data = await entry.run({ signal: controller.signal });
-      if (entry.evicted() || entry.controller !== controller) return;
-      entry.serverData.set(data);
-      entry.serverVersion++;
-      entry.error.set(undefined);
-      entry.status.set('success');
+      if (entry.evicted()) return;
+      entry.land(data);
     } catch (error) {
-      if (entry.evicted() || entry.controller !== controller) return;
-      entry.error.set(error);
-      entry.status.set('error');
-    } finally {
-      if (entry.controller === controller) {
-        entry.controller = undefined;
-        if (!entry.evicted()) entry.lastSettledAt = Date.now();
-        if (entry.pendingRefetch) {
-          entry.pendingRefetch = false;
-          if (entry.subscribers.size > 0 && !entry.evicted() && !this.isServer) {
-            void this.fetch(entry);
-          } else {
-            entry.stale = true;
-            entry.isFetching.set(false);
-          }
-        } else {
-          entry.isFetching.set(false);
-          this.schedulePoll(entry);
-        }
-      }
+      if (entry.evicted()) return;
+      entry.fail(error);
     }
+    entry.controller = undefined;
+    entry.lastSettledAt = Date.now();
+    if (entry.pendingRefetch) {
+      entry.pendingRefetch = false;
+      if (entry.subscribers.size > 0) {
+        void this.fetch(entry);
+        return;
+      }
+      entry.stale = true;
+    }
+    entry.isFetching.set(false);
+    this.schedulePoll(entry);
   }
 
   /** Returns the shortest active poll interval across all subscribers of `entry`, or `undefined`. */
