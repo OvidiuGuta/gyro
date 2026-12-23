@@ -197,3 +197,40 @@ describe('tasks.simulateRealtime', () => {
     httpTesting.verify();
   });
 });
+
+describe('tasks.setSlowSaves', () => {
+  it('posts the wanted setting to /api/sim/slow-saves and resolves the one in force', async () => {
+    TestBed.configureTestingModule({
+      providers: [provideHttpClient(), provideHttpClientTesting()],
+    });
+    const httpTesting = TestBed.inject(HttpTestingController);
+    const setSlowSaves = testDefinition(tasks.setSlowSaves);
+
+    const pending = setSlowSaves.run({ enabled: true });
+    const req = httpTesting.expectOne('/api/sim/slow-saves');
+    expect(req.request.method).toBe('POST');
+    expect(req.request.body).toEqual({ enabled: true });
+    req.flush({ enabled: true });
+
+    await expect(pending).resolves.toEqual({ enabled: true });
+    httpTesting.verify();
+  });
+});
+
+describe('tasks.failNextSave', () => {
+  it('posts to /api/sim/fail-next-save', async () => {
+    TestBed.configureTestingModule({
+      providers: [provideHttpClient(), provideHttpClientTesting()],
+    });
+    const httpTesting = TestBed.inject(HttpTestingController);
+    const failNextSave = testDefinition(tasks.failNextSave);
+
+    const pending = failNextSave.run();
+    const req = httpTesting.expectOne('/api/sim/fail-next-save');
+    expect(req.request.method).toBe('POST');
+    req.flush(null, { status: 204, statusText: 'No Content' });
+
+    await expect(pending).resolves.toBeNull();
+    httpTesting.verify();
+  });
+});

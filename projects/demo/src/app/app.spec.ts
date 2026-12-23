@@ -4,7 +4,7 @@ import { TestBed } from '@angular/core/testing';
 import { provideRouter, Router, withComponentInputBinding } from '@angular/router';
 import { RouterTestingHarness } from '@angular/router/testing';
 import { tasks, type Task } from '@gyro/mocks';
-import { GyroTestingController, provideGyroTesting } from 'ng-gyro/testing';
+import { GyroTestingController, provideGyroTesting, stub } from 'ng-gyro/testing';
 import { App } from './app';
 import { appConfig } from './app.config';
 import { routes } from './app.routes';
@@ -217,6 +217,82 @@ describe('App', () => {
       expect(element.querySelector('h1')?.textContent?.trim()).toBe(pushed.title);
     });
     gyro.verify();
+  });
+
+  describe('Saves toolbar group', () => {
+    function mountToolbar() {
+      TestBed.configureTestingModule({
+        providers: [...appConfig.providers, provideGyroTesting(stub(tasksApi.list, [...tasks]))],
+      });
+      const fixture = TestBed.createComponent(App);
+      fixture.detectChanges();
+      const element: HTMLElement = fixture.nativeElement;
+      const button = (label: string) => {
+        const found = [...element.querySelectorAll('[aria-label="Saves"] button')].find(
+          (candidate) => candidate.textContent?.trim() === label,
+        );
+        if (!(found instanceof HTMLButtonElement)) throw new Error(`Expected button "${label}"`);
+        return found;
+      };
+      return { fixture, element, button, gyro: TestBed.inject(GyroTestingController) };
+    }
+
+    it('turns slow saves on and off, showing the setting the server confirmed', async () => {
+      const { fixture, button, gyro } = mountToolbar();
+      const pressed = () => button('Slow saves').getAttribute('aria-pressed');
+      expect(pressed()).toBe('false');
+
+      button('Slow saves').click();
+      gyro.expectOne(tasksApi.setSlowSaves, { enabled: true }).flush({ enabled: true });
+      await vi.waitFor(async () => {
+        await fixture.whenStable();
+        expect(pressed()).toBe('true');
+        expect(button('Slow saves').disabled).toBe(false);
+      });
+
+      button('Slow saves').click();
+      gyro.expectOne(tasksApi.setSlowSaves, { enabled: false }).flush({ enabled: false });
+      await vi.waitFor(async () => {
+        await fixture.whenStable();
+        expect(pressed()).toBe('false');
+      });
+      gyro.verify();
+    });
+
+    it('asks the server to fail the next save', () => {
+      const { button, gyro } = mountToolbar();
+
+      button('Fail next save').click();
+
+      gyro.expectOne(tasksApi.failNextSave).flush(null);
+      gyro.verify();
+    });
+
+    it.each([
+      {
+        label: 'Slow saves',
+        fail: (gyro: GyroTestingController) =>
+          gyro.expectOne(tasksApi.setSlowSaves, { enabled: true }).error(new Error('Down')),
+      },
+      {
+        label: 'Fail next save',
+        fail: (gyro: GyroTestingController) =>
+          gyro.expectOne(tasksApi.failNextSave).error(new Error('Down')),
+      },
+    ])('shows an error when "$label" cannot reach the server', async ({ label, fail }) => {
+      const { fixture, element, button, gyro } = mountToolbar();
+
+      button(label).click();
+      fail(gyro);
+
+      await vi.waitFor(async () => {
+        await fixture.whenStable();
+        expect(element.querySelector('[role="alert"]')?.textContent).toContain(
+          'Could not change how saves behave',
+        );
+      });
+      expect(button('Slow saves').getAttribute('aria-pressed')).toBe('false');
+    });
   });
 });
 

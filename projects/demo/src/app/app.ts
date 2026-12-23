@@ -7,7 +7,7 @@ import type { RealtimeSimulationKind } from './tasks/tasks.api';
 
 const TASK_DETAIL_ROUTE = /^\/tasks\/([^/?#]+)/;
 
-/** The demo's shell: renders the persistent task count header, realtime simulation toolbar, and routed page. */
+/** The demo's shell: renders the persistent task count header, simulation toolbar, and routed page. */
 @Component({
   selector: 'app-root',
   imports: [RouterLink, RouterOutlet],
@@ -19,6 +19,11 @@ export class App {
 
   protected readonly tasks = injectQuery(tasks.list);
   protected readonly simulation = injectAction(tasks.simulateRealtime);
+  protected readonly setSlowSaves = injectAction(tasks.setSlowSaves);
+  protected readonly failNextSave = injectAction(tasks.failNextSave);
+
+  /** Whether the server slows saves down, as its last answer confirmed it. */
+  protected readonly slowSavesOn = computed(() => this.setSlowSaves.lastResult()?.enabled ?? false);
 
   protected readonly statusCounts = computed(() => {
     const counts: Record<Task['status'], number> = { open: 0, done: 0 };
@@ -30,5 +35,9 @@ export class App {
     const match = TASK_DETAIL_ROUTE.exec(this.router.url);
     const id = match ? decodeURIComponent(match[1]) : undefined;
     this.simulation.run(id ? { kind, id } : { kind });
+  }
+
+  protected toggleSlowSaves(): void {
+    this.setSlowSaves.run({ enabled: !this.slowSavesOn() });
   }
 }

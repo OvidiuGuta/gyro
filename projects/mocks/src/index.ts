@@ -2,7 +2,7 @@
  * Gyro's private fake API, shared by library tests, the demo and e2e tests.
  * Workspace-only: imported through the `@gyro/mocks` path alias, never by the library's source.
  */
-import { http, HttpResponse, type AnyHandler } from 'msw';
+import { delay, http, HttpResponse, type AnyHandler } from 'msw';
 import {
   buildRealtimeHandlers,
   type SseTaskChangedEvent,
@@ -50,9 +50,28 @@ const seededTasks = (): Task[] => tasks.map((task) => ({ ...task }));
 /** The fake API's in-memory task store; it lives as long as the page or the test file. */
 let taskStore = seededTasks();
 
-/** Puts the store back to the seed tasks. The Vitest setup calls it after every test. */
+/** How long a save takes while slow saves is on: long enough to see the app wait. */
+const SLOW_SAVE_MS = 1500;
+
+/** How the store answers saves, set through `/api/sim/*`. Reads and realtime simulations ignore it. */
+interface SaveSettings {
+  slow: boolean;
+  failNext: boolean;
+}
+
+const defaultSaveSettings = (): SaveSettings => ({ slow: false, failNext: false });
+
+let saveSettings = defaultSaveSettings();
+
+/** Puts the store back to the seed tasks and turns its save settings off. The Vitest setup calls it after every test. */
 export function resetTaskStore(): void {
   taskStore = seededTasks();
+  saveSettings = defaultSaveSettings();
+}
+
+/** Body of `POST /api/sim/slow-saves`, which answers with the same shape. */
+export interface SlowSavesSetting {
+  readonly enabled: boolean;
 }
 
 /** Fields `PATCH /api/tasks/:id` accepts to update an existing task. */
@@ -78,6 +97,19 @@ function patchTask(id: string, patch: TaskPatch): Task | undefined {
   return updated;
 }
 
+/**
+ * Answers one save under the settings in force when it arrives: late when saves are slow, and with
+ * a 500 instead of running `save` when this is the save to fail. Every save handler goes through it.
+ */
+async function answerSave<TResponse extends Response>(
+  save: () => TResponse,
+): Promise<TResponse | HttpResponse<null>> {
+  const { slow, failNext } = saveSettings;
+  saveSettings.failNext = false;
+  if (slow) await delay(SLOW_SAVE_MS);
+  return failNext ? new HttpResponse(null, { status: 500 }) : save();
+}
+
 /** HTTP-only request handlers of the fake API, safe for Node Vitest (`msw/node`). */
 export const handlers = [
   http.get('/api/tasks', () => HttpResponse.json(taskStore)),
@@ -87,8 +119,19 @@ export const handlers = [
   }),
   http.patch<{ id: string }, TaskPatch>('/api/tasks/:id', async ({ params, request }) => {
     const patch = await request.json();
-    const updated = patchTask(params.id, patch);
-    return updated ? HttpResponse.json(updated) : new HttpResponse(null, { status: 404 });
+    return answerSave(() => {
+      const updated = patchTask(params.id, patch);
+      return updated ? HttpResponse.json(updated) : new HttpResponse(null, { status: 404 });
+    });
+  }),
+  http.post<never, SlowSavesSetting>('/api/sim/slow-saves', async ({ request }) => {
+    const { enabled } = await request.json();
+    saveSettings.slow = enabled;
+    return HttpResponse.json({ enabled });
+  }),
+  http.post('/api/sim/fail-next-save', () => {
+    saveSettings.failNext = true;
+    return new HttpResponse(null, { status: 204 });
   }),
 ];
 

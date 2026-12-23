@@ -4,7 +4,7 @@
  */
 import { HttpClient } from '@angular/common/http';
 import { inject } from '@angular/core';
-import type { Task, TaskPatch } from '@gyro/mocks';
+import type { SlowSavesSetting, Task, TaskPatch } from '@gyro/mocks';
 import { defineAction, defineMutation, defineQuery } from 'ng-gyro';
 import { taskTags } from './task-tags';
 import { TaskSchema } from './task.schema';
@@ -57,5 +57,22 @@ export const simulateRealtime = defineAction(() => {
   return {
     handler: ({ kind, id }: SimulateRealtimeArgs) =>
       http.post<Task>(`/api/sim/${kind}`, id ? { id } : {}),
+  };
+});
+
+/** Turns the mock server's slow saves on or off (`POST /api/sim/slow-saves`), resolving the setting now in force. */
+export const setSlowSaves = defineAction(() => {
+  const http = inject(HttpClient);
+  return {
+    handler: (setting: SlowSavesSetting) =>
+      http.post<SlowSavesSetting>('/api/sim/slow-saves', setting),
+  };
+});
+
+/** Makes the mock server answer the next save with a 500 (`POST /api/sim/fail-next-save`). */
+export const failNextSave = defineAction(() => {
+  const http = inject(HttpClient);
+  return {
+    handler: () => http.post<null>('/api/sim/fail-next-save', null),
   };
 });

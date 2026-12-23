@@ -54,7 +54,7 @@ test('editing a task updates the persistent header and detail view live, and sho
   await expect(doneCount).toHaveText(String(expectedDone));
 
   await page.getByLabel('Task title').fill('Ship mutations and actions');
-  await page.getByRole('button', { name: 'Save' }).click();
+  await page.getByRole('button', { name: 'Save', exact: true }).click();
   await expect(page.getByRole('heading', { level: 1 })).toHaveText('Ship mutations and actions');
 
   await page.getByRole('button', { name: 'Mark done' }).click();
