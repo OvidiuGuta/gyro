@@ -18,7 +18,7 @@ import {
   syncSubscribable,
 } from './spec-helpers';
 import type { StandardSchemaV1 } from './standard-schema';
-import { defineTag } from './tag';
+import { defineTag, invalidationOnly } from './tag';
 
 interface Task {
   id: string;
@@ -326,6 +326,28 @@ describe('injectMutation — tag invalidation', () => {
   const tasksTag = defineTag('tasks');
   const taskByIdTag = defineTag((id: string) => `task:${id}`);
   const unrelatedTag = defineTag('unrelated');
+
+  it('invalidates Typed Tags on success, from a list or a resolver, refetching a join that carries one as invalidation only', async () => {
+    const allTag = defineTag<Task[]>('typed-tasks');
+    const byIdTag = defineTag<Task, [id: string]>((id) => `typed-task:${id}`);
+    const list = queuedQuery<Task[]>([allTag()]);
+    const joined = queuedQuery<{ task: Task }>([invalidationOnly(byIdTag('1'))]);
+    const refs = [mountQuery(list.query).ref, mountQuery(joined.query).ref];
+    const task: Task = { id: '1', title: 'v1', status: 'open' };
+    list.calls[0].resolve([task]);
+    joined.calls[0].resolve({ task });
+    await vi.waitFor(() => expect(refs.map((ref) => ref.isFetching())).toEqual([false, false]));
+    const byList = defineMutation({ handler: async () => 'ok', invalidates: [allTag()] });
+    const byResolver = defineMutation({
+      handler: async (id: string) => id,
+      invalidates: (id) => [tasksTag(), byIdTag(id)],
+    });
+
+    await mountMutation(byList).ref.mutateAsync();
+    expect(refs.map((ref) => ref.isFetching())).toEqual([true, false]);
+    await mountMutation(byResolver).ref.mutateAsync('1');
+    expect(refs.map((ref) => ref.isFetching())).toEqual([true, true]);
+  });
 
   it('invalidates a static list of tags on success, refreshing subscribed queries and marking unsubscribed ones stale', async () => {
     const list = queuedQuery<Task[]>([tasksTag()]);

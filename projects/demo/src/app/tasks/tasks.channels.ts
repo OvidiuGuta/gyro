@@ -119,7 +119,7 @@ export const tasksWsChannel = defineChannel<WsTaskPushEvent>({
     };
   },
   onEvent({ task }, ctx) {
-    ctx.update(tasks.byId, (current, id) => (id === task.id ? task : current));
+    ctx.update(taskTags.byId(task.id), () => task);
     ctx.update(tasks.list, (list) =>
       list.some((item) => item.id === task.id)
         ? list.map((item) => (item.id === task.id ? task : item))

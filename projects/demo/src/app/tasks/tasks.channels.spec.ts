@@ -3,8 +3,9 @@ import { HttpTestingController, provideHttpClientTesting } from '@angular/common
 import { Component, input } from '@angular/core';
 import { TestBed } from '@angular/core/testing';
 import { tasks as seed, type Task } from '@gyro/mocks';
-import { injectGyro, injectQuery, provideGyro } from 'ng-gyro';
+import { defineQuery, injectGyro, injectQuery, provideGyro } from 'ng-gyro';
 import { GyroTestingController, provideGyroTesting } from 'ng-gyro/testing';
+import { taskTags } from './task-tags';
 import * as tasks from './tasks.api';
 import { tasksSseChannel, tasksWsChannel } from './tasks.channels';
 
@@ -190,6 +191,28 @@ describe('tasksWsChannel', () => {
     expect(fixture.componentInstance.detail.data()).toEqual(pushed);
     expect(fixture.componentInstance.list.data()).toEqual([seed[0], pushed, seed[2], created]);
     gyro.verify();
+  });
+
+  it("updates any cached query carrying the pushed task's Typed Tag", async () => {
+    const preview = defineQuery({
+      handler: async (id: string): Promise<Task> => ({ ...seed[1], id }),
+      tags: (id) => [taskTags.byId(id)],
+    });
+    TestBed.configureTestingModule({
+      providers: [provideGyro({ channels: [tasksWsChannel] }), provideGyroTesting()],
+    });
+    const gyro = TestBed.inject(GyroTestingController);
+    const handle = TestBed.runInInjectionContext(() => injectGyro());
+    const fixture = TestBed.createComponent(TaskViewHost);
+    fixture.detectChanges();
+    handle.setQueryData(preview, '2', seed[1]);
+    handle.setQueryData(preview, '1', seed[0]);
+
+    const pushed: Task = { ...seed[1], title: 'Pushed over WS', version: 2 };
+    gyro.channel(tasksWsChannel).emit({ type: 'task:updated', task: pushed });
+
+    expect(handle.getQueryData(preview, '2')).toEqual(pushed);
+    expect(handle.getQueryData(preview, '1')).toEqual(seed[0]);
   });
 
   it('updates the cached detail only, creating no entry for an uncached list or detail', async () => {

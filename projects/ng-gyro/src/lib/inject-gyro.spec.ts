@@ -7,7 +7,7 @@ import { injectQuery, SKIP } from './inject-query';
 import { defineQuery, type QueryRef } from './query';
 import { deferred, mountQuery, mountWithArgs, queuedQuery, queuedQueryByArgs } from './spec-helpers';
 import type { StandardSchemaV1 } from './standard-schema';
-import { defineTag } from './tag';
+import { defineTag, invalidationOnly } from './tag';
 
 interface Task {
   id: string;
@@ -1229,5 +1229,133 @@ describe('injectGyro().update', () => {
     gyro.setQueryData(list.query, []);
     TestBed.tick();
     expect(runs).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('injectGyro().update by Typed Tag', () => {
+  interface Joined {
+    task: Task;
+    assignee: string;
+  }
+  const allTag = defineTag<Task[]>('tasks');
+  const byIdTag = defineTag<Task, [id: string]>((id) => `task:${id}`);
+  const plainTag = defineTag('tasks');
+  const rename = (task: Task): Task => ({ ...task, title: 'updated' });
+
+  it('infers the data and return type of the update function from the tag', () => {
+    const gyro = getGyro();
+
+    // Compile-time inference and rejection checks; nothing is cached, so no function runs.
+    gyro.update(allTag(), (data) => {
+      expectTypeOf(data).toEqualTypeOf<Task[]>();
+      return data;
+    });
+    gyro.update(byIdTag('1'), (data) => {
+      expectTypeOf(data).toEqualTypeOf<Task>();
+      return { ...data, title: 'updated' };
+    });
+    // @ts-expect-error rejects a wrong return type
+    gyro.update(byIdTag('1'), () => 'not-a-task');
+    // @ts-expect-error a tag spans queries of different args, so the function gets none
+    gyro.update(byIdTag('1'), (data, args: string) => ({ ...data, title: args }));
+    // @ts-expect-error rejects a plain tag
+    gyro.update(plainTag(), (data) => data);
+    // @ts-expect-error rejects an invalidation-only tag
+    gyro.update(invalidationOnly(byIdTag('1')), (data) => data);
+  });
+
+  it('changes every cached entry carrying the tag, across query definitions, at once and with no request', async () => {
+    const detail = queuedQueryByArgs<string, Task>((id) => [byIdTag(id)]);
+    const preview = queuedQuery<Task>([plainTag(), byIdTag('1')]);
+    const first = mountWithArgs(detail.query, '1');
+    const second = mountWithArgs(detail.query, '2');
+    const previewHost = mountQuery(preview.query);
+    detail.calls[0].resolve({ id: '1', title: 'v1' });
+    detail.calls[1].resolve({ id: '2', title: 'v1' });
+    preview.calls[0].resolve({ id: '1', title: 'v1' });
+    await vi.waitFor(() => expect(previewHost.ref.status()).toBe('success'));
+    await vi.waitFor(() => expect(second.ref.status()).toBe('success'));
+    // An entry with no subscriber is updated too.
+    previewHost.fixture.destroy();
+    const gyro = getGyro();
+
+    gyro.update(byIdTag('1'), rename);
+
+    expect(first.ref.data()).toEqual({ id: '1', title: 'updated' });
+    expect(gyro.getQueryData(preview.query)).toEqual({ id: '1', title: 'updated' });
+    expect(second.ref.data()).toEqual({ id: '2', title: 'v1' });
+    expect(detail.handler).toHaveBeenCalledTimes(2);
+    expect(preview.handler).toHaveBeenCalledTimes(1);
+  });
+
+  it('passes the update function the data alone, so its other defaults hold', () => {
+    const detail = queuedQueryByArgs<string, Task>((id) => [byIdTag(id)]);
+    const gyro = getGyro();
+    gyro.setQueryData(detail.query, '1', { id: '1', title: 'v1' });
+
+    gyro.update(byIdTag('1'), (task, title = 'by default') => ({ ...task, title }));
+
+    expect(gyro.getQueryData(detail.query, '1')).toEqual({ id: '1', title: 'by default' });
+  });
+
+  it('does nothing for a tag no cached entry carries, or whose entry was evicted', () => {
+    TestBed.configureTestingModule({ providers: [provideGyro({ maxIdleEntries: 1 })] });
+    const detail = queuedQueryByArgs<string, Task>((id) => [byIdTag(id)]);
+    const gyro = getGyro();
+    gyro.setQueryData(detail.query, '1', { id: '1', title: 'v1' });
+    gyro.setQueryData(detail.query, '2', { id: '2', title: 'v1' });
+    const update = vi.fn(rename);
+
+    gyro.update(byIdTag('1'), update);
+    gyro.update(byIdTag('unknown'), update);
+
+    expect(update).not.toHaveBeenCalled();
+    expect(gyro.getQueryData(detail.query, '1')).toBeUndefined();
+  });
+
+  it('refetches a join carrying the tag as invalidation only when the tag is invalidated, and never updates it', async () => {
+    const detail = queuedQuery<Task>([byIdTag('1')]);
+    const joined = queuedQuery<Joined>([invalidationOnly(byIdTag('1'))]);
+    const detailHost = mountQuery(detail.query);
+    const joinedHost = mountQuery(joined.query);
+    const original = { task: { id: '1', title: 'v1' }, assignee: 'ana' };
+    detail.calls[0].resolve(original.task);
+    joined.calls[0].resolve(original);
+    await vi.waitFor(() => expect(joinedHost.ref.status()).toBe('success'));
+    const gyro = getGyro();
+
+    gyro.update(byIdTag('1'), rename);
+    expect(detailHost.ref.data()).toEqual({ id: '1', title: 'updated' });
+    expect(joinedHost.ref.data()).toBe(original);
+    expect(joined.handler).toHaveBeenCalledTimes(1);
+
+    gyro.invalidate(byIdTag('1'));
+    expect(detail.handler).toHaveBeenCalledTimes(2);
+    expect(joined.handler).toHaveBeenCalledTimes(2);
+
+    // Nor is an update made during its refetch applied to the join that lands.
+    gyro.update(byIdTag('1'), rename);
+    const refetched = { task: { id: '1', title: 'v2' }, assignee: 'ana' };
+    joined.calls[1].resolve(refetched);
+    await vi.waitFor(() => expect(joinedHost.ref.isFetching()).toBe(false));
+    expect(joinedHost.ref.data()).toBe(refetched);
+  });
+
+  it('invalidates the same entries by an invalidation-only tag as by the tag itself', async () => {
+    const detail = queuedQuery<Task>([byIdTag('1')]);
+    const joined = queuedQuery<Joined>([invalidationOnly(byIdTag('1'))]);
+    const other = queuedQuery<Joined>([invalidationOnly(byIdTag('2'))]);
+    const task = { id: '1', title: 'v1' };
+    const refs = [mountQuery(detail.query), mountQuery(joined.query), mountQuery(other.query)].map(
+      ({ ref }) => ref,
+    );
+    detail.calls[0].resolve(task);
+    joined.calls[0].resolve({ task, assignee: 'ana' });
+    other.calls[0].resolve({ task: { id: '2', title: 'v1' }, assignee: 'ana' });
+    await vi.waitFor(() => expect(refs.map((ref) => ref.isFetching())).not.toContain(true));
+
+    getGyro().invalidate(invalidationOnly(byIdTag('1')));
+
+    expect(refs.map((ref) => ref.isFetching())).toEqual([true, true, false]);
   });
 });

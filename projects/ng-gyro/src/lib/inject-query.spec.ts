@@ -23,7 +23,7 @@ import {
 import { SchemaValidationError } from './schema-validation';
 import { controlledSubscribable, syncSubscribable } from './spec-helpers';
 import type { StandardSchemaV1 } from './standard-schema';
-import { defineTag, type Tag } from './tag';
+import { defineTag, invalidationOnly, type Tag } from './tag';
 
 interface Task {
   id: string;
@@ -121,6 +121,116 @@ describe('defineQuery', () => {
       // @ts-expect-error the resolver's args must match the handler's
       tags: (id: number) => [byIdTag(String(id))],
     });
+  });
+});
+
+describe('defineQuery with Typed Tags', () => {
+  interface Joined {
+    task: Task;
+    assignee: string;
+  }
+  interface DetailedTask extends Task {
+    notes: string;
+  }
+  const plain = defineTag('plain');
+  const all = defineTag<Task[]>('tasks');
+  const byId = defineTag<Task, [id: string]>((id) => `task:${id}`);
+  const getAll = async () => seed;
+  const getTask = async (id: string): Promise<Task> => ({ id, title: '' });
+  const getJoined = async (id: string): Promise<Joined> => ({
+    task: { id, title: '' },
+    assignee: '',
+  });
+  const getDetailed = async (id: string): Promise<DetailedTask> => ({ id, title: '', notes: '' });
+  /** A task schema whose output type differs from its input. */
+  const DatedTask = type({ id: 'string', due: 'string.date.iso.parse' });
+
+  it('accepts a Typed Tag of the data the query caches, and infers the query as before', () => {
+    const list = defineQuery({ tags: [plain(), all()], handler: getAll });
+    const detail = defineQuery({ handler: getTask, tags: (id) => [plain(), byId(id)] });
+    const listFactory = defineQuery(() => ({ tags: [plain(), all()], handler: getAll }));
+    const detailFactory = defineQuery(() => ({
+      handler: getTask,
+      tags: (id) => [plain(), byId(id)],
+    }));
+
+    expectTypeOf(list).toEqualTypeOf<QueryDefinition<void, Task[]>>();
+    expectTypeOf(detail).toEqualTypeOf<QueryDefinition<string, Task>>();
+    expectTypeOf(listFactory).toEqualTypeOf<QueryDefinition<void, Task[]>>();
+    expectTypeOf(detailFactory).toEqualTypeOf<QueryDefinition<string, Task>>();
+  });
+
+  it('rejects a Typed Tag on a query caching another shape', () => {
+    // @ts-expect-error static tags: a joined query is not a Task
+    defineQuery({ handler: getJoined, tags: [byId('1')] });
+    // @ts-expect-error resolver: a joined query is not a Task
+    defineQuery({ handler: getJoined, tags: (id) => [byId(id)] });
+    // @ts-expect-error Setup Factory, static tags: a joined query is not a Task
+    defineQuery(() => ({ handler: getJoined, tags: [byId('1')] }));
+    // @ts-expect-error Setup Factory, resolver: a joined query is not a Task
+    defineQuery(() => ({ handler: getJoined, tags: (id) => [byId(id)] }));
+    // @ts-expect-error a list is not a Task
+    defineQuery({ handler: getAll, tags: [byId('1')] });
+  });
+
+  it('rejects a Typed Tag on a query caching a wider or narrower shape', () => {
+    const maybeTask = async (id: string): Promise<Task | undefined> => ({ id, title: '' });
+    const detailed = defineTag<DetailedTask, [id: string]>((id) => `task:${id}`);
+
+    // @ts-expect-error static tags: the query caches a field a Task lacks
+    defineQuery({ handler: getDetailed, tags: [byId('1')] });
+    // @ts-expect-error resolver: the query caches a field a Task lacks
+    defineQuery({ handler: getDetailed, tags: (id) => [byId(id)] });
+    // @ts-expect-error Setup Factory, static tags: the query caches a field a Task lacks
+    defineQuery(() => ({ handler: getDetailed, tags: [byId('1')] }));
+    // @ts-expect-error Setup Factory, resolver: the query caches a field a Task lacks
+    defineQuery(() => ({ handler: getDetailed, tags: (id) => [byId(id)] }));
+    // @ts-expect-error the query may cache undefined
+    defineQuery({ handler: maybeTask, tags: (id) => [byId(id)] });
+    // @ts-expect-error the tag declares a field the query lacks
+    defineQuery({ handler: getTask, tags: (id) => [detailed(id)] });
+  });
+
+  it('rejects the mismatch when a plain or an invalidation-only tag sits beside it', () => {
+    // @ts-expect-error static tags
+    defineQuery({ handler: getJoined, tags: [plain(), byId('1')] });
+    // @ts-expect-error resolver
+    defineQuery({ handler: getJoined, tags: (id) => [invalidationOnly(all()), byId(id)] });
+    // @ts-expect-error Setup Factory, static tags
+    defineQuery(() => ({ handler: getJoined, tags: [byId('1'), plain()] }));
+    // @ts-expect-error Setup Factory, resolver
+    defineQuery(() => ({ handler: getJoined, tags: (id) => [plain(), byId(id)] }));
+  });
+
+  it("checks the tag against a schema's output, not the handler's result", () => {
+    const parsed = defineTag<{ id: string; due: Date }>('parsed');
+    const unparsed = defineTag<{ id: string; due: string }>('unparsed');
+    const handler = async () => ({ id: '1', due: '2026-12-23' });
+
+    const dated = defineQuery({ handler, tags: [parsed()], schema: DatedTask });
+    expectTypeOf(dated).toEqualTypeOf<QueryDefinition<void, { id: string; due: Date }>>();
+    defineQuery({ handler, tags: () => [parsed()], schema: DatedTask });
+    defineQuery(() => ({ handler, tags: () => [parsed()], schema: DatedTask }));
+
+    // @ts-expect-error static tags: the schema turns `due` into a Date
+    defineQuery({ handler, tags: [unparsed()], schema: DatedTask });
+    // @ts-expect-error resolver: the schema turns `due` into a Date
+    defineQuery({ handler, tags: () => [unparsed()], schema: DatedTask });
+    // @ts-expect-error Setup Factory: the schema turns `due` into a Date
+    defineQuery(() => ({ handler, tags: () => [unparsed()], schema: DatedTask }));
+  });
+
+  it('accepts a Typed Tag marked invalidation only on a query of any shape', () => {
+    const joined = defineQuery({ handler: getJoined, tags: [invalidationOnly(byId('1'))] });
+    const byArgs = defineQuery({ handler: getJoined, tags: (id) => [invalidationOnly(byId(id))] });
+    const factory = defineQuery(() => ({
+      handler: getJoined,
+      tags: (id) => [plain(), invalidationOnly(byId(id))],
+    }));
+
+    expectTypeOf(joined).toEqualTypeOf<QueryDefinition<string, Joined>>();
+    expectTypeOf(byArgs).toEqualTypeOf<QueryDefinition<string, Joined>>();
+    expectTypeOf(factory).toEqualTypeOf<QueryDefinition<string, Joined>>();
   });
 });
 

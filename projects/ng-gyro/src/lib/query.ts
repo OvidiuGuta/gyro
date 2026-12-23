@@ -1,7 +1,7 @@
 import type { Signal } from '@angular/core';
 import type { StandardSchemaV1 } from './standard-schema';
 import { type HandlerResult, type InferHandlerResult, wrapHandler } from './subscribable';
-import type { Tag } from './tag';
+import type { QueryTag, Tag } from './tag';
 
 /** What the engine hands a handler beside its args. */
 export interface QueryContext {
@@ -15,7 +15,9 @@ interface QueryConfig<
   TSchema extends StandardSchemaV1 | undefined,
 > {
   readonly handler: (args: TArgs, ctx: QueryContext) => TReturn;
-  readonly tags?: readonly Tag[] | ((args: NoInfer<TArgs>) => readonly Tag[]);
+  readonly tags?:
+    | readonly QueryTag<NoInfer<QueryData<TReturn, TSchema>>>[]
+    | ((args: NoInfer<TArgs>) => readonly QueryTag<NoInfer<QueryData<TReturn, TSchema>>>[]);
   /** Validates the handler's result before it reaches the cache; its output becomes `data`. */
   readonly schema?: TSchema;
   /** Default fixed-delay polling interval in milliseconds; non-positive or non-finite values disable polling. */
@@ -87,7 +89,8 @@ export function normalizePollInterval(interval: PollIntervalInput): number | und
 /**
  * Declares a query around any `handler(args, ctx)` returning a `Promise` or structural
  * `Subscribable` (such as an Angular `HttpClient` `Observable`), with the tags it belongs to: a
- * list, or a resolver from the args, `tags: (id) => [taskTags.byId(id)]`.
+ * list, or a resolver from the args, `tags: (id) => [taskTags.byId(id)]`. A Typed Tag must declare
+ * exactly the data the query caches; on any other query, wrap it in `invalidationOnly`.
  * Takes the config, or a Setup Factory returning it, `defineQuery(() => { const api = inject(Api);
  * return { handler: ... } })`, which may `inject()` services. The factory runs lazily, once per
  * root injector, the first time a component reads the query.

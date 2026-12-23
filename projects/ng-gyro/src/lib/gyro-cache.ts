@@ -1,4 +1,5 @@
 import type { QueryDefinition } from './query';
+import type { TypedTag } from './tag';
 
 /** Reads and changes cached data directly, the same way from `injectGyro()` and a channel's `onEvent`. */
 export interface GyroCache {
@@ -15,6 +16,12 @@ export interface GyroCache {
     def: QueryDefinition<TArgs, TData>,
     fn: (data: NoInfer<TData>, args: NoInfer<TArgs>) => NoInfer<TData>,
   ): void;
+  /**
+   * Runs `fn` with the data of every cached entry carrying the Typed Tag `tag`, whatever its query,
+   * on the same terms as for a query definition. Skips an entry whose query carries it as
+   * `invalidationOnly`.
+   */
+  update<TData>(tag: TypedTag<TData>, fn: (data: NoInfer<TData>) => NoInfer<TData>): void;
   /**
    * The server data of a zero-arg query, or `undefined` when it is not cached. Never fetches or
    * creates an entry, and is not reactive: use `injectQuery` to follow a query.

@@ -30,7 +30,7 @@ import {
   type QueryDefinition,
   type ResolvedQuery,
 } from './query';
-import type { Tag } from './tag';
+import { bothTagForms, type Tag, type TypedTag } from './tag';
 
 /** What the engine keeps per definition: its Setup Factory's result and its entries by args key. */
 interface DefinitionCache {
@@ -74,7 +74,10 @@ export class QueryEngine {
   private readonly setups = new Map<object, unknown>();
   /** Controllers for in-flight mutations and actions, aborted only by `reset()`. */
   private readonly activeWrites = new Set<AbortController>();
-  /** Tag to the entries that carry it, filled as entries are created, for invalidation to resolve. */
+  /**
+   * Tag to the entries that carry it, filled as entries are created, for invalidation and updates
+   * to resolve. An invalidation-only tag is a key of its own, which `update` never looks up.
+   */
   private readonly tagIndex = new Map<Tag, Set<CacheEntry<unknown>>>();
   /**
    * Entries with no subscriber, least recently used first: a Set keeps insertion order, and an
@@ -231,13 +234,14 @@ export class QueryEngine {
   }
 
   /**
-   * Resolves all entries carrying any of `tags` in one deduped pass and invalidates each once.
+   * Resolves all entries carrying any of `tags`, as invalidation only or not, in one deduped pass
+   * and invalidates each once.
    * No-op on the server platform.
    */
   invalidateTags(tags: readonly Tag[]): void {
     if (this.isServer || tags.length === 0) return;
     const matched = new Set<CacheEntry<unknown>>();
-    for (const tag of tags) {
+    for (const tag of tags.flatMap(bothTagForms)) {
       const entries = this.tagIndex.get(tag);
       if (entries) {
         for (const entry of entries) matched.add(entry);
@@ -261,21 +265,24 @@ export class QueryEngine {
   }
 
   /**
-   * Applies `fn` to every cached entry of `def`, as `GyroCache.update` describes. It runs on all of
-   * them before any is written, so a throw leaves no change behind.
+   * Applies `fn` to every cached entry of a query definition or carrying a Typed Tag, as
+   * `GyroCache.update` describes. It runs on all of them before any is written, so a throw leaves
+   * no change behind.
    */
   update<TArgs, TData>(
-    def: QueryDefinition<TArgs, TData>,
+    target: QueryDefinition<TArgs, TData> | TypedTag<TData>,
     fn: (data: TData, args: TArgs) => TData,
   ): void {
     // Untracked: reading and writing entry signals must not leak into a caller's reactive context.
     untracked(() => {
-      const cache = this.definitions.get(def);
-      if (!cache) return;
-      // Safe, both casts: entries under `def` carry its data type, and the args they were created with.
-      const entries = [...cache.entries.values()] as CacheEntry<TData>[];
-      const commits = entries.map((entry) =>
-        entry.prepareUpdate((data) => fn(data, entry.args as TArgs)),
+      const isTag = typeof target === 'string';
+      const entries = isTag
+        ? this.tagIndex.get(target)
+        : this.definitions.get(target)?.entries.values();
+      const commits = [...(entries ?? [])].map((entry) =>
+        // Safe, both casts: entries carry the data type of their definition and Typed Tags, and the
+        // args they were created with. A Typed Tag's `fn` takes no args, so it gets none.
+        entry.prepareUpdate((data) => fn(data as TData, (isTag ? undefined : entry.args) as TArgs)),
       );
       for (const commit of commits) commit();
     });
@@ -726,8 +733,11 @@ export class QueryEngine {
  */
 export function bindCache(engine: QueryEngine, isActive: () => boolean = () => true): GyroCache {
   return {
-    update: (def, fn) => {
-      if (isActive()) engine.update(def, fn);
+    update: <TArgs, TData>(
+      target: QueryDefinition<TArgs, TData> | TypedTag<TData>,
+      fn: (data: TData, args: TArgs) => TData,
+    ) => {
+      if (isActive()) engine.update(target, fn);
     },
     // Safe: only the zero-arg overload omits `args`, and its args are `void`.
     getQueryData: <TArgs, TData>(def: QueryDefinition<TArgs, TData>, args?: TArgs) =>

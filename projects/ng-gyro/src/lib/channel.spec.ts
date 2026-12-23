@@ -19,7 +19,7 @@ import { SKIP } from './inject-query';
 import { ɵGYRO_CHANNEL_INTERCEPTOR, type ɵGyroChannelInterceptor } from './interceptor';
 import { defineQuery } from './query';
 import { deferred, mountQuery, mountWithArgs, queuedQuery, queuedQueryByArgs } from './spec-helpers';
-import { defineTag, type Tag } from './tag';
+import { defineTag, invalidationOnly, type Tag } from './tag';
 
 interface Task {
   id: string;
@@ -815,6 +815,39 @@ describe('Change Channel direct cache operations', () => {
     expect(detail.handler).toHaveBeenCalledTimes(1);
   });
 
+  it('updates every entry carrying a Typed Tag with ctx.update, and invalidates Typed Tags', async () => {
+    const byIdTag = defineTag<Task, [id: string]>((id) => `typed-task:${id}`);
+    const detail = queuedQueryByArgs<string, Task>((id) => [byIdTag(id)]);
+    const preview = queuedQuery<Task>([byIdTag('1')]);
+    const joined = queuedQuery<{ task: Task }>([invalidationOnly(byIdTag('1'))]);
+    const ch = controllableChannel<Task>({
+      coalesceMs: 50,
+      onEvent: (task, ctx) => {
+        ctx.update(byIdTag(task.id), () => task);
+        ctx.invalidate(byIdTag(task.id));
+      },
+    });
+    TestBed.configureTestingModule({ providers: [provideGyro({ channels: [ch.channel] })] });
+    const detailHost = mountWithArgs(detail.query, '1');
+    const previewHost = mountQuery(preview.query);
+    const joinedHost = mountQuery(joined.query);
+    const original: Task = { id: '1', title: 'v1' };
+    detail.calls[0].resolve(original);
+    preview.calls[0].resolve(original);
+    joined.calls[0].resolve({ task: original });
+    await flushMicrotasks();
+
+    const pushed: Task = { id: '1', title: 'pushed' };
+    ch.controls.emit(pushed);
+
+    expect(detailHost.ref.data()).toBe(pushed);
+    expect(previewHost.ref.data()).toBe(pushed);
+    expect(joinedHost.ref.data()).toEqual({ task: original });
+    expect(joined.handler).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(50);
+    for (const { handler } of [detail, preview, joined]) expect(handler).toHaveBeenCalledTimes(2);
+  });
+
   it('ignores ctx.update once the channel is disconnected', async () => {
     let kept: ChannelEventContext | undefined;
     const ch = controllableChannel<string>({
@@ -888,6 +921,28 @@ describe('Change Channel reconnect() catch-up', () => {
     list.calls[2].resolve([{ id: '1', title: 'v3' }]);
     await flushMicrotasks();
     expect(listHost.ref.data()).toEqual([{ id: '1', title: 'v3' }]);
+  });
+
+  it('accepts Typed Tags as reconnectTags, refetching a join that carries one as invalidation only', async () => {
+    const allTag = defineTag<Task[]>('typed-tasks');
+    const ch = controllableChannel<string>({
+      onEvent: () => undefined,
+      coalesceMs: 0,
+      reconnectTags: [allTag()],
+    });
+    TestBed.configureTestingModule({ providers: [provideGyro({ channels: [ch.channel] })] });
+    const list = queuedQuery<Task[]>([allTag()]);
+    const joined = queuedQuery<{ tasks: Task[] }>([invalidationOnly(allTag())]);
+    mountQuery(list.query);
+    mountQuery(joined.query);
+    list.calls[0].resolve([]);
+    joined.calls[0].resolve({ tasks: [] });
+    await flushMicrotasks();
+
+    ch.controls.reconnect();
+
+    expect(list.handler).toHaveBeenCalledTimes(2);
+    expect(joined.handler).toHaveBeenCalledTimes(2);
   });
 
   it('invalidates all cached entries when reconnectTags is omitted: refetches active subscribers and marks unsubscribed warm entries stale with zero background fetches', async () => {

@@ -29,8 +29,8 @@ export type {
   QueryStatus,
 } from './lib/query';
 export { SchemaValidationError } from './lib/schema-validation';
-export { defineTag } from './lib/tag';
-export type { Tag } from './lib/tag';
+export { defineTag, invalidationOnly } from './lib/tag';
+export type { Tag, TypedTag } from './lib/tag';
 export { ɵGYRO_CHANNEL_INTERCEPTOR, ɵGYRO_HANDLER_INTERCEPTOR } from './lib/interceptor';
 export type { ɵGyroChannelInterceptor, ɵGyroHandlerInterceptor } from './lib/interceptor';
 export { ɵcanonicalArgsKey } from './lib/query-engine';
