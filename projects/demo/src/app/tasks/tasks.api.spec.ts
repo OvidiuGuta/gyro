@@ -199,17 +199,19 @@ describe('tasks.update', () => {
   });
 });
 
-describe('tasks.update on the cached lists', () => {
+describe('task saves on the cached lists', () => {
   type Status = Task['status'] | undefined;
   const [first, second, third] = seed;
 
-  /** Caches the detail of task 2 and all three lists, and returns ways to edit it and read them. */
+  /** Caches the detail of task 2 and all three lists, and returns the saves and ways to read them. */
   function setup() {
     TestBed.configureTestingModule({ providers: [provideHttpClient(), provideGyroTesting()] });
     const gyro = TestBed.inject(GyroTestingController);
-    const { cache, update } = TestBed.runInInjectionContext(() => ({
+    const { cache, update, create, remove } = TestBed.runInInjectionContext(() => ({
       cache: injectGyro(),
       update: injectMutation(tasks.update),
+      create: injectMutation(tasks.create),
+      remove: injectMutation(tasks.remove),
     }));
     // A query ref, as only one shows the changes of a save that has not settled.
     const shown = (status: Status) =>
@@ -218,7 +220,7 @@ describe('tasks.update on the cached lists', () => {
     cache.setQueryData(tasks.list, undefined, [...seed]);
     cache.setQueryData(tasks.list, 'open', [second, third]);
     cache.setQueryData(tasks.list, 'done', [first]);
-    return { gyro, cache, update, shown };
+    return { gyro, cache, update, create, remove, shown };
   }
 
   it('moves the full task between the lists while a status save is pending, and back when it fails', async () => {
@@ -284,6 +286,127 @@ describe('tasks.update on the cached lists', () => {
 
     expect(shown('open')).toEqual([third]);
     expect(shown('done')).toEqual([first, { ...pushed, title: 'Renamed' }]);
+  });
+
+  it('adds a new task last to the full and the open list while it is saved, and drops it when it fails', async () => {
+    const { gyro, create, shown } = setup();
+
+    const saved = create.mutateAsync({ title: 'Created' });
+
+    const added = expect.objectContaining({ title: 'Created', status: 'open' });
+    expect(shown(undefined)).toEqual([...seed, added]);
+    expect(shown('open')).toEqual([second, third, added]);
+    expect(shown('done')).toEqual([first]);
+
+    gyro.expectOne(tasks.create, { title: 'Created' }).error(new Error('Server error'));
+    await expect(saved).rejects.toThrow('Server error');
+    expect(shown(undefined)).toEqual(seed);
+    expect(shown('open')).toEqual([second, third]);
+  });
+
+  it('keeps one new task per create, each with an id that holds when newer data arrives', () => {
+    const { cache, create, shown } = setup();
+    create.mutate({ title: 'Same title' });
+    create.mutate({ title: 'Same title' });
+    const waiting = shown(undefined)?.slice(seed.length);
+    expect(new Set(waiting?.map(({ id }) => id)).size).toBe(2);
+
+    cache.update(tasks.list, (list, status) =>
+      placeTask(list, { ...second, title: 'Pushed' }, status),
+    );
+
+    expect(shown(undefined)?.slice(seed.length)).toEqual(waiting);
+  });
+
+  it('takes a deleted task out of every list while it is saved, and puts it back in its place when it fails', async () => {
+    const { gyro, remove, shown } = setup();
+
+    const saved = remove.mutateAsync('2');
+
+    expect(shown(undefined)).toEqual([first, third]);
+    expect(shown('open')).toEqual([third]);
+    expect(shown('done')).toEqual([first]);
+
+    gyro.expectOne(tasks.remove, '2').error(new Error('Server error'));
+    await expect(saved).rejects.toThrow('Server error');
+    expect(shown(undefined)).toEqual(seed);
+    expect(shown('open')).toEqual([second, third]);
+  });
+});
+
+describe('tasks.create', () => {
+  it('requests POST /api/tasks with the title through Angular HttpClient', async () => {
+    TestBed.configureTestingModule({
+      providers: [provideHttpClient(), provideHttpClientTesting()],
+    });
+    const httpTesting = TestBed.inject(HttpTestingController);
+
+    const pending = testDefinition(tasks.create).run({ title: 'Created' });
+    const req = httpTesting.expectOne('/api/tasks');
+    expect(req.request.method).toBe('POST');
+    expect(req.request.body).toEqual({ title: 'Created' });
+    const created: Task = { ...seed[1], id: '4', title: 'Created' };
+    req.flush(created);
+
+    await expect(pending).resolves.toEqual(created);
+    httpTesting.verify();
+  });
+
+  it('resolves the open task the mocks add at the end of the list', async () => {
+    TestBed.configureTestingModule({ providers: [provideHttpClient(withFetch())] });
+
+    const created = await testDefinition(tasks.create).run({ title: 'Created' });
+
+    expect(created).toMatchObject({ id: '4', title: 'Created', status: 'open', version: 1 });
+    await expect(testDefinition(tasks.list).run(undefined)).resolves.toEqual([...seed, created]);
+  });
+
+  it('invalidates the task lists', () => {
+    TestBed.configureTestingModule({
+      providers: [provideHttpClient(), provideHttpClientTesting()],
+    });
+
+    expect(testDefinition(tasks.create).invalidates({ title: 'Created' }, seed[1])).toEqual([
+      taskTags.all(),
+    ]);
+  });
+});
+
+describe('tasks.remove', () => {
+  it('requests DELETE /api/tasks/:id through Angular HttpClient', async () => {
+    TestBed.configureTestingModule({
+      providers: [provideHttpClient(), provideHttpClientTesting()],
+    });
+    const httpTesting = TestBed.inject(HttpTestingController);
+
+    const pending = testDefinition(tasks.remove).run('2');
+    const req = httpTesting.expectOne('/api/tasks/2');
+    expect(req.request.method).toBe('DELETE');
+    req.flush(null, { status: 204, statusText: 'No Content' });
+
+    await expect(pending).resolves.toBeNull();
+    httpTesting.verify();
+  });
+
+  it('takes the task out of the mocks, which answer 404 when it is already gone', async () => {
+    TestBed.configureTestingModule({ providers: [provideHttpClient(withFetch())] });
+    const remove = testDefinition(tasks.remove);
+
+    await remove.run('2');
+
+    await expect(testDefinition(tasks.list).run(undefined)).resolves.toEqual([seed[0], seed[2]]);
+    await expect(remove.run('2')).rejects.toMatchObject({ status: 404 });
+  });
+
+  it('invalidates the task lists and the deleted task', () => {
+    TestBed.configureTestingModule({
+      providers: [provideHttpClient(), provideHttpClientTesting()],
+    });
+
+    expect(testDefinition(tasks.remove).invalidates('2', null)).toEqual([
+      taskTags.all(),
+      taskTags.byId('2'),
+    ]);
   });
 });
 

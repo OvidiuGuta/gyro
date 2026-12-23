@@ -4,11 +4,12 @@
  */
 import { HttpClient } from '@angular/common/http';
 import { inject } from '@angular/core';
-import type { SlowSavesSetting, Task, TaskPatch } from '@gyro/mocks';
+import type { NewTask, SlowSavesSetting, Task, TaskPatch } from '@gyro/mocks';
 import { defineAction, defineMutation, defineQuery } from 'ng-gyro';
 import { placeTask } from './place-task';
 import { taskTags } from './task-tags';
 import { TaskSchema } from './task.schema';
+import { temporaryTask } from './temporary-task';
 
 /** Arguments to `tasks.update`: the target task id plus the fields to patch. */
 export type UpdateTaskArgs = { readonly id: string } & TaskPatch;
@@ -68,6 +69,41 @@ export const update = defineMutation(() => {
     },
     invalidates: ({ id }) => [taskTags.all(), taskTags.byId(id)],
     schema: TaskSchema,
+  };
+});
+
+/**
+ * Creates an open task via `POST /api/tasks`, resolving the server's copy. A temporary task shows in
+ * the lists at once, and goes if the save fails. After a success it is still cached, so the caller
+ * swaps it for the server's copy with `replaceTemporary`.
+ */
+export const create = defineMutation(() => {
+  const http = inject(HttpClient);
+  let createCount = 0;
+  return {
+    handler: (task: NewTask) => http.post('/api/tasks', task),
+    optimistic: ({ title }, ctx) => {
+      // Built once, out here: the update runs again whenever newer data arrives.
+      const added = temporaryTask(title, ++createCount);
+      ctx.update(list, (tasks, status) => placeTask(tasks, added, status));
+    },
+    invalidates: [taskTags.all()],
+    schema: TaskSchema,
+  };
+});
+
+/**
+ * Deletes a task via `DELETE /api/tasks/:id`. It leaves every list at once, and comes back if the
+ * save fails. A 404 is a failure like any other: the refetch then drops the task for good.
+ */
+export const remove = defineMutation(() => {
+  const http = inject(HttpClient);
+  return {
+    handler: (id: string) => http.delete<null>(`/api/tasks/${encodeURIComponent(id)}`),
+    optimistic: (id, ctx) => {
+      ctx.update(list, (tasks) => tasks.filter((task) => task.id !== id));
+    },
+    invalidates: (id) => [taskTags.all(), taskTags.byId(id)],
   };
 });
 

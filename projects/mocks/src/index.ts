@@ -50,6 +50,9 @@ const seededTasks = (): Task[] => tasks.map((task) => ({ ...task }));
 /** The fake API's in-memory task store; it lives as long as the page or the test file. */
 let taskStore = seededTasks();
 
+/** The highest task id given out so far. It never goes down on a delete, so no id is used twice. */
+let lastTaskId = tasks.length;
+
 /** How long a save takes while slow saves is on: long enough to see the app wait. */
 const SLOW_SAVE_MS = 1500;
 
@@ -63,9 +66,13 @@ const defaultSaveSettings = (): SaveSettings => ({ slow: false, failNext: false 
 
 let saveSettings = defaultSaveSettings();
 
-/** Puts the store back to the seed tasks and turns its save settings off. The Vitest setup calls it after every test. */
+/**
+ * Puts the store back to the seed tasks and the ids that follow them, and turns its save settings
+ * off. The Vitest setup calls it after every test.
+ */
 export function resetTaskStore(): void {
   taskStore = seededTasks();
+  lastTaskId = tasks.length;
   saveSettings = defaultSaveSettings();
 }
 
@@ -74,11 +81,34 @@ export interface SlowSavesSetting {
   readonly enabled: boolean;
 }
 
+/** Fields `POST /api/tasks` takes to create a task, which starts open. */
+export type NewTask = Pick<Task, 'title'>;
+
 /** Fields `PATCH /api/tasks/:id` accepts to update an existing task. */
 export type TaskPatch = Partial<Pick<Task, 'title' | 'status'>>;
 
 function findTaskById(id: string): Task | undefined {
   return taskStore.find((task) => task.id === id);
+}
+
+function createTask({ title }: NewTask): Task {
+  const created: Task = {
+    id: String(++lastTaskId),
+    title,
+    status: 'open',
+    updatedAt: new Date().toISOString(),
+    version: 1,
+  };
+  taskStore.push(created);
+  return created;
+}
+
+/** Returns false when the store holds no such task. */
+function deleteTask(id: string): boolean {
+  const index = taskStore.findIndex((task) => task.id === id);
+  if (index === -1) return false;
+  taskStore.splice(index, 1);
+  return true;
 }
 
 function patchTask(id: string, patch: TaskPatch): Task | undefined {
@@ -112,7 +142,8 @@ async function answerSave<TResponse extends Response>(
 
 /** HTTP-only request handlers of the fake API, safe for Node Vitest (`msw/node`). */
 export const handlers = [
-  // In store order, which is id order: an edit keeps a task's place. `?status=` filters the list.
+  // In store order, which is id order: a new task goes last and an edit keeps a task's place.
+  // `?status=` filters the list.
   http.get('/api/tasks', ({ request }) => {
     const status = new URL(request.url).searchParams.get('status');
     return HttpResponse.json(
@@ -130,6 +161,13 @@ export const handlers = [
       return updated ? HttpResponse.json(updated) : new HttpResponse(null, { status: 404 });
     });
   }),
+  http.post<never, NewTask>('/api/tasks', async ({ request }) => {
+    const newTask = await request.json();
+    return answerSave(() => HttpResponse.json(createTask(newTask), { status: 201 }));
+  }),
+  http.delete<{ id: string }>('/api/tasks/:id', ({ params }) =>
+    answerSave(() => new HttpResponse(null, { status: deleteTask(params.id) ? 204 : 404 })),
+  ),
   http.post<never, SlowSavesSetting>('/api/sim/slow-saves', async ({ request }) => {
     const { enabled } = await request.json();
     saveSettings.slow = enabled;

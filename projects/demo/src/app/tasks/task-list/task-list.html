@@ -4,6 +4,17 @@
     <app-status-tabs [current]="status()" />
   </div>
 
+  <app-new-task-form [(title)]="newTitle" (add)="add($event)" class="mb-4 block" />
+
+  @if (saveError(); as message) {
+    <p
+      role="alert"
+      class="mb-4 rounded-md border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-sm text-rose-300"
+    >
+      {{ message }}
+    </p>
+  }
+
   @if (tasks.status() === 'error') {
     <p class="rounded-md border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-sm text-rose-300">
       Could not load tasks.
@@ -14,19 +25,7 @@
     >
       @for (task of list; track task.id) {
         <li class="text-sm">
-          <a
-            [routerLink]="['/tasks', task.id]"
-            class="flex items-center gap-3 px-3 py-2 hover:bg-zinc-800/60"
-          >
-            <span
-              role="img"
-              [attr.aria-label]="task.status"
-              class="size-2 shrink-0 rounded-full"
-              [class.bg-emerald-400]="task.status === 'done'"
-              [class.bg-amber-400]="task.status === 'open'"
-            ></span>
-            {{ task.title }}
-          </a>
+          <app-task-row [task]="task" (remove)="remove(task)" />
         </li>
       } @empty {
         <li class="px-3 py-2 text-sm">No tasks here.</li>

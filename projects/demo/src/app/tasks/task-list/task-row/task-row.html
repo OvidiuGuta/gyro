@@ -1,0 +1,34 @@
+<!-- With no commands the router leaves out the href, so a temporary task is not a link. -->
+<a
+  [routerLink]="temporary() ? null : ['/tasks', task().id]"
+  class="flex min-w-0 flex-1 items-center gap-3 px-3 py-2"
+>
+  <span
+    role="img"
+    [attr.aria-label]="task().status"
+    class="size-2 shrink-0 rounded-full"
+    [class.bg-emerald-400]="task().status === 'done'"
+    [class.bg-amber-400]="task().status === 'open'"
+  ></span>
+  <span class="min-w-0 break-words">{{ task().title }}</span>
+</a>
+@if (!temporary()) {
+  <button
+    type="button"
+    (click)="remove.emit()"
+    [attr.aria-label]="'Delete ' + task().title"
+    class="flex items-center px-3 text-zinc-400 hover:bg-rose-500/10 hover:text-rose-300"
+  >
+    <svg
+      aria-hidden="true"
+      viewBox="0 0 16 16"
+      fill="none"
+      stroke="currentColor"
+      stroke-width="1.5"
+      stroke-linecap="round"
+      class="size-3.5"
+    >
+      <path d="M4 4l8 8M12 4l-8 8" />
+    </svg>
+  </button>
+}
