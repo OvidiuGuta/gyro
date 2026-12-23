@@ -1,6 +1,7 @@
 import { provideHttpClient } from '@angular/common/http';
 import { TestBed } from '@angular/core/testing';
-import { provideRouter } from '@angular/router';
+import { provideRouter, withComponentInputBinding } from '@angular/router';
+import { RouterTestingHarness } from '@angular/router/testing';
 import { tasks as seed } from '@gyro/mocks';
 import { GyroTestingController, provideGyroTesting, stub } from 'ng-gyro/testing';
 import * as tasks from '../tasks.api';
@@ -44,6 +45,46 @@ describe('TaskList', () => {
       expect([...links].map((a: HTMLAnchorElement) => a.getAttribute('href'))).toEqual(
         seed.map((task) => `/tasks/${task.id}`),
       );
+    });
+  });
+
+  it.each([
+    { url: '/', args: undefined, tab: 'All' },
+    { url: '/?status=open', args: 'open', tab: 'Open' },
+    { url: '/?status=done', args: 'done', tab: 'Done' },
+    { url: '/?status=archived', args: undefined, tab: 'All' },
+  ] as const)('shows the tasks and the current tab for $url', async ({ url, args, tab }) => {
+    TestBed.configureTestingModule({
+      providers: [
+        provideRouter([{ path: '', component: TaskList }], withComponentInputBinding()),
+        provideHttpClient(),
+        provideGyroTesting(),
+      ],
+    });
+    const gyro = TestBed.inject(GyroTestingController);
+    const harness = await RouterTestingHarness.create(url);
+
+    gyro.expectOne(tasks.list, (status) => status === args).flush([seed[2]]);
+
+    await vi.waitFor(async () => {
+      await harness.fixture.whenStable();
+      expect(harness.routeNativeElement?.querySelector('li')?.textContent).toContain(seed[2].title);
+    });
+    const current = harness.routeNativeElement?.querySelector('nav [aria-current="page"]');
+    expect(current?.textContent?.trim()).toBe(tab);
+    gyro.verify();
+  });
+
+  it('says so when no task has the chosen status', async () => {
+    TestBed.configureTestingModule({
+      providers: [provideRouter([]), provideHttpClient(), provideGyroTesting(stub(tasks.list, []))],
+    });
+    const fixture = TestBed.createComponent(TaskList);
+    fixture.componentRef.setInput('status', 'done');
+
+    await vi.waitFor(async () => {
+      await fixture.whenStable();
+      expect(fixture.nativeElement.querySelector('ul')?.textContent).toContain('No tasks here');
     });
   });
 

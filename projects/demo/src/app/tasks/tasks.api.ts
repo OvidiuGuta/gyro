@@ -6,6 +6,7 @@ import { HttpClient } from '@angular/common/http';
 import { inject } from '@angular/core';
 import type { SlowSavesSetting, Task, TaskPatch } from '@gyro/mocks';
 import { defineAction, defineMutation, defineQuery } from 'ng-gyro';
+import { placeTask } from './place-task';
 import { taskTags } from './task-tags';
 import { TaskSchema } from './task.schema';
 
@@ -21,12 +22,16 @@ export interface SimulateRealtimeArgs {
   readonly id?: string;
 }
 
-/** Every task, from `GET /api/tasks`. */
+/**
+ * The tasks with the given status, or every task when it is `undefined`, from `GET /api/tasks`.
+ * The status is the whole args, so every caller passing `undefined` shares one cache entry.
+ */
 export const list = defineQuery(() => {
   const http = inject(HttpClient);
   return {
     tags: [taskTags.all()],
-    handler: () => http.get<Task[]>('/api/tasks'),
+    handler: (status?: Task['status']) =>
+      http.get<Task[]>('/api/tasks', { params: status ? { status } : {} }),
   };
 });
 
@@ -42,7 +47,8 @@ export const byId = defineQuery(() => {
 
 /**
  * Updates a task's title and/or status via `PATCH /api/tasks/:id`, invalidating list and detail.
- * The edit shows on every view at once, and is undone if the save fails.
+ * The edit shows on every view at once, moving the task between the filtered lists when its status
+ * changes, and is undone if the save fails.
  */
 export const update = defineMutation(() => {
   const http = inject(HttpClient);
@@ -50,10 +56,15 @@ export const update = defineMutation(() => {
     handler: ({ id, ...patch }: UpdateTaskArgs) =>
       http.patch(`/api/tasks/${encodeURIComponent(id)}`, patch),
     optimistic: ({ id, ...patch }, ctx) => {
+      // The full task, for a list it is about to join. Only the detail page edits, so its query is
+      // always cached here, while a deep link may still be loading the lists.
+      const edited = ctx.getQueryData(byId, id);
       ctx.update(taskTags.byId(id), (task) => ({ ...task, ...patch }));
-      ctx.update(taskTags.all(), (tasks) =>
-        tasks.map((task) => (task.id === id ? { ...task, ...patch } : task)),
-      );
+      ctx.update(list, (tasks, status) => {
+        // A list's own copy is the newest. A task joins a list only when this edit sets its status.
+        const task = tasks.find((item) => item.id === id) ?? (patch.status && edited);
+        return task ? placeTask(tasks, { ...task, ...patch }, status) : tasks;
+      });
     },
     invalidates: ({ id }) => [taskTags.all(), taskTags.byId(id)],
     schema: TaskSchema,

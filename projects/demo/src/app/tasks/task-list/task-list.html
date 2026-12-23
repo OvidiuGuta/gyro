@@ -1,5 +1,8 @@
 <main class="mx-auto max-w-2xl px-4 py-8">
-  <h1 class="mb-4 text-lg font-semibold tracking-tight">Tasks</h1>
+  <div class="mb-4 flex items-center justify-between gap-4">
+    <h1 class="text-lg font-semibold tracking-tight">Tasks</h1>
+    <app-status-tabs [current]="status()" />
+  </div>
 
   @if (tasks.status() === 'error') {
     <p class="rounded-md border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-sm text-rose-300">
@@ -25,6 +28,8 @@
             {{ task.title }}
           </a>
         </li>
+      } @empty {
+        <li class="px-3 py-2 text-sm">No tasks here.</li>
       }
     </ul>
   } @else {

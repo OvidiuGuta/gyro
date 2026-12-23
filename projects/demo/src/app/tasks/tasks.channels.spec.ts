@@ -20,8 +20,15 @@ async function flushMicrotasks(): Promise<void> {
 })
 class TaskViewHost {
   readonly id = input('2');
-  readonly list = injectQuery(tasks.list);
+  readonly list = injectQuery(tasks.list, () => undefined);
   readonly detail = injectQuery(tasks.byId, this.id);
+}
+
+/** Shows the open tasks, or the done ones once `status` changes. */
+@Component({ template: '' })
+class FilteredListHost {
+  readonly status = input<Task['status']>('open');
+  readonly list = injectQuery(tasks.list, this.status);
 }
 
 class FakeEventSource extends EventTarget {
@@ -85,6 +92,29 @@ describe('tasksSseChannel', () => {
 
     expect(fixture.componentInstance.detail.data()).toEqual(updated);
     expect(fixture.componentInstance.list.data()?.[1]).toEqual(updated);
+    gyro.verify();
+  });
+
+  it('refreshes every cached list on a task change: a shown one at once, any other when next shown', async () => {
+    vi.useFakeTimers();
+    TestBed.configureTestingModule({
+      providers: [provideGyro({ channels: [tasksSseChannel] }), provideGyroTesting()],
+    });
+    const gyro = TestBed.inject(GyroTestingController);
+    const handle = TestBed.runInInjectionContext(() => injectGyro());
+    handle.setQueryData(tasks.list, 'open', [seed[1], seed[2]]);
+    handle.setQueryData(tasks.list, 'done', [seed[0]]);
+    const fixture = TestBed.createComponent(FilteredListHost);
+    fixture.detectChanges();
+
+    gyro.channel(tasksSseChannel).emit({ taskId: '2' });
+    await vi.advanceTimersByTimeAsync(50);
+    gyro.expectOne(tasks.list, 'open').flush([seed[2]]);
+    gyro.verify();
+
+    fixture.componentRef.setInput('status', 'done');
+    fixture.detectChanges();
+    gyro.expectOne(tasks.list, 'done');
     gyro.verify();
   });
 
@@ -193,6 +223,32 @@ describe('tasksWsChannel', () => {
     gyro.verify();
   });
 
+  it('moves a pushed task between the cached lists with zero extra GET refetches', () => {
+    TestBed.configureTestingModule({
+      providers: [provideGyro({ channels: [tasksWsChannel] }), provideGyroTesting()],
+    });
+    const gyro = TestBed.inject(GyroTestingController);
+    const handle = TestBed.runInInjectionContext(() => injectGyro());
+    handle.setQueryData(tasks.list, undefined, [...seed]);
+    handle.setQueryData(tasks.list, 'open', [seed[1], seed[2]]);
+    handle.setQueryData(tasks.list, 'done', [seed[0]]);
+    // A subscribed query is what connects the channel.
+    TestBed.createComponent(FilteredListHost).detectChanges();
+    const cached = () =>
+      ([undefined, 'open', 'done'] as const).map((status) =>
+        handle.getQueryData(tasks.list, status),
+      );
+
+    const done: Task = { ...seed[1], title: 'Pushed done', status: 'done', version: 2 };
+    gyro.channel(tasksWsChannel).emit({ type: 'task:updated', task: done });
+    expect(cached()).toEqual([[seed[0], done, seed[2]], [seed[2]], [seed[0], done]]);
+
+    const reopened: Task = { ...done, status: 'open', version: 3 };
+    gyro.channel(tasksWsChannel).emit({ type: 'task:updated', task: reopened });
+    expect(cached()).toEqual([[seed[0], reopened, seed[2]], [reopened, seed[2]], [seed[0]]]);
+    gyro.verify();
+  });
+
   it("updates any cached query carrying the pushed task's Typed Tag", async () => {
     const preview = defineQuery({
       handler: async (id: string): Promise<Task> => ({ ...seed[1], id }),
@@ -238,7 +294,7 @@ describe('tasksWsChannel', () => {
     // Mounting tasks.list now must still fetch, as the push created no entry for it.
     @Component({ selector: 'app-list-only-host', template: '' })
     class ListOnlyHost {
-      readonly list = injectQuery(tasks.list);
+      readonly list = injectQuery(tasks.list, () => undefined);
     }
     const listFixture = TestBed.createComponent(ListOnlyHost);
     listFixture.detectChanges();

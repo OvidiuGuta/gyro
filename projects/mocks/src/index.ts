@@ -112,7 +112,13 @@ async function answerSave<TResponse extends Response>(
 
 /** HTTP-only request handlers of the fake API, safe for Node Vitest (`msw/node`). */
 export const handlers = [
-  http.get('/api/tasks', () => HttpResponse.json(taskStore)),
+  // In store order, which is id order: an edit keeps a task's place. `?status=` filters the list.
+  http.get('/api/tasks', ({ request }) => {
+    const status = new URL(request.url).searchParams.get('status');
+    return HttpResponse.json(
+      status === null ? taskStore : taskStore.filter((task) => task.status === status),
+    );
+  }),
   http.get<{ id: string }>('/api/tasks/:id', ({ params }) => {
     const task = findTaskById(params.id);
     return task ? HttpResponse.json(task) : new HttpResponse(null, { status: 404 });

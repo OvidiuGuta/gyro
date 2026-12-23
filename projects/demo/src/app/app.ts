@@ -17,7 +17,8 @@ const TASK_DETAIL_ROUTE = /^\/tasks\/([^/?#]+)/;
 export class App {
   private readonly router = inject(Router);
 
-  protected readonly tasks = injectQuery(tasks.list);
+  /** Every task whatever tab is open, so the counts cover them all. Shares its entry with the All tab. */
+  protected readonly tasks = injectQuery(tasks.list, () => undefined);
   protected readonly simulation = injectAction(tasks.simulateRealtime);
   protected readonly setSlowSaves = injectAction(tasks.setSlowSaves);
   protected readonly failNextSave = injectAction(tasks.failNextSave);
